@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3432 2520" font-family="-apple-system,Helvetica,sans-serif">
+  <defs>
+    <clipPath id="sq"><rect width="1024" height="1024" rx="230"/></clipPath>
+    <linearGradient id="gA" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#35C3F3"/><stop offset="1" stop-color="#1460D9"/></linearGradient>
+    <linearGradient id="gB" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1D2B5C"/><stop offset="1" stop-color="#0A1030"/></linearGradient>
+    <linearGradient id="gC" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4C9BFF"/><stop offset="1" stop-color="#1638B4"/></linearGradient>
+    <linearGradient id="gD" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8E7BFF"/><stop offset="1" stop-color="#4527C9"/></linearGradient>
+    <linearGradient id="gE" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2FD3B5"/><stop offset="1" stop-color="#0B7C8E"/></linearGradient>
+    <linearGradient id="gF" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFB14A"/><stop offset="1" stop-color="#F0563A"/></linearGradient>
+  </defs>
+  <rect width="3432" height="2520" fill="#1c1c1e"/>
+  <g fill="#fff" font-size="64" text-anchor="middle">
+    <text x="632" y="1210">A · Streams</text><text x="1716" y="1210">B · Particle tracks</text><text x="2800" y="1210">C · Ring bubble</text>
+    <text x="632" y="2420">D · Message pills</text><text x="1716" y="2420">E · Twin peaks M</text><text x="2800" y="2420">F · Overlap</text>
+  </g>
+
+  <g transform="translate(120,90)" clip-path="url(#sq)"><rect width="1024" height="1024" fill="url(#gA)"/>
+    <g fill="none" stroke="#fff" stroke-width="84" stroke-linecap="round">
+      <path d="M232 360C340 250 420 250 512 360S684 470 792 360"/>
+      <path opacity=".7" d="M232 520C340 410 420 410 512 520S684 630 792 520"/>
+      <path opacity=".4" d="M232 680C340 570 420 570 512 680S684 790 792 680"/>
+    </g></g>
+
+  <g transform="translate(1204,90)" clip-path="url(#sq)"><rect width="1024" height="1024" fill="url(#gB)"/>
+    <g fill="none" stroke-width="46" stroke-linecap="round">
+      <path stroke="#5AC8FA" d="M512 540C560 430 680 350 810 380"/>
+      <path stroke="#fff" d="M512 540C440 480 340 380 350 230"/>
+      <path stroke="#FFD60A" d="M512 540C520 650 610 770 770 760"/>
+      <path stroke="#fff" opacity=".6" d="M512 540C430 590 300 630 220 760"/>
+      <path stroke="#FF6B8A" d="M512 540C620 520 700 620 630 690C580 735 500 700 530 640"/>
+    </g><circle cx="512" cy="540" r="58" fill="#fff"/></g>
+
+  <g transform="translate(2288,90)" clip-path="url(#sq)"><rect width="1024" height="1024" fill="url(#gC)"/>
+    <path fill="#fff" d="M318 640C312 730 286 786 232 822C340 818 416 772 452 706Z"/>
+    <circle cx="512" cy="480" r="250" fill="none" stroke="#fff" stroke-width="88"/>
+    <circle cx="689" cy="303" r="74" fill="#FFD60A" stroke="#1F5FE0" stroke-width="22"/>
+    <g fill="#fff"><circle cx="420" cy="480" r="34"/><circle cx="512" cy="480" r="34"/><circle cx="604" cy="480" r="34"/></g></g>
+
+  <g transform="translate(120,1300)" clip-path="url(#sq)"><rect width="1024" height="1024" fill="url(#gD)"/>
+    <g fill="#fff"><rect x="190" y="270" width="440" height="130" rx="65"/>
+      <rect x="394" y="447" width="440" height="130" rx="65" opacity=".55"/>
+      <rect x="190" y="624" width="300" height="130" rx="65"/></g></g>
+
+  <g transform="translate(1204,1300)" clip-path="url(#sq)"><rect width="1024" height="1024" fill="url(#gE)"/>
+    <g opacity=".5"><path fill="#fff" stroke="#fff" stroke-width="80" stroke-linejoin="round" d="M440 720L640 330L840 720Z"/></g>
+    <g opacity=".95"><path fill="#fff" stroke="#fff" stroke-width="80" stroke-linejoin="round" d="M184 720L384 330L584 720Z"/></g></g>
+
+  <g transform="translate(2288,1300)" clip-path="url(#sq)"><rect width="1024" height="1024" fill="url(#gF)"/>
+    <g fill="#fff" opacity=".55"><circle cx="630" cy="560" r="220"/><path d="M760 730C790 790 830 820 880 830C830 780 820 720 830 670Z"/></g>
+    <g fill="#fff"><circle cx="400" cy="450" r="220"/><path d="M250 600C230 680 200 720 150 750C240 750 310 710 350 660Z"/></g></g>
+</svg>
