@@ -14,6 +14,7 @@ struct InboxView: View {
     @FocusState private var listFocus: Bool
     @Environment(\.attachmentWindow) private var attachmentWindow
     @State private var expanded: Set<String> = []
+    @State private var expandedMembershipIDs: Set<String> = []
     @State private var showQuiet = false
     @State private var allQuiet = false
     @State private var hoveringTitle = false
@@ -314,6 +315,7 @@ struct InboxView: View {
         let posts = item.transcript()
         let context = (item.root.map { [$0] } ?? []) + posts
         let visible = collapsed ? item.transcript(collapsed: true) : posts
+        let rows = ChannelTimelineRow.rows(in: visible, firstUnreadID: nil, expandedIDs: expandedMembershipIDs)
         let confirmed = Set((item.sentReplies ?? []).compactMap(\.pendingPostID))
         let queued = store.queuedMessages.filter { $0.unreadInboxItemID == item.id && !confirmed.contains($0.id) }
         let lastReplyID = queued.last?.id ?? item.sentReplies?.last?.id
@@ -333,7 +335,11 @@ struct InboxView: View {
                             .buttonStyle(.link).font(.callout).padding(.leading, 42)
                     }
                     UnreadMessagesDivider()
-                    ForEach(visible) { post in message(post, context: context, item: item).id(post.id) }
+                    ForEach(rows) { row in
+                        TimelinePostContent(row: row, expandedIDs: $expandedMembershipIDs) {
+                            message(visible[row.index], context: context, item: item)
+                        }.id(row.id)
+                    }
                     ForEach(queued) { reply in queuedReply(reply).id(reply.id) }
                 }
                 .padding(18).frame(maxWidth: .infinity, alignment: .topLeading)

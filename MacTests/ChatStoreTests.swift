@@ -256,6 +256,70 @@ final class ChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCanSwitchChatWhileThreadAndAttachmentWritesAreWaitingForDisk() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        let decoder = JSONDecoder()
+        let user = try decoder.decode(MMUser.self, from: Data(#"{"id":"me","username":"sam"}"#.utf8))
+        let channels = try ["c1", "c2"].map {
+            try decoder.decode(MMChannel.self, from: JSONSerialization.data(withJSONObject: group($0, time: 1)))
+        }
+        let store = ChatStore(disk: disk)
+        store.apply(WorkspaceSnapshot(user: user, channels: channels), client: try client(steps: []))
+        store.select("c1")
+        var fields = post("root", by: "me", text: "Diagram", time: 1)
+        fields["file_ids"] = ["plot"]
+        fields["metadata"] = ["files": [["id": "plot", "name": "diagram.png", "size": 20, "mime_type": "image/png", "extension": "png"]]]
+        let diagram = try decoder.decode(MMPost.self, from: JSONSerialization.data(withJSONObject: fields))
+        fields["message"] = "Updated diagram"
+        let edited = try decoder.decode(MMPost.self, from: JSONSerialization.data(withJSONObject: fields))
+        let reply = MMPost(pendingID: "reply", channelID: "c1", userID: "me", message: "Reply", rootID: diagram.id, createdAt: Date.now)
+
+        let locked = expectation(description: "Database queue is busy")
+        let release = DispatchSemaphore(value: 0)
+        let timedOut = OSAllocatedUnfairLock(initialState: false)
+        disk.enqueueWrite("me", { _ in
+            locked.fulfill()
+            if release.wait(timeout: .now() + 3) == .timedOut { timedOut.withLock { $0 = true } }
+        }, onError: { XCTFail($0.localizedDescription) })
+        await fulfillment(of: [locked], timeout: 3)
+        let submitted = expectation(description: "Thread and attachment writes started")
+        let write = Task { @MainActor in
+            store.retainPosts([diagram], in: "c1", hasOlder: false)
+            submitted.fulfill()
+            try await store.retainThread([edited, reply], rootID: diagram.id, in: "c1")
+        }
+        await fulfillment(of: [submitted], timeout: 3)
+        var incoming = post("live", by: "me", text: "New in a cold channel", time: 2)
+        incoming["channel_id"] = "c2"
+        let packet = ["event": "posted", "data": ["post": String(decoding: try JSONSerialization.data(withJSONObject: incoming), as: UTF8.self)]] as [String: Any]
+        let liveEvent = try decoder.decode(MMLiveEvent.self, from: JSONSerialization.data(withJSONObject: packet))
+        let received = expectation(description: "Live event delivered to a cold channel")
+        let update = Task { @MainActor in
+            received.fulfill()
+            await store.receive(liveEvent)
+        }
+        await fulfillment(of: [received], timeout: 3)
+        store.select("c2")
+        XCTAssertEqual(store.selectedID, "c2")
+        let timeline = store.cachedPosts(in: "c1")
+        XCTAssertEqual(timeline, [edited])
+        let later = MMPost(pendingID: "later", channelID: "c1", userID: "me", message: "Later", rootID: nil, createdAt: .now)
+        store.retainPosts(timeline + [later], in: "c1")
+        XCTAssertFalse(timedOut.withLock { $0 }, "The UI should switch before the database becomes available")
+        release.signal()
+        try await write.value
+        await update.value
+        try store.saveNow()
+        XCTAssertEqual(store.posts.map(\.id), ["live"])
+        XCTAssertEqual(try disk.history("me", channelID: "c2").map(\.id), ["live"])
+        XCTAssertEqual(try disk.thread("me", channelID: "c1", rootID: diagram.id).map(\.id), ["root", "reply"])
+        XCTAssertEqual(try disk.history("me", channelID: "c1"), [edited, later])
+        XCTAssertNotNil(try disk.withDatabase("me") { try $0.loadAttachments().records["plot"] })
+    }
+
+    @MainActor
     func testReconnectedLivePostDoesNotBridgeGapInCachedTimeline() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -273,7 +337,7 @@ final class ChatStoreTests: XCTestCase {
         await first.refresh()
         let json = try JSONSerialization.data(withJSONObject: live)
         let packet: [String: Any] = ["event": "posted", "data": ["post": String(decoding: json, as: UTF8.self)]]
-        first.receive(try JSONDecoder().decode(MMLiveEvent.self, from: JSONSerialization.data(withJSONObject: packet)))
+        await first.receive(try JSONDecoder().decode(MMLiveEvent.self, from: JSONSerialization.data(withJSONObject: packet)))
         try first.saveNow()
         let relaunched = ChatStore(disk: disk)
         relaunched.apply(try XCTUnwrap(disk.load("me")), client: connection)
@@ -303,18 +367,18 @@ final class ChatStoreTests: XCTestCase {
             let packet: [String: Any] = ["event": name, "data": values, "broadcast": ["channel_id": "c1"]]
             return try JSONDecoder().decode(MMLiveEvent.self, from: JSONSerialization.data(withJSONObject: packet))
         }
-        func deliver(_ type: String, _ message: String) throws {
+        func deliver(_ type: String, _ message: String) async throws {
             let json = try JSONSerialization.data(withJSONObject: post("live", by: "peer", text: message, time: 2))
-            store.receive(try event(type, ["post": String(decoding: json, as: UTF8.self)]))
+            await store.receive(try event(type, ["post": String(decoding: json, as: UTF8.self)]))
         }
-        try deliver("posted", "From another client")
+        try await deliver("posted", "From another client")
         XCTAssertEqual(store.posts.last?.message, "From another client")
-        try deliver("post_edited", "Edited live")
+        try await deliver("post_edited", "Edited live")
         XCTAssertEqual(store.posts.map(\.message), ["First", "Edited live"])
-        store.receive(try event("typing", ["user_id": "peer"]))
+        await store.receive(try event("typing", ["user_id": "peer"]))
         XCTAssertEqual(store.typingUsers(in: "c1"), ["alex"])
         XCTAssertEqual(store.typingUsers(in: "another"), [])
-        try deliver("post_deleted", "Edited live")
+        try await deliver("post_deleted", "Edited live")
         XCTAssertEqual(store.posts.map(\.id), ["prior"])
         XCTAssertEqual(store.revision(in: "c1"), 3)
     }

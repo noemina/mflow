@@ -1,15 +1,44 @@
 import AppKit
+import ImageIO
 import MFlowCore
 import SwiftUI
 
-/// Profile pictures and team icons, fetched once per session through the signed-in client.
-@MainActor
-@Observable
+private actor AvatarDecoder {
+    func cachedImage(at file: URL) -> CGImage? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return image(data)
+    }
+
+    func image(_ data: Data, caching file: URL? = nil) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        if let file {
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+        }
+        return thumbnail
+    }
+}
+
+/// Observe each image separately so a newly loaded avatar updates only its own rows.
+@MainActor @Observable
+private final class AvatarEntry {
+    var image: CGImage?
+    @ObservationIgnored var requested = false
+    @ObservationIgnored var retryAfter = Date.distantPast
+}
+
+@MainActor @Observable
 final class AvatarStore {
-    private(set) var images: [String: NSImage] = [:]
-    @ObservationIgnored private var requested: Set<String> = []
-    @ObservationIgnored private var retryAfter: [String: Date] = [:]
-    @ObservationIgnored private var client: MattermostClient?
+    @ObservationIgnored private var entries: [String: AvatarEntry] = [:]
+    private var client: MattermostClient?
+    private let decoder = AvatarDecoder()
     /// Known upload timestamps let us reuse a versioned disk cache across sessions.
     @ObservationIgnored var knownUser: (String) -> MMUser? = { _ in nil }
     @ObservationIgnored private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
@@ -17,49 +46,49 @@ final class AvatarStore {
 
     func configure(client: MattermostClient?) {
         guard self.client !== client else { return }
+        entries.removeAll()
         self.client = client
-        requested = []
-        retryAfter = [:]
-        images = [:]
     }
 
-    func userImage(_ id: String) -> NSImage? {
+    private func entry(for key: String) -> AvatarEntry {
+        if let existing = entries[key] { return existing }
+        let entry = AvatarEntry()
+        entries[key] = entry
+        return entry
+    }
+
+    func userImage(_ id: String) -> CGImage? {
+        guard !id.isEmpty, let client else { return nil }
         let version = knownUser(id)?.pictureVersion ?? 0
         let key = "u-\(id)-\(version)"
-        if let image = images[key] { return image }
-        guard !id.isEmpty, let client, (retryAfter[key] ?? .distantPast) <= .now,
-              requested.insert(key).inserted else { return nil }
+        let entry = entry(for: key)
+        if let image = entry.image { return image }
+        guard !entry.requested, entry.retryAfter <= .now else { return nil }
+        entry.requested = true
         Task {
-            defer { if self.client === client { requested.remove(key) } }
+            defer { entry.requested = false }
             let file = version > 0 ? directory?.appending(component: key) : nil
-            if let file, let cached = NSImage(contentsOf: file) { store(cached, key, client); return }
-            guard let data = try? await client.profileImage(userID: id), let image = NSImage(data: data) else {
-                if self.client === client { retryAfter[key] = .now.addingTimeInterval(15) }
-                return
-            }
+            if let file, let cached = await decoder.cachedImage(at: file) { entry.image = cached; return }
             guard self.client === client else { return }
-            store(image, key, client)
-            if let file, let directory {
-                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                try? data.write(to: file, options: .atomic)
+            if let data = try? await client.profileImage(userID: id), self.client === client,
+               let image = await decoder.image(data, caching: file) { entry.image = image }
+            else { entry.retryAfter = .now.addingTimeInterval(15) }
+        }
+        return nil
+    }
+
+    func teamImage(_ id: String) -> CGImage? {
+        guard !id.isEmpty, let client else { return nil }
+        let entry = entry(for: "t-" + id)
+        if let image = entry.image { return image }
+        guard !entry.requested else { return nil }
+        entry.requested = true
+        Task {
+            if let data = try? await client.teamIcon(teamID: id), self.client === client {
+                entry.image = await decoder.image(data)
             }
         }
         return nil
-    }
-
-    func teamImage(_ id: String) -> NSImage? {
-        let key = "t-" + id
-        if let image = images[key] { return image }
-        guard !id.isEmpty, let client, requested.insert(key).inserted else { return nil }
-        Task {
-            guard let data = try? await client.teamIcon(teamID: id), let image = NSImage(data: data) else { return }
-            store(image, key, client)
-        }
-        return nil
-    }
-
-    private func store(_ image: NSImage, _ key: String, _ source: MattermostClient) {
-        if client === source { images[key] = image }
     }
 }
 
@@ -73,7 +102,7 @@ struct WorkspaceAvatar: View {
 
     var body: some View {
         if let user, let image = avatars?.userImage(user) {
-            Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
+            Image(decorative: image, scale: 1).resizable().interpolation(.high).scaledToFill()
                 .frame(width: size, height: size).clipShape(Circle())
                 .accessibilityHidden(true)
         } else {
@@ -98,7 +127,7 @@ struct TeamIcon: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.28)
         if let image = avatars?.teamImage(team.id) {
-            Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
+            Image(decorative: image, scale: 1).resizable().interpolation(.high).scaledToFill()
                 .frame(width: size, height: size).clipShape(shape)
                 .accessibilityHidden(true)
         } else {

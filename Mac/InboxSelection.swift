@@ -104,7 +104,9 @@ struct InboxReplyField: NSViewRepresentable {
                 return true
             case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
                 parent.text = textView.string
-                parent.submit(NSApp.currentEvent?.modifierFlags.contains(.command) == true)
+                // The field handles Command-Return using the actual key event.
+                // A newline from the editor always leaves the conversation unread.
+                parent.submit(false)
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
                 control.window?.makeFirstResponder(nil)

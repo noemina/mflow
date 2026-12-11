@@ -288,7 +288,9 @@ final class WorkspacePresentationTests: XCTestCase {
         var snapshot = try PresentationFixture.snapshot()
         let channel = try XCTUnwrap(snapshot.channels.first { $0.id == "dm" })
         snapshot.history[channel.id] = try PresentationFixture.decode((0..<80).map { i in
-            PresentationFixture.post("message-\(i)", i.isMultiple(of: 2) ? "sam" : "alex", "Message \(i)", i, in: channel.id)
+            var post = PresentationFixture.post("message-\(i)", i.isMultiple(of: 2) ? "sam" : "alex", "Message \(i)", i, in: channel.id)
+            if (60...64).contains(i) { post["type"] = i.isMultiple(of: 2) ? "system_leave_team" : "system_join_channel" }
+            return post
         })
         func transcript(_ view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView, (scroll.documentView?.frame.height ?? 0) > 1000 { return scroll }
@@ -299,12 +301,13 @@ final class WorkspacePresentationTests: XCTestCase {
             if (value as? String) == text || (value as? NSAttributedString)?.string == text || view.accessibilityLabel() == text { return view }
             return view.subviews.lazy.compactMap { messageView(text, in: $0) }.first
         }
-        for minute in [32, 77, 0] {
+        for (minute, target) in [(32, nil), (77, nil), (0, nil), (59, nil), (32, 63)] as [(Int, Int?)] {
             let timestamp = minute == 0 ? 0 : PresentationFixture.base + minute * 60_000
             snapshot.inbox?.memberships[channel.id]?.lastViewedAt = Date(timeIntervalSince1970: Double(timestamp) / 1000)
             store.apply(snapshot, client: client)
             store.select(channel.id)
-            let controller = NSHostingController(rootView: ChannelScreen(store: store, channel: channel, independent: false, showFiles: {})
+            let controller = NSHostingController(rootView: ChannelScreen(store: store, channel: channel, independent: false,
+                                                                       targetPostID: target.map { "message-\($0)" }, showFiles: {})
                 .environment(\.accessibilityEnabled, true))
             let window = NSWindow(contentViewController: controller)
             window.isReleasedWhenClosed = false
@@ -318,13 +321,33 @@ final class WorkspacePresentationTests: XCTestCase {
             let document = try XCTUnwrap(scroll.documentView)
             let visible = scroll.documentVisibleRect
             let fraction = visible.minY / (document.frame.height - visible.height)
-            if minute == 32 { XCTAssertTrue((0.3...0.6).contains(fraction), "Expected the unread boundary, got \(fraction)") }
+            if minute == 59 {
+                XCTAssertNil(messageView("Message 60", in: document))
+                let next = try XCTUnwrap(messageView("Message 65", in: document))
+                let dividerHeight = NSHostingView(rootView: UnreadMessagesDivider()).fittingSize.height
+                let nextOffset = document.convert(next.bounds, from: next).minY - visible.minY
+                XCTAssertGreaterThan(nextOffset, dividerHeight)
+                XCTAssertLessThan(nextOffset, dividerHeight + 85)
+                // The disclosure is the first control below the unread divider.
+                let point = document.convert(CGPoint(x: visible.minX + 75, y: visible.minY + dividerHeight + 10), to: nil)
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                    NSApp.postEvent(event, atStart: false)
+                }
+                let deadline = ContinuousClock.now + .seconds(2)
+                while messageView("Message 60", in: document) == nil, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+            } else if target != nil { XCTAssertGreaterThan(fraction, 0.65, "Expected the linked membership notice") }
+            else if minute == 32 { XCTAssertTrue((0.3...0.6).contains(fraction), "Expected the unread boundary, got \(fraction)") }
             else { XCTAssertGreaterThan(fraction, 0.95) }
-            let index = minute == 0 ? 79 : minute + 1
-            let row = try XCTUnwrap(messageView("Message \(index)", in: document))
+            let index = target ?? (minute == 0 ? 79 : minute + 1)
+            let row = try XCTUnwrap(messageView("Message \(index)", in: document), "Missing message \(index) after opening at \(minute)")
             let frame = document.convert(row.bounds, from: row)
             XCTAssertTrue(visible.intersects(frame), "Expected message \(index) on screen")
-            if minute == 32 {
+            if minute == 32 && target == nil {
                 XCTAssertLessThan(frame.minY - visible.minY, 100, "The first unread row should start just below the marker at the top")
             }
         }
@@ -437,9 +460,9 @@ final class WorkspacePresentationTests: XCTestCase {
         emoji.configure(client: client)
         let name = "git-pull-request-open"
         let deadline = ContinuousClock.now + .seconds(3)
-        while emoji.image(named: name) == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        while emoji.artwork(named: name) == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(emoji.catalog?[name], "custom")
-        XCTAssertNotNil(emoji.image(named: name))
+        XCTAssertNotNil(emoji.artwork(named: name))
 
         let token = ":\(name):"
         func width(_ source: String, emoji: EmojiStore?) throws -> CGFloat {
@@ -448,7 +471,60 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertLessThan(try width("Opened \(token)", emoji: emoji), try width("Opened \(token)", emoji: nil))
         XCTAssertEqual(try width("`\(token)`", emoji: emoji), try width("`\(token)`", emoji: nil))
         emoji.configure(client: nil)
-        XCTAssertNil(emoji.image(named: name))
+        XCTAssertNil(emoji.artwork(named: name))
+    }
+
+    func testAnimatedEmojiKeepsFrameTimingAndPlaysInsideSelectableText() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: configuration)
+        let emoji = EmojiStore()
+        emoji.configure(client: client)
+        let name = "party-parrot"
+        let deadline = ContinuousClock.now + .seconds(3)
+        while emoji.artwork(named: name) == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let artwork = try XCTUnwrap(emoji.artwork(named: name))
+        XCTAssertEqual(artwork.frames.count, 2)
+        XCTAssertEqual(artwork.duration, 0.20, accuracy: 0.001)
+        XCTAssertEqual(artwork.keyTimes, [0, 0.25])
+        XCTAssertTrue(artwork.plays.isInfinite)
+        let colors = try artwork.frames.map { frame in
+            try XCTUnwrap(NSBitmapImageRep(cgImage: frame).colorAt(x: 0, y: 0)?.usingColorSpace(.deviceRGB))
+        }
+        XCTAssertGreaterThan(colors[0].redComponent, colors[0].blueComponent)
+        XCTAssertGreaterThan(colors[1].blueComponent, colors[1].redComponent)
+
+        let source = "Before :party-parrot: after :party-parrot: and `:party-parrot:`."
+        XCTAssertTrue(MessageInline.render(source, size: 13, emoji: emoji, animate: false).animated.isEmpty)
+        func message(_ source: String) -> some View {
+            ScrollView { MessageText(source: source).textSelection(.enabled) }.environment(emoji)
+        }
+        let host = NSHostingController(rootView: message(source))
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setContentSize(.init(width: 190, height: 120))
+        window.makeKeyAndOrderFront(nil)
+        func players(_ view: NSView) -> [NSView] {
+            let playing = view.layer?.animation(forKey: "frames") is CAKeyframeAnimation
+            return (playing ? [view] : []) + view.subviews.flatMap(players)
+        }
+        let mounted = ContinuousClock.now + .seconds(2)
+        let expected = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 2
+        while players(host.view).count != expected, ContinuousClock.now < mounted {
+            host.view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let playing = players(host.view)
+        XCTAssertEqual(playing.count, expected, "Each visible shortcode animates when motion is enabled and the code span stays literal")
+        for view in playing {
+            XCTAssertGreaterThan(view.bounds.width, 8)
+            XCTAssertLessThan(view.bounds.width, 24)
+        }
+        host.rootView = message("No emoji")
+        let changed = ContinuousClock.now + .seconds(2)
+        while !players(host.view).isEmpty, ContinuousClock.now < changed { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(players(host.view).isEmpty)
     }
 
     func testJumpOperatorsAndMarkdownBlocks() {
@@ -734,8 +810,15 @@ private final class PresentationProtocol: URLProtocol {
                 payload = (0..<200).map { ["id": "e\($0)", "name": "emoji-\($0)"] }
             } else {
                 XCTAssertTrue(query.contains(URLQueryItem(name: "page", value: "1")))
-                payload = [["id": "custom", "name": "git-pull-request-open"]]
+                payload = [["id": "custom", "name": "git-pull-request-open"], ["id": "parrot", "name": "party-parrot"]]
             }
+        case "/api/v4/emoji/parrot/image":
+            // Two GIF frames, red for 50 ms and blue for 150 ms, looping indefinitely.
+            let gif = Data(base64Encoded: "R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQABQAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBDwABACwAAAAABAAEAIEAAP8AAAAAAAAAAAAICQABCBxIsCCAgAA7")!
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/gif"])!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: gif)
+            client?.urlProtocolDidFinishLoading(self)
+            return
         case "/api/v4/emoji/custom/image":
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "image/*")

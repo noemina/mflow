@@ -248,7 +248,7 @@ final class AttachmentTests: XCTestCase {
         let state = AttachmentWindowState()
         let owner = UUID()
         let content = VStack(spacing: 0) {
-            AttachmentCard(file: file, context: [file], store: attachments)
+            AttachmentCard(file: file, context: { [file] }, store: attachments)
                 .frame(width: 240, height: 150)
             ChannelComposer(store: store, key: "channel", channelID: "channel", rootID: nil,
                             placeholder: "Message", text: .constant(""), isSending: false, send: {})

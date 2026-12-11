@@ -41,18 +41,17 @@ struct PostAttachments: View {
 
     var body: some View {
         let files = store.files(for: post)
-        let ordered = context.flatMap { store.files(for: $0) }
         VStack(alignment: .leading, spacing: 8) {
             ForEach(groups(files), id: \.first?.id) { group in
                 if group.count > 1 {
                     ViewThatFits(in: .horizontal) {
                         HStack(alignment: .top, spacing: 8) {
-                            ForEach(group) { file in card(file, ordered).frame(minWidth: 150, maxWidth: 500) }
+                            ForEach(group) { file in card(file).frame(minWidth: 150, maxWidth: 500) }
                         }
-                        VStack(alignment: .leading, spacing: 8) { ForEach(group) { card($0, ordered) } }
+                        VStack(alignment: .leading, spacing: 8) { ForEach(group) { card($0) } }
                     }
                 } else if let file = group.first {
-                    card(file, ordered)
+                    card(file)
                 }
             }
             if files.count < post.fileIDs.count {
@@ -69,8 +68,8 @@ struct PostAttachments: View {
         .task(id: post) { await store.resolveMetadata(for: post) }
     }
 
-    private func card(_ file: MMFile, _ ordered: [MMFile]) -> some View {
-        AttachmentCard(file: file, context: ordered, store: store)
+    private func card(_ file: MMFile) -> some View {
+        AttachmentCard(file: file, context: { context.flatMap { store.files(for: $0) } }, store: store)
     }
 
     private func groups(_ files: [MMFile]) -> [[MMFile]] {
@@ -87,7 +86,7 @@ struct PostAttachments: View {
 
 struct AttachmentCard: View {
     let file: MMFile
-    let context: [MMFile]
+    let context: () -> [MMFile]
     let store: AttachmentStore
     var compact = false
     var emphasizeSelection = true
@@ -152,7 +151,7 @@ struct AttachmentCard: View {
                         if count > 4 { Text("+\(count - 4)").font(.caption).foregroundStyle(.secondary) }
                     }.padding(8)
                     Divider()
-                    Button { store.quickLook(file, among: context, in: state) } label: {
+                    Button { store.quickLook(file, among: context(), in: state) } label: {
                         Label("Quick Look", systemImage: "eye").font(.caption)
                     }.buttonStyle(.link).padding(.horizontal, 10).padding(.vertical, 6)
                 }
@@ -168,11 +167,11 @@ struct AttachmentCard: View {
         }
         .contentShape(.rect(cornerRadius: 11))
         .focusable().focusEffectDisabled().focused($keyboardFocus)
-        .onChange(of: keyboardFocus) { if keyboardFocus { state?.select(file, among: context, owner: spaceOwner) } }
+        .onChange(of: keyboardFocus) { if keyboardFocus { state?.select(file, among: context(), owner: spaceOwner) } }
         .onChange(of: state?.selectedID) { if state?.selectedID != file.id { keyboardFocus = false } }
         .onKeyPress(.space, phases: .down) { press in
             guard press.modifiers.isEmpty, keyboardFocus else { return .ignored }
-            store.quickLook(file, among: context, in: state)
+            store.quickLook(file, among: context(), in: state)
             return .handled
         }
         .onKeyPress(.escape) {
@@ -189,15 +188,15 @@ struct AttachmentCard: View {
                 keyboardFocus = false
             } else {
                 keyboardFocus = true
-                state?.select(file, among: context, owner: spaceOwner)
+                state?.select(file, among: context(), owner: spaceOwner)
             }
         }
         .onHover { hovering in
-            state?.hover(file, among: context, inside: hovering)
+            state?.hover(file, among: hovering ? context() : [], inside: hovering)
         }
         .contextMenu {
             Button("Save As…") { store.saveAs(file) }
-            Button("Quick Look") { store.quickLook(file, among: context, in: state) }
+            Button("Quick Look") { store.quickLook(file, among: context(), in: state) }
             Button("Open in Default App") { store.open(file) }
             if plot {
                 Button("Copy as PNG") { store.copyPNG(file) }
@@ -208,7 +207,7 @@ struct AttachmentCard: View {
         .onDrag { store.dragProvider(for: file) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(file.name)
-        .accessibilityAction(named: "Quick Look") { store.quickLook(file, among: context, in: state) }
+        .accessibilityAction(named: "Quick Look") { store.quickLook(file, among: context(), in: state) }
         .help("Space to Quick Look · Double-click to open")
         .task(id: file) { await store.prepare(file) }
     }

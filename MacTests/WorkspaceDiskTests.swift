@@ -62,7 +62,7 @@ final class WorkspaceDiskTests: XCTestCase {
         XCTAssertNil(try reload.load("me"))
     }
 
-    func testSparseThreadDoesNotFillGapsAndSharesTheChannelRetentionLimit() throws {
+    func testSparseThreadDoesNotFillGapsAndSharesTheChannelRetentionLimit() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let disk = WorkspaceDisk(root: root)
@@ -72,25 +72,25 @@ final class WorkspaceDiskTests: XCTestCase {
         let full = [post(399, in: "a", message: "Edited root"),
                     post(400, in: "a", root: "p399", message: "Reply one"),
                     post(401, in: "a", root: "p399", message: "Reply two")]
-        try disk.saveThread(full, account: "me", channelID: "a", rootID: "p399")
+        let committed = try await disk.saveThread(full, account: "me", channelID: "a", rootID: "p399")
 
         let timeline = try disk.history("me", channelID: "a")
         XCTAssertEqual(timeline.count, 398)
         XCTAssertEqual(timeline.first?.id, "p2")
         XCTAssertEqual(timeline.last?.message, "Edited root")
-        XCTAssertEqual(try disk.hasOlder("me", channelID: "a"), true)
+        XCTAssertEqual(committed.hasOlder, true)
         XCTAssertEqual(try disk.thread("me", channelID: "a", rootID: "p399"), full)
         XCTAssertEqual(try disk.recentThreads("me", channelID: "a")["a"]?.first?.title, "Edited root")
         XCTAssertEqual(try disk.searchPosts("me", text: "", before: nil, excludingTimelineChannels: ["a"]) { _ in true }.map(\.id),
                        ["p401", "p400"])
 
-        try disk.saveThread([full[0], full[2]], account: "me", channelID: "a", rootID: "p399")
+        try await disk.saveThread([full[0], full[2]], account: "me", channelID: "a", rootID: "p399")
         XCTAssertEqual(try disk.thread("me", channelID: "a", rootID: "p399").map(\.id), ["p399", "p401"])
         let edit = post(401, in: "a", root: "p399", message: "Edited reply")
-        try disk.updateCachedPost(edit, account: "me")
+        _ = try await disk.updateCachedPost(edit, removed: false, account: "me")
         XCTAssertEqual(try disk.thread("me", channelID: "a", rootID: "p399").last, edit)
         XCTAssertEqual(try disk.history("me", channelID: "a").last?.id, "p399")
-        try disk.deletePost("p401", account: "me")
+        _ = try await disk.updateCachedPost(edit, removed: true, account: "me")
         XCTAssertEqual(try disk.thread("me", channelID: "a", rootID: "p399").map(\.id), ["p399"])
         try disk.remove("me")
         XCTAssertTrue(try disk.searchPosts("me", text: "", before: nil) { _ in true }.isEmpty)

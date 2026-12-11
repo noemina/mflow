@@ -215,9 +215,13 @@ struct ChannelThread: View {
             guard store.client === client else { return }
             let concurrent = posts.filter { !known.contains($0.id) }
             let refreshed = store.merged(concurrent, fetched.filter { $0.channelID == channel.id })
-            display(refreshed)
-            try store.retainThread(refreshed, rootID: rootID, in: channel.id)
+            let changed = refreshed != posts
+            if changed { display(refreshed) }
             loadedLatest = true
+            if changed || errorText != nil {
+                try await store.retainThread(refreshed, rootID: rootID, in: channel.id)
+                try Task.checkCancellation()
+            }
             await store.resolveAuthors(posts)
             errorText = nil
         } catch { if !Task.isCancelled { errorText = error.localizedDescription } }

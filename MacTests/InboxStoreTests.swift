@@ -46,6 +46,35 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(summary?.latest?.id, "r3")
     }
 
+    func testMembershipDisclosuresRespectDatesUnreadBoundariesAndMessageTargets() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let types = ["system_join_channel", "system_leave_team", "system_guest_join_channel", "system_join_leave",
+                     "system_add_to_team", "system_header_change", "", "system_remove_from_team", "system_leave_channel"]
+        let roots: [MMPost] = try types.enumerated().map { index, type in
+            // A real message deliberately uses the same text as a system notice.
+            try decode(MMPost.self, ["id": "p\(index)", "channel_id": "room", "user_id": "member",
+                                     "message": "Sam left the team.", "type": type,
+                                     "create_at": (index < 4 ? 0 : 86_400_000) + index * 1000])
+        }
+        func rows(expanded: Set<String> = [], target: String? = nil) -> [ChannelTimelineRow] {
+            ChannelTimelineRow.rows(in: roots, firstUnreadID: "p2", expandedIDs: expanded,
+                                    revealing: target, calendar: calendar)
+        }
+        XCTAssertEqual(rows().map(\.id), ["p0", "p2", "p4", "p5", "p6", "p7"])
+        guard case let .membership(unread, expanded: false) = rows()[1].content else {
+            return XCTFail("The unread divider should begin a separate collapsed group")
+        }
+        XCTAssertEqual(unread.map(\.id), ["p2", "p3"])
+        XCTAssertEqual(rows(expanded: ["p0"]).map(\.id), ["p0", "p1", "p2", "p4", "p5", "p6", "p7"])
+        let revealed = rows(target: "p8")
+        XCTAssertEqual(revealed.map(\.id), ["p0", "p2", "p4", "p5", "p6", "p7", "p8"])
+        guard case .membershipDetail = revealed.last?.content else { return XCTFail("The linked notice needs its own scroll target") }
+        guard case .message = revealed[3].content, case .message = revealed[4].content else {
+            return XCTFail("Other system events and ordinary posts should stay in the conversation")
+        }
+    }
+
     func testInboxListGroupsItemsByKindAndKeepsStoreOrderInsideAGroup() throws {
         let c = try channel("c")
         func item(_ id: String, _ kind: InboxKind) throws -> InboxItem {

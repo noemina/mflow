@@ -72,6 +72,7 @@ struct ChannelMessageRow: View {
     var delete: () -> Void
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
     @State private var hovered = false
+    @State private var hasHovered = false
     @State private var emojiPicker = false
 
     var body: some View {
@@ -106,31 +107,39 @@ struct ChannelMessageRow: View {
                     in: RoundedRectangle(cornerRadius: 12))
         .frame(minHeight: 28)
         .overlay(alignment: .topTrailing) {
-            HStack(spacing: 6) {
-                Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
-                Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
-                Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark", action: save)
-                    .help(saved ? "Remove from Saved" : "Save message")
-                Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
-                    .menuStyle(.borderlessButton).fixedSize().help("More actions")
-            }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, 5)
-                .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
-                .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-                .padding(.trailing, 8)
-                .opacity(hovered || emojiPicker ? 1 : 0)
-                .disabled(!hovered && !emojiPicker)
-                .allowsHitTesting(hovered || emojiPicker)
-                .accessibilityHidden(!hovered && !emojiPicker)
-                .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
-                    emojiPicker = false
-                    let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }
-                    react(name, !selected)
-                } }
+            if hasHovered || emojiPicker { actionBar }
         }
         .contentShape(Rectangle())
-        .onHover { hovered = $0 }
+        .onHover { inside in
+            hovered = inside
+            if inside { hasHovered = true }
+        }
         .contextMenu { messageActions }
     }
+    // Mount the controls on first use. Keeping the anchor alive lets its menu outlive a hover.
+    private var actionBar: some View {
+        HStack(spacing: 6) {
+            Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
+            Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
+            Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark", action: save)
+                .help(saved ? "Remove from Saved" : "Save message")
+            Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
+                .menuStyle(.borderlessButton).fixedSize().help("More actions")
+        }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, 5)
+            .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
+            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+            .padding(.trailing, 8)
+            .opacity(hovered || emojiPicker ? 1 : 0)
+            .disabled(!hovered && !emojiPicker)
+            .allowsHitTesting(hovered || emojiPicker)
+            .accessibilityHidden(!hovered && !emojiPicker)
+            .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
+                emojiPicker = false
+                let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }
+                react(name, !selected)
+            } }
+    }
+
     private var author: String { store.users[post.userID]?.displayName ?? (post.userID.isEmpty ? "System" : "Member " + String(post.userID.prefix(6))) }
     @ViewBuilder private var reactionButtons: some View {
         let groups = Dictionary(grouping: post.reactions, by: \.emojiName)
@@ -140,7 +149,9 @@ struct ChannelMessageRow: View {
             Button { react(name, !selected) } label: {
                 HStack(spacing: 3) {
                     if let symbol = EmojiChooser.unicode(for: name) { Text(verbatim: symbol) }
-                    else if let glyph = emoji?.glyph(named: name, size: 14) { glyph }
+                    else if let artwork = emoji?.artwork(named: name) {
+                        EmojiImage(artwork: artwork).frame(width: 14, height: 14)
+                    }
                     else { Text(verbatim: ":\(name):") }
                     Text(reactions.count, format: .number)
                 }.font(.caption.weight(.medium)).padding(.horizontal, 7).padding(.vertical, 3)
@@ -249,22 +260,27 @@ struct CopyMessageLink: View {
 struct ChannelMarkdown: View {
     let text: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .code(let text):
-                    ScrollView(.horizontal) {
-                        Text(verbatim: text).font(.system(.body, design: .monospaced)).textSelection(.enabled).padding(8)
-                    }.background(.quaternary.opacity(0.45), in: .rect(cornerRadius: 6))
-                case .heading(let level, let text):
-                    inline(text).font(level == 1 ? .title2 : level == 2 ? .title3 : .headline).fontWeight(.semibold)
-                case .quote(let text):
-                    HStack(spacing: 8) {
-                        RoundedRectangle(cornerRadius: 2).fill(.tertiary).frame(width: 3)
-                        inline(text).foregroundStyle(.secondary)
-                    }.fixedSize(horizontal: false, vertical: true)
-                case .rule: Divider().padding(.vertical, 3)
-                case .paragraph(let text): inline(text)
+        let blocks = Self.blocks(text)
+        if blocks.count == 1, case let .paragraph(paragraph) = blocks[0] {
+            inline(paragraph)
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                    switch block {
+                    case .code(let text):
+                        ScrollView(.horizontal) {
+                            Text(verbatim: text).font(.system(.body, design: .monospaced)).textSelection(.enabled).padding(8)
+                        }.background(.quaternary.opacity(0.45), in: .rect(cornerRadius: 6))
+                    case .heading(let level, let text):
+                        inline(text).font(level == 1 ? .title2 : level == 2 ? .title3 : .headline).fontWeight(.semibold)
+                    case .quote(let text):
+                        HStack(spacing: 8) {
+                            RoundedRectangle(cornerRadius: 2).fill(.tertiary).frame(width: 3)
+                            inline(text).foregroundStyle(.secondary)
+                        }.fixedSize(horizontal: false, vertical: true)
+                    case .rule: Divider().padding(.vertical, 3)
+                    case .paragraph(let text): inline(text)
+                    }
                 }
             }
         }

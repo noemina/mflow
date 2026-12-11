@@ -39,11 +39,61 @@ enum MessageInline {
         return (markdown, formulas)
     }
 
+    private enum Piece {
+        case literal(Text)
+        case shortcode(String, Text)
+    }
+
+    private final class Prepared {
+        let pieces: [Piece]
+        let hasLinks: Bool
+        init(pieces: [Piece], hasLinks: Bool) { self.pieces = pieces; self.hasLinks = hasLinks }
+    }
+
+    // Parsed content and typeset formulas are independent of the current workspace's emoji catalog.
+    private static let prepared: NSCache<NSString, Prepared> = {
+        let cache = NSCache<NSString, Prepared>()
+        cache.countLimit = 1024
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
+    static func clearCache() { prepared.removeAllObjects() }
+
     static func text(_ source: String, size: CGFloat = NSFont.systemFontSize, emoji: EmojiStore? = nil) -> Text {
         render(source, size: size, emoji: emoji).text
     }
 
-    static func render(_ source: String, size: CGFloat, emoji: EmojiStore?) -> (text: Text, hasLinks: Bool) {
+    struct Rendered {
+        var text = Text(verbatim: "")
+        var animated: [String: EmojiArtwork] = [:]
+        let hasLinks: Bool
+    }
+
+    static func render(_ source: String, size: CGFloat, emoji: EmojiStore?, animate: Bool = false) -> Rendered {
+        let content = parsed(source, size: size)
+        var result = Rendered(hasLinks: content.hasLinks)
+        for piece in content.pieces {
+            let text: Text
+            switch piece {
+            case let .literal(literal): text = literal
+            case let .shortcode(name, fallback):
+                if let artwork = emoji?.artwork(named: name) {
+                    if animate && artwork.isAnimated {
+                        result.animated[name] = artwork
+                        text = artwork.glyph(name: name, size: size + 1, placeholder: true).customAttribute(InlineEmoji(name: name))
+                    } else { text = artwork.glyph(name: name, size: size + 1) }
+                } else { text = fallback }
+            }
+            if content.pieces.count == 1 { result.text = text }
+            else { result.text = Text("\(result.text)\(text)") }
+        }
+        return result
+    }
+
+    private static func parsed(_ source: String, size: CGFloat) -> Prepared {
+        let key = "\(size)|\(source)" as NSString
+        if let cached = prepared.object(forKey: key) { return cached }
         var marker = "\u{fffc}"
         while source.contains(marker) { marker += "\u{fffc}" }
         let (markdown, formulas) = prepare(source, marker: marker)
@@ -57,13 +107,11 @@ enum MessageInline {
             formatted[range].link = url
         }
         let hasLinks = formatted.runs.contains { $0.link != nil }
-
         var remaining = formatted[formatted.startIndex..<formatted.endIndex]
-        guard !formulas.isEmpty else { return (fragment(remaining, size: size, emoji: emoji), hasLinks) }
-        var result = Text(verbatim: "")
+        var pieces: [Piece] = []
         for formula in formulas {
             guard let range = remaining.range(of: marker) else { break }
-            let prefix = fragment(remaining[..<range.lowerBound], size: size, emoji: emoji)
+            append(remaining[..<range.lowerBound], to: &pieces)
             var math = MathImage(latex: formula.latex, fontSize: size, textColor: .black, labelMode: .text)
             let (_, image, layout) = math.asImage()
             var equation = Text(verbatim: formula.source)
@@ -71,25 +119,30 @@ enum MessageInline {
                 let glyph = Image(nsImage: image).renderingMode(.template)
                 equation = Text(glyph).baselineOffset(-layout.descent).accessibilityLabel(formula.latex)
             }
-            result = Text("\(result)\(prefix)\(equation)")
+            pieces.append(.literal(equation))
             remaining = remaining[range.upperBound...]
         }
-        return (Text("\(result)\(fragment(remaining, size: size, emoji: emoji))"), hasLinks)
+        append(remaining, to: &pieces)
+        let result = Prepared(pieces: pieces, hasLinks: hasLinks)
+        prepared.setObject(result, forKey: key, cost: source.utf8.count + 128 * pieces.count)
+        return result
     }
 
-    private static func fragment(_ slice: AttributedSubstring, size: CGFloat, emoji: EmojiStore?) -> Text {
+    private static func append(_ slice: AttributedSubstring, to pieces: inout [Piece]) {
+        guard !slice.characters.isEmpty else { return }
         let string = AttributedString(slice)
-        guard string.runs.contains(where: { $0.link != nil }) || string.characters.contains(":") else { return Text(string) }
-        var result = Text(verbatim: "")
+        guard string.runs.contains(where: { $0.link != nil }) || string.characters.contains(":") else {
+            pieces.append(.literal(Text(string)))
+            return
+        }
         for run in string.runs {
             let part = AttributedString(string[run.range])
             if run.link != nil {
-                let linked = Text(part).customAttribute(MessageLink())
-                result = Text("\(result)\(linked)")
+                pieces.append(.literal(Text(part).customAttribute(MessageLink())))
                 continue
             }
             if run.inlinePresentationIntent?.contains(.code) == true {
-                result = Text("\(result)\(Text(part))")
+                pieces.append(.literal(Text(part)))
                 continue
             }
             let visible = String(part.characters)
@@ -98,17 +151,17 @@ enum MessageInline {
                 guard let token = Range(match.range, in: visible), let range = Range(token, in: part),
                       let captured = Range(match.range(at: 1), in: visible) else { continue }
                 let name = String(visible[captured])
-                guard let glyph = EmojiChooser.unicode(for: name).map({ Text(verbatim: $0) })
-                        ?? emoji?.glyph(named: name, size: size + 1) else { continue }
-                let prefix = Text(AttributedString(part[start..<range.lowerBound]))
-                result = Text("\(result)\(prefix)\(glyph)")
+                if start < range.lowerBound { pieces.append(.literal(Text(AttributedString(part[start..<range.lowerBound])))) }
+                if let unicode = EmojiChooser.unicode(for: name) { pieces.append(.literal(Text(verbatim: unicode))) }
+                else { pieces.append(.shortcode(name, Text(AttributedString(part[range])))) }
                 start = range.upperBound
             }
-            result = Text("\(result)\(Text(AttributedString(part[start...])))")
+            if start < part.endIndex { pieces.append(.literal(Text(AttributedString(part[start...])))) }
         }
-        return result
     }
 }
+
+private struct InlineEmoji: TextAttribute { let name: String }
 
 private struct MessageLink: TextAttribute {}
 
@@ -118,10 +171,35 @@ struct MessageText: View {
     var size = NSFont.systemFontSize
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion: Bool
+
     var body: some View {
-        let rendered = MessageInline.render(source, size: size, emoji: emoji)
+        let rendered = MessageInline.render(source, size: size, emoji: emoji, animate: !reduceMotion)
         let text = Text("\(Text(verbatim: prefix))\(rendered.text)")
-        if rendered.hasLinks { text.modifier(LinkPointer()) } else { text }
+        let linked = Group { if rendered.hasLinks { text.modifier(LinkPointer()) } else { text } }
+        if rendered.animated.isEmpty { linked }
+        else {
+            linked.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+                GeometryReader { proxy in
+                    let placements = layouts.flatMap { anchored in
+                        let origin = proxy[anchored.origin]
+                        return anchored.layout.flatMap { line in
+                            line.flatMap { run -> [(EmojiArtwork, CGRect)] in
+                                guard let name = run[InlineEmoji.self]?.name, let artwork = rendered.animated[name] else { return [] }
+                                return run.map { (artwork, $0.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y)) }
+                            }
+                        }
+                    }
+                    ForEach(Array(placements.enumerated()), id: \.offset) { _, placement in
+                        let (artwork, rect) = placement
+                        EmojiImage(artwork: artwork)
+                            .frame(width: rect.width, height: rect.height)
+                            .position(x: rect.midX, y: rect.midY)
+                    }
+                }
+                .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
     }
 }
 
@@ -132,7 +210,10 @@ struct MessageLinkRects: PreferenceKey {
 
 /// Use SwiftUI's actual wrapped glyph positions and leave text selection and link activation to Text.
 private struct LinkPointer: ViewModifier {
-    @State private var rects: [CGRect] = []
+    // Layout writes the hit regions; pointer events read them. Moving a link
+    // during scrolling must not invalidate the text and trigger another layout.
+    private final class Regions { var rects: [CGRect] = [] }
+    @State private var regions = Regions()
     @State private var overLink = false
 
     func body(content: Content) -> some View {
@@ -146,13 +227,14 @@ private struct LinkPointer: ViewModifier {
                         }
                     }
                 }
-                Color.clear.preference(key: MessageLinkRects.self, value: rects)
+                Color.clear
+                    .onChange(of: rects, initial: true) { _, bounds in regions.rects = bounds }
+                    .preference(key: MessageLinkRects.self, value: rects)
             }
         }
-        .onPreferenceChange(MessageLinkRects.self) { rects = $0 }
         .onContinuousHover { phase in
             switch phase {
-            case .active(let point): overLink = rects.contains { $0.contains(point) }
+            case .active(let point): overLink = regions.rects.contains { $0.contains(point) }
             case .ended: overLink = false
             }
         }

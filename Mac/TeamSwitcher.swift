@@ -9,13 +9,13 @@ struct TeamActivity: Equatable {
 }
 
 extension ChatStore {
-    func activity(inTeam id: String) -> TeamActivity {
-        var result = TeamActivity()
-        for channel in channels where channel.teamID == id && !channel.isDM {
+    var activityByTeam: [String: TeamActivity] {
+        var result: [String: TeamActivity] = [:]
+        for channel in sidebarChannels where !channel.teamID.isEmpty {
             let level = inbox.level(for: channel)
             guard level != .muted else { continue }
-            result.mentions += inbox.mentions(in: channel)
-            if level != .quiet, inbox.unread(in: channel) > 0 { result.channels += 1 }
+            result[channel.teamID, default: TeamActivity()].mentions += inbox.mentions(in: channel)
+            if level != .quiet, inbox.unread(in: channel) > 0 { result[channel.teamID, default: TeamActivity()].channels += 1 }
         }
         return result
     }
@@ -37,7 +37,7 @@ struct TeamSwitcher: View {
 
     var body: some View {
         let teams = matches
-        let activity = Dictionary(uniqueKeysWithValues: teams.map { ($0.id, store.activity(inTeam: $0.id)) })
+        let activity = store.activityByTeam
         let news = teams.filter { activity[$0.id]?.hasNews == true }
         let quiet = teams.filter { activity[$0.id]?.hasNews != true }
         VStack(spacing: 0) {

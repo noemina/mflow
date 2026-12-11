@@ -84,7 +84,10 @@ final class InboxStore {
               scope.channelIDs?.contains(channel.id) != false else { return }
         lastRead = nil
     }
-    private(set) var snapshot = InboxSnapshot()
+    private(set) var snapshot = InboxSnapshot() {
+        didSet { unreadByChannel = nil }
+    }
+    @ObservationIgnored private var unreadByChannel: [String: Int]?
     private(set) var errorMessage: String?
     private(set) var busy = false
     private(set) var loadProgress: (completed: Int, total: Int)?
@@ -128,8 +131,16 @@ final class InboxStore {
             return ($0.since, $0.id) < ($1.since, $1.id)
         }
     }
-    var totalUnread: Int { items.reduce(0) { $0 + $1.unreadCount } }
-    func count(for kind: InboxKind) -> Int { items.filter { $0.kind == kind }.reduce(0) { $0 + $1.unreadCount } }
+    var totalUnread: Int { visibleUnreadCount() }
+    func count(for kind: InboxKind) -> Int { visibleUnreadCount(kind: kind) }
+    private func visibleUnreadCount(kind: InboxKind? = nil) -> Int {
+        let now = Date.now
+        let snoozed = snapshot.snoozed
+        return snapshot.items.reduce(0) { count, item in
+            guard (kind == nil || kind == item.kind), (snoozed[item.id] ?? .distantPast) <= now else { return count }
+            return count + item.unreadCount
+        }
+    }
     func isFollowing(thread rootID: String) -> Bool { snapshot.threads[rootID] != nil }
     func threadReadDate(_ rootID: String, in channelID: String) -> Date? {
         if let thread = snapshot.threads[rootID] { return thread.unreadReplies > 0 ? thread.lastViewedAt : nil }
@@ -158,7 +169,12 @@ final class InboxStore {
     func unread(in channel: MMChannel) -> Int {
         let minimum = snapshot.keptUnread?.contains(channel.id) == true ? 1 : 0
         if snapshot.hasLoadedMemberships, Self.isDirect(channel) || level(for: channel) == .everything {
-            return max(minimum, snapshot.items.filter { $0.channel.id == channel.id }.reduce(0) { $0 + $1.unreadCount })
+            if unreadByChannel == nil {
+                unreadByChannel = snapshot.items.reduce(into: [:]) { counts, item in
+                    counts[item.channel.id, default: 0] += item.unreadCount
+                }
+            }
+            return max(minimum, unreadByChannel?[channel.id] ?? 0)
         }
         return max(minimum, memberships[channel.id]?.unread(in: channel, collapsed: snapshot.collapsed && !Self.isDirect(channel)) ?? 0)
     }

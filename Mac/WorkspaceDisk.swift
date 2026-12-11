@@ -154,6 +154,15 @@ final class WorkspaceDisk: @unchecked Sendable {
         try queue.sync { try body(database(account)) }
     }
 
+    /// Submit in caller order. Subsequent synchronous reads and account cleanup share the same queue.
+    func enqueueWrite(_ account: String, _ body: @escaping @Sendable (WorkspaceDatabase) throws -> Void,
+                      onError: @escaping @MainActor @Sendable (Error) -> Void) {
+        queue.async {
+            do { try body(self.database(account)) }
+            catch { Task { @MainActor in onError(error) } }
+        }
+    }
+
     private func withExistingDatabase<T>(_ account: String, default missing: T,
                                          _ body: (WorkspaceDatabase) throws -> T) throws -> T {
         try queue.sync {
@@ -225,12 +234,6 @@ final class WorkspaceDisk: @unchecked Sendable {
         }
     }
 
-    func hasOlder(_ account: String, channelID: String) throws -> Bool? {
-        try withExistingDatabase(account, default: nil) { db in
-            try db.query("SELECT has_older FROM timelines WHERE channel = ?", [.text(channelID)]) { $0.integer(0) != 0 }.first
-        }
-    }
-
     func thread(_ account: String, channelID: String, rootID: String) throws -> [MMPost] {
         try withExistingDatabase(account, default: []) { db in
             try db.query("""
@@ -239,57 +242,56 @@ final class WorkspaceDisk: @unchecked Sendable {
         }
     }
 
-    func saveThread(_ posts: [MMPost], account: String, channelID: String, rootID: String) throws {
-        try withDatabase(account) { db in
-            try db.transaction { try db.saveThread(posts, channel: channelID, root: rootID) }
-            recentTimelines.withLock { $0.removeAll { $0.account == account && $0.channel == channelID } }
-        }
-    }
-
-    func updateCachedPost(_ post: MMPost, account: String) throws {
-        try withExistingDatabase(account, default: ()) { db in
-            try db.transaction {
-                let cached = try db.query("SELECT 1 FROM posts WHERE id = ? AND channel = ?",
-                                          [.text(post.id), .text(post.channelID)]) { $0.integer(0) }
-                if !cached.isEmpty { try db.putPost(post, inTimeline: false) }
+    @MainActor func updateCachedPost(_ post: MMPost, removed: Bool, account: String) async throws -> [TransferThread]? {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result {
+                    guard FileManager.default.fileExists(atPath: try self.file(account).path) else { return nil }
+                    let db = try self.database(account)
+                    if removed {
+                        try db.execute("DELETE FROM posts WHERE id = ? AND channel = ?", [.text(post.id), .text(post.channelID)])
+                    } else {
+                        try db.transaction {
+                            let cached = try db.query("SELECT 1 FROM posts WHERE id = ? AND channel = ?",
+                                                      [.text(post.id), .text(post.channelID)]) { $0.integer(0) }
+                            if !cached.isEmpty { try db.putPost(post, inTimeline: false) }
+                        }
+                    }
+                    self.recentTimelines.withLock { $0.removeAll { $0.account == account && $0.channel == post.channelID } }
+                    return try self.recentThreads(in: db, channelID: post.channelID)[post.channelID]
+                })
             }
-            recentTimelines.withLock { $0.removeAll { $0.account == account && $0.channel == post.channelID } }
-        }
-    }
-
-    func deletePost(_ id: String, account: String) throws {
-        try withExistingDatabase(account, default: ()) { db in
-            try db.execute("DELETE FROM posts WHERE id = ?", [.text(id)])
-            recentTimelines.withLock { $0.removeAll { $0.account == account && $0.posts.contains { $0.id == id } } }
         }
     }
 
     func recentThreads(_ account: String, channelID: String? = nil) throws -> [String: [TransferThread]] {
-        try withExistingDatabase(account, default: [:]) { db in
-            // Prefer the root's title. A cached reply also represents a thread if its root is outside the window.
-            let scope = channelID == nil ? "" : " AND channel = ?"
-            let bindings = channelID.map { [SQLValue.text($0)] } ?? []
-            let sql = """
-                WITH activity AS (
-                    SELECT channel, thread, message, created, id,
-                           row_number() OVER (PARTITION BY channel, thread ORDER BY created DESC, id DESC) AS reply_rank
-                    FROM posts WHERE thread != ''\(scope)
-                ), threads AS (
-                    SELECT *, row_number() OVER (PARTITION BY channel ORDER BY created DESC, id DESC) AS rank
-                    FROM activity WHERE reply_rank = 1
-                )
-                SELECT threads.channel, threads.thread, coalesce(root.message, threads.message)
-                FROM threads LEFT JOIN posts AS root ON root.id = threads.thread AND root.channel = threads.channel
-                WHERE rank <= 20 ORDER BY threads.channel, rank
-                """
-            var result = [String: [TransferThread]]()
-            try db.scan(sql, bindings) { row in
-                let id = row.text(1), title = row.text(2)
-                result[row.text(0), default: []].append(TransferThread(id: id, title: title.isEmpty ? "Thread " + id : String(title.prefix(80))))
-                return true
-            }
-            return result
+        try withExistingDatabase(account, default: [:]) { db in try recentThreads(in: db, channelID: channelID) }
+    }
+
+    private func recentThreads(in db: WorkspaceDatabase, channelID: String?) throws -> [String: [TransferThread]] {
+        // Prefer the root's title. A cached reply also represents a thread if its root is outside the window.
+        let scope = channelID == nil ? "" : " AND channel = ?"
+        let bindings = channelID.map { [SQLValue.text($0)] } ?? []
+        let sql = """
+            WITH activity AS (
+                SELECT channel, thread, message, created, id,
+                       row_number() OVER (PARTITION BY channel, thread ORDER BY created DESC, id DESC) AS reply_rank
+                FROM posts WHERE thread != ''\(scope)
+            ), threads AS (
+                SELECT *, row_number() OVER (PARTITION BY channel ORDER BY created DESC, id DESC) AS rank
+                FROM activity WHERE reply_rank = 1
+            )
+            SELECT threads.channel, threads.thread, coalesce(root.message, threads.message)
+            FROM threads LEFT JOIN posts AS root ON root.id = threads.thread AND root.channel = threads.channel
+            WHERE rank <= 20 ORDER BY threads.channel, rank
+            """
+        var result = [String: [TransferThread]]()
+        try db.scan(sql, bindings) { row in
+            let id = row.text(1), title = row.text(2)
+            result[row.text(0), default: []].append(TransferThread(id: id, title: title.isEmpty ? "Thread " + id : String(title.prefix(80))))
+            return true
         }
+        return result
     }
 
     func searchPosts(_ account: String, text: String, before: Date?, limit: Int = 12,
@@ -331,11 +333,22 @@ final class WorkspaceDisk: @unchecked Sendable {
         }
     }
 
-    func save(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) throws {
+    struct TimelineState: Sendable {
+        let hasOlder: Bool?
+        let threads: [TransferThread]?
+    }
+
+    private func timelineState(_ channel: String, in db: WorkspaceDatabase) throws -> TimelineState {
+        try TimelineState(hasOlder: db.query("SELECT has_older FROM timelines WHERE channel = ?", [.text(channel)]) { $0.integer(0) != 0 }.first,
+                          threads: recentThreads(in: db, channelID: channel)[channel])
+    }
+
+    @discardableResult
+    func save(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) throws -> [String: TimelineState] {
         try queue.sync { try write(snapshot, changes: changes) }
     }
 
-    private func write(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) throws {
+    private func write(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) throws -> [String: TimelineState] {
         let account = snapshot.user.id
         let db = try database(account)
         // Sparse thread rows share the 400-post budget. Reuse the decoded models
@@ -355,11 +368,35 @@ final class WorkspaceDisk: @unchecked Sendable {
             let allowed = Set(snapshot.channels.map(\.id))
             recentTimelines.withLock { $0.removeAll { $0.account == account && !allowed.contains($0.channel) } }
         }
+        var states: [String: TimelineState] = [:]
+        for channel in changes.historyChannels { states[channel] = try timelineState(channel, in: db) }
+        return states
     }
 
-    @MainActor func saveInBackground(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) async throws {
+    @MainActor func saveInBackground(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) async throws -> [String: TimelineState] {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { continuation.resume(with: Result { try self.write(snapshot, changes: changes) }) }
+        }
+    }
+
+    /// Enqueue from the main actor so a subsequent edit, deletion or sign-out is ordered after this write.
+    @discardableResult
+    @MainActor func saveThread(_ posts: [MMPost], account: String, channelID channel: String, rootID: String,
+                               pendingTimeline: WorkspaceSnapshot? = nil) async throws -> TimelineState {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result {
+                    let db = try self.database(account)
+                    try db.transaction {
+                        if let pendingTimeline {
+                            try db.write(pendingTimeline, changes: WorkspaceChanges(historyChannels: [channel]))
+                        }
+                        try db.saveThread(posts, channel: channel, root: rootID)
+                    }
+                    self.recentTimelines.withLock { $0.removeAll { $0.account == account && $0.channel == channel } }
+                    return try self.timelineState(channel, in: db)
+                })
+            }
         }
     }
 

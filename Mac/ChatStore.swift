@@ -3,9 +3,43 @@ import Foundation
 import MFlowCore
 import Observation
 
-struct WorkspaceTeam: Identifiable, Equatable {
+struct WorkspaceTeam: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
+}
+
+/// Store the sidebar order alongside the channel lookup table.
+private final class ChannelDirectory: Sendable {
+    let channels: [MMChannel]
+    let byID: [String: MMChannel]
+    let teams: [WorkspaceTeam]
+    let sidebarChannels: [MMChannel]
+    let sidebarDirect: [MMChannel]
+
+    init(_ channels: [MMChannel]) {
+        self.channels = channels
+        byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        sidebarChannels = channels.filter { !$0.isDM }.sorted {
+            $0.workspaceTitle.localizedStandardCompare($1.workspaceTitle) == .orderedAscending
+        }
+        sidebarDirect = channels.filter(\.isDM).sorted { $0.lastPostAt > $1.lastPostAt }
+        let owned = channels.filter { !$0.teamID.isEmpty && !$0.isDM }
+        let teams = Dictionary(owned.map { ($0.teamID, $0) }, uniquingKeysWith: { first, _ in first })
+        func name(_ channel: MMChannel) -> String {
+            channel.teamDisplayName ?? channel.teamSlug ?? "Team …\(channel.teamID.suffix(6))"
+        }
+        let byName = Dictionary(grouping: teams.values, by: name)
+        self.teams = teams.map { id, channel in
+            let title = name(channel)
+            let ambiguous = byName[title, default: []].count > 1
+            return WorkspaceTeam(id: id, name: ambiguous ? "\(title) (\(channel.teamSlug ?? id))" : title)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    @concurrent func refresh(using client: MattermostClient, userID: String) async throws -> ChannelDirectory {
+        let updated = try await client.channels(for: userID)
+        return channels == updated ? self : ChannelDirectory(updated)
+    }
 }
 
 struct WorkspaceReadScope: Identifiable {
@@ -51,19 +85,13 @@ final class ChatStore {
     var teamReadRequest: WorkspaceReadScope?
     var teamReadStatus: String?
     private(set) var retryTeamRead: WorkspaceReadScope?
-    var workspaceTeams: [WorkspaceTeam] {
-        let owned = channels.filter { !$0.teamID.isEmpty && !$0.isDM }
-        let teams = Dictionary(owned.map { ($0.teamID, $0) }, uniquingKeysWith: { first, _ in first })
-        func name(_ channel: MMChannel) -> String {
-            channel.teamDisplayName ?? channel.teamSlug ?? "Team …\(channel.teamID.suffix(6))"
-        }
-        let byName = Dictionary(grouping: teams.values, by: name)
-        return teams.map { id, channel in
-            let title = name(channel)
-            let ambiguous = byName[title, default: []].count > 1
-            return WorkspaceTeam(id: id, name: ambiguous ? "\(title) (\(channel.teamSlug ?? id))" : title)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
+    private var directory = ChannelDirectory([])
+    var channels: [MMChannel] { directory.channels }
+    var workspaceTeams: [WorkspaceTeam] { directory.teams }
+    var sidebarChannels: [MMChannel] { directory.sidebarChannels }
+    var sidebarDirect: [MMChannel] { directory.sidebarDirect }
+    func channel(withID id: String) -> MMChannel? { directory.byID[id] }
+
     private(set) var queuedMessages: [QueuedMessage] = []
     var queuedCount: Int { queuedMessages.count }
     var unsentSummary: String? {
@@ -73,10 +101,9 @@ final class ChatStore {
         return items.isEmpty ? nil : items.formatted(.list(type: .and))
     }
     var draftChannelIDs: [String] {
-        let allowed = Set(channels.map(\.id))
         return Set(drafts.keys.filter { drafts[$0]?.isEmpty == false }).union(attachments.stagingKeys).filter { key in
             let parts = key.split(separator: ":", maxSplits: 1)
-            return parts.first.map { allowed.contains(String($0)) } == true
+            return parts.first.map { directory.byID[String($0)] != nil } == true
         }.sorted()
     }
     func setDraftText(_ text: String, in key: String) {
@@ -90,6 +117,7 @@ final class ChatStore {
     func draftText(in channelID: String) -> String { drafts[channelID]?.text ?? "" }
     private(set) var lastThreads: [String: String] = [:]
     private var history: [String: [MMPost]] = [:]
+    @ObservationIgnored private var historyVersions: [String: UUID] = [:]
     private var historyHasOlder: [String: Bool] = [:]
     private var latestFetchedIDs: [String: String] = [:]
     private(set) var recentThreads: [String: [TransferThread]] = [:]
@@ -131,7 +159,6 @@ final class ChatStore {
     }
 
     private(set) var user: MMUser?
-    private(set) var channels: [MMChannel] = []
     private(set) var selectedID: String?
     private(set) var posts: [MMPost] = []
     private(set) var users: [String: MMUser] = [:]
@@ -245,6 +272,7 @@ final class ChatStore {
         client = nil
         avatars.configure(client: nil)
         emoji.configure(client: nil)
+        MessageInline.clearCache()
         if let oldAccount, let disk {
             do {
                 if keepWork, let user {
@@ -262,6 +290,7 @@ final class ChatStore {
         navigation = .inbox
         recentEvents = [:]
         history = [:]
+        historyVersions = [:]
         historyHasOlder = [:]
         latestFetchedIDs = [:]
         recentThreads = [:]
@@ -279,7 +308,7 @@ final class ChatStore {
         isOffline = false
         draining = false
         user = nil
-        channels = []
+        directory = ChannelDirectory([])
         users = [:]
         drafts = [:]
         sending = []
@@ -294,7 +323,7 @@ final class ChatStore {
     }
 
     func select(_ channelID: String) {
-        guard channels.contains(where: { $0.id == channelID }) else { return }
+        guard directory.byID[channelID] != nil else { return }
         navigation = .channel(channelID)
         if selectedID != channelID || isViewingHistory { changeSelection(to: channelID) }
         else { jumpPostID = nil }
@@ -426,10 +455,11 @@ final class ChatStore {
         isLoadingChannels = true
         defer { if self.client === client { isLoadingChannels = false } }
         do {
-            let updated = try await client.channels(for: user.id)
+            let refreshed = try await directory.refresh(using: client, userID: user.id)
+            let updated = refreshed.channels
             guard self.client === client, !Task.isCancelled else { return }
             let allowed = Set(updated.map(\.id))
-            let lost = Set(channels.map(\.id)).subtracting(allowed)
+            let lost = Set(directory.byID.keys).subtracting(allowed)
             if !lost.isEmpty {
                 for (key, draft) in drafts where !draft.needsSync {
                     let channelID = key.split(separator: ":", maxSplits: 1).first.map(String.init) ?? key
@@ -445,6 +475,7 @@ final class ChatStore {
                 lastThreads = lastThreads.filter { allowed.contains($0.key) }
                 changes.lastThreads = true
                 recentThreads = recentThreads.filter { allowed.contains($0.key) }
+                historyVersions = historyVersions.filter { allowed.contains($0.key) }
                 historyHasOlder = historyHasOlder.filter { allowed.contains($0.key) }
                 latestFetchedIDs = latestFetchedIDs.filter { allowed.contains($0.key) }
                 changes.historyChannels.subtract(lost)
@@ -453,8 +484,10 @@ final class ChatStore {
             }
             attachments.prune(keepingChannels: allowed)
             confirmedMemberships = true
-            channels = updated
-            changes.channels = true
+            if directory !== refreshed {
+                directory = refreshed
+                changes.channels = true
+            }
             isOffline = false
             history = history.filter { allowed.contains($0.key) }
             if let selectedID, !allowed.contains(selectedID) {
@@ -697,7 +730,7 @@ final class ChatStore {
     }
 
     func cachedPosts(in channelID: String) -> [MMPost] {
-        guard channels.contains(where: { $0.id == channelID }) else { return [] }
+        guard directory.byID[channelID] != nil else { return [] }
         if let page = warmTimeline(in: channelID) { return page }
         guard let disk, let user else { return [] }
         do { return try disk.history(user.id, channelID: channelID) }
@@ -711,7 +744,7 @@ final class ChatStore {
     }
 
     func loadCachedTimeline(in channelID: String) async -> [MMPost] {
-        guard channels.contains(where: { $0.id == channelID }) else { return [] }
+        guard directory.byID[channelID] != nil else { return [] }
         if let page = warmTimeline(in: channelID) { return page }
         guard let disk, let user, let client else { return [] }
         do {
@@ -739,16 +772,39 @@ final class ChatStore {
         return merged(saved, recent)
     }
 
-    func retainThread(_ page: [MMPost], rootID: String, in channel: String) throws {
-        guard let disk, let user, channels.contains(where: { $0.id == channel }) else { return }
-        // Commit any pending timeline changes before reconciling the same post rows.
-        if !changes.isEmpty { try saveNow() }
-        try disk.saveThread(page, account: user.id, channelID: channel, rootID: rootID)
-        history[channel] = nil
-        historyHasOlder[channel] = try disk.hasOlder(user.id, channelID: channel)
-        recentThreads[channel] = try disk.recentThreads(user.id, channelID: channel)[channel]
+    func retainThread(_ page: [MMPost], rootID: String, in channel: String) async throws {
+        guard let disk, let user, let session = client, channels.contains(where: { $0.id == channel }) else { return }
+        // Commit this channel’s pending timeline alongside its sparse rows. Other conversations and drafts
+        // can keep their ordinary batched save, and edits arriving during this write keep their own batch.
+        let pending = history[channel] == nil ? nil : snapshot(user)
+        changes.historyChannels.remove(channel)
+        // A send can merge into the timeline while SQLite is writing. Give it the latest edits and
+        // deletions for rows already in the timeline without inserting sparse replies into that history.
+        if let timeline = warmTimeline(in: channel) {
+            let byID = Dictionary(page.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            history[channel] = timeline.compactMap { post in
+                post.id == rootID || post.rootID == rootID ? byID[post.id] : post
+            }
+        }
+        let version = UUID()
+        historyVersions[channel] = version
         attachments.ingest(page)
         if started { WorkspaceIntegration.shared.index(page, in: self) }
+        do {
+            let state = try await disk.saveThread(page, account: user.id, channelID: channel, rootID: rootID, pendingTimeline: pending)
+            guard client === session, channels.contains(where: { $0.id == channel }) else { throw CancellationError() }
+            if historyVersions[channel] == version {
+                history[channel] = nil
+                historyHasOlder[channel] = state.hasOlder
+                recentThreads[channel] = state.threads
+            }
+        } catch {
+            if client === session, historyVersions[channel] == version, history[channel] != nil {
+                changes.historyChannels.insert(channel)
+                scheduleSave()
+            }
+            throw error
+        }
     }
 
     func cachedPosts(matching query: JumpQuery) async -> [MMPost] {
@@ -877,11 +933,12 @@ extension ChatStore {
 
     func apply(_ state: WorkspaceSnapshot, client: MattermostClient) {
         activate(client, user: state.user)
-        channels = state.channels
+        directory = ChannelDirectory(state.channels)
         isOffline = disk != nil
         lastThreads = state.lastThreads ?? [:]
         users.merge(state.users) { current, _ in current }
         history = state.history
+        historyVersions = [:]
         historyHasOlder = state.historyHasOlder
         latestFetchedIDs = state.latestFetchedIDs
         do { recentThreads = try disk?.recentThreads(state.user.id) ?? [:] }
@@ -906,10 +963,9 @@ extension ChatStore {
         diskWrite = nil
         guard let disk, let user else { return }
         let saved = snapshot(user)
-        try disk.save(saved, changes: changes)
-        let batch = changes
+        let states = try disk.save(saved, changes: changes)
         changes = WorkspaceChanges()
-        releaseHistory(saved, changes: batch)
+        releaseHistory(states, versions: historyVersions)
     }
 
     func draftChanged(_ key: String) {
@@ -928,33 +984,34 @@ extension ChatStore {
                 let batch = changes
                 changes = WorkspaceChanges()
                 let saved = snapshot(user)
+                let versions = historyVersions
                 do {
-                    try await disk.saveInBackground(saved, changes: batch)
-                    if client === session { releaseHistory(saved, changes: batch) }
+                    let states = try await disk.saveInBackground(saved, changes: batch)
+                    if client === session { releaseHistory(states, versions: versions) }
                 }
                 catch {
                     guard client === session else { return }
-                    changes.formUnion(batch)
+                    var outstanding = batch
+                    outstanding.historyChannels = batch.historyChannels.filter { historyVersions[$0] == versions[$0] }
+                    changes.formUnion(outstanding)
                     showError(error)
                 }
             } catch { return }
         }
     }
 
-    private func releaseHistory(_ saved: WorkspaceSnapshot, changes batch: WorkspaceChanges) {
-        guard let disk else { return }
-        for id in batch.historyChannels where !changes.historyChannels.contains(id) && history[id] == saved.history[id] {
-            // Sparse thread rows share the same retention budget. Use the committed bounds and summaries.
+    private func releaseHistory(_ states: [String: WorkspaceDisk.TimelineState], versions: [String: UUID]) {
+        for (id, state) in states where historyVersions[id] == versions[id] {
+            // The disk writer already read these committed bounds and summaries on its serial queue.
             history.removeValue(forKey: id)
-            do {
-                historyHasOlder[id] = try disk.hasOlder(saved.user.id, channelID: id)
-                recentThreads[id] = try disk.recentThreads(saved.user.id, channelID: id)[id]
-            } catch { showError(error) }
+            historyHasOlder[id] = state.hasOlder
+            recentThreads[id] = state.threads
         }
     }
 
     func retainPosts(_ page: [MMPost], in channelID: String, hasOlder: Bool? = nil) {
         if disk != nil {
+            historyVersions[channelID] = UUID()
             let retained = Array(page.suffix(400))
             history[channelID] = retained
             historyHasOlder[channelID] = page.count > retained.count || (hasOlder ?? historyHasOlder[channelID] ?? true)
@@ -1012,7 +1069,7 @@ extension ChatStore {
                         if confirmedMemberships { scheduleReconcile() }
                         Task { await self.drainQueue() }
                     }
-                    receive(event)
+                    await receive(event)
                 }
             } catch {
                 guard self.client === client, !Task.isCancelled else { return }
@@ -1028,11 +1085,16 @@ extension ChatStore {
         guard let client else { throw MattermostError.invalidToken }
         let updated = try await client.editMessage(text, postID: postID)
         guard self.client === client else { throw CancellationError() }
-        applyPostEvent(updated, event: "post_edited")
+        await applyPostEvent(updated, event: "post_edited")
+        guard self.client === client else { throw CancellationError() }
         contentRevision += 1
     }
 
-    private func applyPostEvent(_ post: MMPost, event: String) {
+    private func applyPostEvent(_ post: MMPost, event: String) async {
+        guard let session = client else { return }
+        // Activity in a different channel must not decode its entire history on the UI thread.
+        let prior = await loadCachedTimeline(in: post.channelID)
+        guard client === session, channels.contains(where: { $0.id == post.channelID }) else { return }
         channelRevisions[post.channelID, default: 0] += 1
         let removed = event == "post_deleted"
         if removed || event == "post_edited" { inbox.updateSentReply(post, removed: removed) }
@@ -1040,10 +1102,6 @@ extension ChatStore {
             if started { WorkspaceIntegration.shared.removeIndex(for: post) }
             attachments.removeAttachments(forPostID: post.id)
             recentEvents.removeValue(forKey: post.id)
-            if let disk, let user {
-                do { try disk.deletePost(post.id, account: user.id) }
-                catch { showError(error) }
-            }
         }
         let isNew = event == "posted"
         func applyingEvent(to previous: [MMPost]) -> [MMPost] {
@@ -1052,20 +1110,24 @@ extension ChatStore {
             return previous
         }
         if selectedID == post.channelID && (!isViewingHistory || !isNew) { posts = applyingEvent(to: posts) }
-        let prior = cachedPosts(in: post.channelID)
-        if isNew || prior.contains(where: { $0.id == post.id }) {
-            retainPosts(applyingEvent(to: prior), in: post.channelID)
-        } else if let disk, let user {
-            do {
-                if !removed { try disk.updateCachedPost(post, account: user.id) }
-                recentThreads[post.channelID] = try disk.recentThreads(user.id, channelID: post.channelID)[post.channelID]
-            } catch { showError(error) }
-        }
-        if event == "posted" && post.userID != user?.id { recentEvents[post.id] = post }
+        let changedTimeline = isNew || prior.contains(where: { $0.id == post.id })
+        if changedTimeline { retainPosts(applyingEvent(to: prior), in: post.channelID) }
+        if isNew && post.userID != user?.id { recentEvents[post.id] = post }
         Task { await resolveAuthors([post]) }
+
+        if (removed || !changedTimeline), let disk, let user {
+            let version = historyVersions[post.channelID]
+            do {
+                let threads = try await disk.updateCachedPost(post, removed: removed, account: user.id)
+                if client === session, historyVersions[post.channelID] == version,
+                   channels.contains(where: { $0.id == post.channelID }) {
+                    recentThreads[post.channelID] = threads
+                }
+            } catch { if client === session { showError(error) } }
+        }
     }
 
-    func receive(_ event: MMLiveEvent) {
+    func receive(_ event: MMLiveEvent) async {
         switch event.event {
         case "emoji_added", "emoji_deleted":
             emoji.reset()
@@ -1080,7 +1142,9 @@ extension ChatStore {
             }
         case "posted", "post_edited", "post_deleted":
             if let post = event.post, channels.contains(where: { $0.id == post.channelID }) {
-                applyPostEvent(post, event: event.event ?? "")
+                let session = client
+                await applyPostEvent(post, event: event.event ?? "")
+                guard client === session else { return }
             }
             contentRevision += 1
             scheduleReconcile()

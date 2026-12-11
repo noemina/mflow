@@ -43,8 +43,8 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     private let popover = NSPopover()
     private var hotKey: EventHotKeyRef?
     private var offered: Set<String> = []
-    private var cachedDestinations = [TransferDestination]()
-    private var indexContents: [String: Int] = [:]
+    private let mailboxQueue = DispatchQueue(label: "MFlow.share-directory", qos: .utility)
+    private let searchIndex = WorkspacePostIndex()
     @ObservationIgnored var openInbox: (() -> Void)?
 
     func start(store: ChatStore) {
@@ -117,61 +117,53 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
             authorizedAccount = user.id
             Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) }
         }
-        cachedDestinations = store.channels.map { channel in
-            var threads = store.recentThreads[channel.id] ?? []
-            if let last = store.lastThreads[channel.id] {
-                let thread = threads.first { $0.id == last } ?? TransferThread(id: last, title: "Last opened thread")
-                threads.removeAll { $0.id == last }
-                threads.insert(thread, at: 0)
+        let channels = store.channels, recent = store.recentThreads, lastThreads = store.lastThreads
+        mailboxQueue.async {
+            let destinations = channels.map { channel in
+                var threads = recent[channel.id] ?? []
+                if let last = lastThreads[channel.id] {
+                    let thread = threads.first { $0.id == last } ?? TransferThread(id: last, title: "Last opened thread")
+                    threads.removeAll { $0.id == last }
+                    threads.insert(thread, at: 0)
+                }
+                return TransferDestination(id: channel.id, name: channel.displayName, team: channel.teamDisplayName,
+                                           latestThread: threads.first?.id, latestThreadTitle: threads.first?.title,
+                                           slug: channel.name, threads: Array(threads.prefix(20)))
             }
-            return TransferDestination(id: channel.id, name: channel.displayName, team: channel.teamDisplayName,
-                                       latestThread: threads.first?.id, latestThreadTitle: threads.first?.title,
-                                       slug: channel.name, threads: Array(threads.prefix(20)))
+            try? TransferMailbox.writeDirectory(TransferDirectory(accountID: user.id, unread: count, destinations: destinations))
+            let jobs = Self.pendingSubmissions()
+            guard !jobs.isEmpty else { return }
+            Task { @MainActor in
+                for id in jobs where store.user?.id == user.id { await self.deliver(id) }
+            }
         }
-        try? TransferMailbox.writeDirectory(TransferDirectory(accountID: user.id, unread: count, destinations: cachedDestinations))
-        resumeSubmissions()
     }
 
     func clear(account: String) {
         authorizedAccount = nil
         offered = []
         pendingActions = []
-        indexContents = [:]
         showShare = false
         shareFiles = []
         NSApp.dockTile.badgeLabel = nil
         statusItem?.button?.title = ""
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        CSSearchableIndex.default().deleteAllSearchableItems(completionHandler: nil)
-        if let dir = try? TransferMailbox.root, FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.removeItem(at: dir)
+        searchIndex.clear()
+        // Wait for any publication for the old account before erasing its shared directory.
+        mailboxQueue.sync {
+            if let dir = try? TransferMailbox.root, FileManager.default.fileExists(atPath: dir.path) {
+                try? FileManager.default.removeItem(at: dir)
+            }
         }
     }
 
     func removeChannelFromIndex(_ channel: String, account: String) {
-        let domain = account + "." + channel
-        CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers: [domain], completionHandler: nil)
-        let prefix = "mflow://message/" + channel + "/"
-        indexContents = indexContents.filter { !$0.key.hasPrefix(prefix) }
+        searchIndex.remove(channelID: channel, account: account)
     }
 
     func index(_ posts: [MMPost], in store: ChatStore) {
         guard let account = store.user?.id else { return }
-        var entries = [CSSearchableItem]()
-        for post in posts {
-            let key = "mflow://message/" + post.channelID + "/" + post.id
-            let fingerprint = post.hashValue
-            guard indexContents[key] != fingerprint else { continue }
-            indexContents[key] = fingerprint
-            let attributes = CSSearchableItemAttributeSet(contentType: .text)
-            let channel = store.channels.first { $0.id == post.channelID }?.displayName ?? "Mattermost"
-            attributes.title = channel + " · " + String(post.message.prefix(90))
-            attributes.contentDescription = post.message
-            attributes.textContent = post.message
-            attributes.contentCreationDate = post.createdAt
-            entries.append(CSSearchableItem(uniqueIdentifier: key, domainIdentifier: account + "." + post.channelID, attributeSet: attributes))
-        }
-        if !entries.isEmpty { CSSearchableIndex.default().indexSearchableItems(entries, completionHandler: nil) }
+        searchIndex.index(posts, channels: store.channels, account: account)
     }
 
     func indexAttachment(id: String, name: String, text: String, channel: String, post: String, account: String) {
@@ -184,10 +176,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func removeIndex(for post: MMPost) {
-        let key = "mflow://message/" + post.channelID + "/" + post.id
-        let fileKeys = post.fileIDs.map { "mflow://file/" + post.channelID + "/" + post.id + "/" + $0 }
-        indexContents.removeValue(forKey: key)
-        CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [key] + fileKeys, completionHandler: nil)
+        searchIndex.remove(post)
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [post.id])
     }
 
@@ -263,15 +252,19 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     @objc private func submissionArrived(_ note: Notification) {
         if let raw = note.object as? String, let id = UUID(uuidString: raw) { Task { await deliver(id) } }
     }
-    func resumeSubmissions() {
+    private nonisolated static func pendingSubmissions() -> [UUID] {
         guard let root = try? TransferMailbox.root, let folders = try? FileManager.default.contentsOfDirectory(at: root,
-              includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+              includingPropertiesForKeys: [.contentModificationDateKey]) else { return [] }
+        var jobs: [UUID] = []
         for folder in folders {
             guard let id = UUID(uuidString: folder.lastPathComponent) else { continue }
-            if FileManager.default.fileExists(atPath: folder.appending(path: "request.json").path) { Task { await deliver(id) } }
+            if FileManager.default.fileExists(atPath: folder.appending(path: "request.json").path) {
+                if !FileManager.default.fileExists(atPath: folder.appending(path: "result.json").path) { jobs.append(id) }
+            }
             else if let mtime = try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                     mtime < Date.now.addingTimeInterval(-86400) { try? FileManager.default.removeItem(at: folder) }
         }
+        return jobs
     }
 
     func deliver(_ id: UUID) async {
@@ -326,5 +319,56 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
         showShare = !shareFiles.isEmpty
         openInbox?()
         NSApp.activate()
+    }
+}
+
+/// Spotlight submissions and their fingerprints share one serial order, including removals.
+private final class WorkspacePostIndex: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "MFlow.post-index", qos: .utility)
+    private var indexContents: [String: Int] = [:]
+
+    func clear() {
+        queue.sync {
+            indexContents = [:]
+            CSSearchableIndex.default().deleteAllSearchableItems(completionHandler: nil)
+        }
+    }
+
+    func remove(channelID channel: String, account: String) {
+        queue.async { [self] in
+            CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers: [account + "." + channel], completionHandler: nil)
+            let prefix = "mflow://message/" + channel + "/"
+            indexContents = indexContents.filter { !$0.key.hasPrefix(prefix) }
+        }
+    }
+
+    func remove(_ post: MMPost) {
+        queue.async { [self] in
+            let key = "mflow://message/" + post.channelID + "/" + post.id
+            let fileKeys = post.fileIDs.map { "mflow://file/" + post.channelID + "/" + post.id + "/" + $0 }
+            indexContents.removeValue(forKey: key)
+            CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [key] + fileKeys, completionHandler: nil)
+        }
+    }
+
+    func index(_ posts: [MMPost], channels: [MMChannel], account: String) {
+        queue.async { [self] in
+            var entries = [CSSearchableItem]()
+            var names: [String: String] = [:]
+            for post in posts {
+                let key = "mflow://message/" + post.channelID + "/" + post.id
+                let fingerprint = post.hashValue
+                guard indexContents[key] != fingerprint else { continue }
+                indexContents[key] = fingerprint
+                if names[post.channelID] == nil { names[post.channelID] = channels.first { $0.id == post.channelID }?.displayName ?? "Mattermost" }
+                let attributes = CSSearchableItemAttributeSet(contentType: .text)
+                attributes.title = (names[post.channelID] ?? "Mattermost") + " · " + String(post.message.prefix(90))
+                attributes.contentDescription = post.message
+                attributes.textContent = post.message
+                attributes.contentCreationDate = post.createdAt
+                entries.append(CSSearchableItem(uniqueIdentifier: key, domainIdentifier: account + "." + post.channelID, attributeSet: attributes))
+            }
+            if !entries.isEmpty { CSSearchableIndex.default().indexSearchableItems(entries, completionHandler: nil) }
+        }
     }
 }

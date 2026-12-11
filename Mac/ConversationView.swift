@@ -221,15 +221,20 @@ struct ConversationView: View {
         let teams = store.workspaceTeams
         let currentTeam = teams.first { $0.id == teamID }
         let teamBadges = currentTeam == nil ? Dictionary(uniqueKeysWithValues: teams.map { ($0.id, $0) }) : [:]
-        let scoped = currentTeam.map { team in store.channels.filter { $0.isDM || $0.teamID == team.id } } ?? store.channels
-        let direct = scoped.filter(\.isDM).sorted { $0.lastPostAt > $1.lastPostAt }
-        let channels = Dictionary(grouping: scoped.filter { !$0.isDM }, by: { store.inbox.level(for: $0) })
-        let followed = channels[.everything, default: []].sorted(by: channelOrder)
-        let remaining = (channels[.mentions, default: []] + channels[.quiet, default: []]).sorted(by: channelOrder)
-            + channels[.muted, default: []].sorted(by: channelOrder)
+        let scoped = currentTeam.map { team in store.sidebarChannels.filter { $0.teamID == team.id } } ?? store.sidebarChannels
+        let direct = store.sidebarDirect
+        let sections = Dictionary(grouping: scoped) { channel -> FollowLevel in
+            switch store.inbox.level(for: channel) {
+            case .everything: FollowLevel.everything
+            case .muted: .muted
+            case .quiet, .mentions: .mentions
+            }
+        }
+        let followed = sections[.everything, default: []]
+        let remaining = sections[.mentions, default: []] + sections[.muted, default: []]
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                teamButton(currentTeam, teams: teams)
+                teamButton(currentTeam)
                 Button("New direct message", systemImage: "square.and.pencil") { composing = true }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
                     .help("New direct message")
@@ -322,8 +327,8 @@ struct ConversationView: View {
         else { Task { await store.signOut() } }
     }
 
-    private func teamButton(_ current: WorkspaceTeam?, teams: [WorkspaceTeam]) -> some View {
-        let newsElsewhere = current != nil && teams.contains { $0.id != current?.id && store.activity(inTeam: $0.id).hasNews }
+    private func teamButton(_ current: WorkspaceTeam?) -> some View {
+        let newsElsewhere = current != nil && store.activityByTeam.contains { $0.key != current?.id && $0.value.hasNews }
         return Button { switching = true } label: {
             HStack(spacing: 8) {
                 if let current { TeamIcon(team: current, size: 24) }
@@ -379,9 +384,6 @@ struct ConversationView: View {
             }.foregroundStyle(.secondary).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
-    private func channelOrder(_ a: MMChannel, _ b: MMChannel) -> Bool {
-        a.workspaceTitle.localizedStandardCompare(b.workspaceTitle) == .orderedAscending
-    }
     private func shortcut(_ title: String, _ symbol: String, _ route: WorkspaceDestination, _ count: Int = 0) -> some View {
         HStack { Label(title, systemImage: symbol); Spacer(); if count > 0 { Text(count.formatted()).monospacedDigit().font(.caption.weight(.semibold)) } }
             .tag(route)
@@ -432,7 +434,7 @@ struct ConversationView: View {
         case .saved:
             SavedShelf(store: store) { open(.message(channelID: $0.channelID, postID: $0.id), .current) }
         case let .channel(id):
-            if let channel = store.channels.first(where: { $0.id == id }) {
+            if let channel = store.channel(withID: id) {
                 ChannelScreen(store: store, channel: channel, independent: false, targetPostID: store.jumpPostID,
                               inspectedThread: $inspectedThread, showFiles: { scopedFiles = id; store.navigate(.files) })
                     .id(store.jumpPostID.map { JumpRoute.message(channelID: id, postID: $0) } ?? .channel(id))

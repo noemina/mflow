@@ -2,16 +2,106 @@ import AppKit
 import ImageIO
 import MFlowCore
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// Shared decoded thumbnails; Core Animation schedules the frames without updating SwiftUI.
+final class EmojiArtwork: Sendable {
+    let frames: [CGImage]
+    let keyTimes: [Double]
+    let duration: Double
+    let plays: Float
+    var poster: CGImage { frames[0] }
+    var isAnimated: Bool { frames.count > 1 }
+    var byteCount: Int { frames.reduce(0) { $0 + $1.bytesPerRow * $1.height } }
+
+    init(frames: [CGImage], starts: [Double], duration: Double, plays: Float) {
+        self.frames = frames
+        self.duration = duration
+        self.keyTimes = starts.map { $0 / duration }
+        self.plays = plays
+    }
+
+    @MainActor func glyph(name: String, size: CGFloat, placeholder: Bool = false) -> Text {
+        let scale = CGFloat(max(poster.width, poster.height)) / size
+        let image = Image(decorative: poster, scale: scale)
+        let glyph = placeholder ? Text(image.renderingMode(.template)).foregroundColor(.clear) : Text(image.renderingMode(.original))
+        return glyph.baselineOffset(-size * 0.12).accessibilityLabel(":\(name):")
+    }
+}
+
+/// Serialize ImageIO work when a grid of emoji comes into view.
+private actor EmojiDecoder {
+    static let shared = EmojiDecoder()
+
+    func decode(_ data: Data) throws -> EmojiArtwork {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let count = CGImageSourceGetCount(source)
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                       kCGImageSourceCreateThumbnailWithTransform: true,
+                       kCGImageSourceShouldCacheImmediately: true,
+                       kCGImageSourceThumbnailMaxPixelSize: 64] as CFDictionary
+        let format: (properties: CFString, delay: CFString, clamped: CFString, loop: CFString)?
+        let type = CGImageSourceGetType(source) as String?
+        switch type {
+        case UTType.gif.identifier:
+            format = (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFLoopCount)
+        case UTType.png.identifier:
+            format = (kCGImagePropertyPNGDictionary, kCGImagePropertyAPNGUnclampedDelayTime, kCGImagePropertyAPNGDelayTime, kCGImagePropertyAPNGLoopCount)
+        case UTType.webP.identifier:
+            format = (kCGImagePropertyWebPDictionary, kCGImagePropertyWebPUnclampedDelayTime, kCGImagePropertyWebPDelayTime, kCGImagePropertyWebPLoopCount)
+        default: format = nil
+        }
+        let frameCount = format == nil ? 1 : count
+        // Preserve the full duration of long animations while bounding decoded pixel memory.
+        let maxFrames = 180
+        let stride = (frameCount + maxFrames - 1) / maxFrames
+        var frames: [CGImage] = []
+        var starts: [Double] = []
+        var duration = 0.0
+        for index in 0..<frameCount {
+            try Task.checkCancellation()
+            if index.isMultiple(of: stride) {
+                guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options) else { throw CocoaError(.fileReadCorruptFile) }
+                frames.append(image)
+                starts.append(duration)
+            }
+            var delay = 0.1
+            if let format, frameCount > 1,
+               let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+               let frame = properties[format.properties] as? [CFString: Any],
+               let seconds = (frame[format.delay] ?? frame[format.clamped]) as? Double, seconds.isFinite, seconds > 0 {
+                delay = seconds
+            }
+            duration += delay
+        }
+        var plays: Float = 1
+        if frameCount > 1, let format, let metadata = CGImageSourceCopyProperties(source, nil) as? [CFString: Any],
+           let properties = metadata[format.properties] as? [CFString: Any], let loops = properties[format.loop] as? Int {
+            plays = loops == 0 ? .infinity : Float(loops) + (type == UTType.gif.identifier ? 1 : 0)
+        }
+        return EmojiArtwork(frames: frames, starts: starts, duration: duration, plays: plays)
+    }
+}
 
 @MainActor @Observable
 final class EmojiStore {
+    /// Only the views using this emoji depend on its download completing.
+    @Observable fileprivate final class Entry {
+        weak var artwork: EmojiArtwork?
+        @ObservationIgnored var task: Task<Void, Never>?
+        @ObservationIgnored var retryAfter = Date.distantPast
+    }
+
     private(set) var catalog: [String: String]?
-    private var images: [String: CGImage] = [:]
+    @ObservationIgnored private let cache = NSCache<NSString, EmojiArtwork>()
+    @ObservationIgnored private var entries: [String: Entry] = [:]
     @ObservationIgnored private var client: MattermostClient?
     @ObservationIgnored private var catalogTask: Task<Void, Never>?
-    @ObservationIgnored private var downloads: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var retryCatalog = Date.distantPast
-    @ObservationIgnored private var retryImage: [String: Date] = [:]
+
+    init() { cache.totalCostLimit = 32 * 1024 * 1024 }
 
     func configure(client: MattermostClient?) {
         guard self.client !== client else { return }
@@ -22,12 +112,11 @@ final class EmojiStore {
     func reset() {
         catalogTask?.cancel()
         catalogTask = nil
-        for download in downloads.values { download.cancel() }
-        downloads = [:]
+        for entry in entries.values { entry.task?.cancel() }
+        entries = [:]
+        cache.removeAllObjects()
         catalog = nil
-        images = [:]
         retryCatalog = .distantPast
-        retryImage = [:]
     }
 
     func loadCatalog() {
@@ -45,36 +134,82 @@ final class EmojiStore {
         }
     }
 
-    func image(named name: String) -> CGImage? {
+    func artwork(named name: String) -> EmojiArtwork? {
         guard let catalog else { loadCatalog(); return nil }
         guard let id = catalog[name] else { return nil }
-        if let image = images[id] { return image }
-        guard let client, downloads[id] == nil, (retryImage[id] ?? .distantPast) <= .now else { return nil }
-        downloads[id] = Task {
+        let entry = entries[id] ?? Entry()
+        if let artwork = entry.artwork { return artwork }
+        guard let client, entry.task == nil, entry.retryAfter <= .now else { return nil }
+        entries[id] = entry
+        entry.task = Task {
+            defer { entry.task = nil }
             do {
                 let data = try await client.emojiImage(id: id)
+                let artwork = try await EmojiDecoder.shared.decode(data)
                 try Task.checkCancellation()
-                let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                               kCGImageSourceCreateThumbnailWithTransform: true,
-                               kCGImageSourceThumbnailMaxPixelSize: 64] as CFDictionary
-                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { throw CocoaError(.fileReadCorruptFile) }
-                images[id] = image
+                cache.setObject(artwork, forKey: id as NSString, cost: artwork.byteCount)
+                entry.artwork = artwork
             } catch {
-                guard !Task.isCancelled else { return }
-                retryImage[id] = .now.addingTimeInterval(10)
+                if !Task.isCancelled { entry.retryAfter = .now.addingTimeInterval(10) }
             }
-            downloads[id] = nil
         }
         return nil
     }
+}
 
-    func glyph(named name: String, size: CGFloat) -> Text? {
-        guard let image = image(named: name) else { return nil }
-        let scale = CGFloat(max(image.width, image.height)) / size
-        return Text(Image(decorative: image, scale: scale).renderingMode(.original))
-            .baselineOffset(-size * 0.12).accessibilityLabel(":\(name):")
+struct EmojiImage: View {
+    let artwork: EmojiArtwork
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = true
+
+    private var poster: some View { Image(decorative: artwork.poster, scale: 1).resizable().scaledToFit() }
+
+    var body: some View {
+        if artwork.isAnimated && !reduceMotion {
+            poster.opacity(visible ? 0 : 1).overlay {
+                if visible { EmojiPlayback(artwork: artwork) }
+            }
+            .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+        } else { poster }
     }
+}
+
+private struct EmojiPlayback: NSViewRepresentable {
+    let artwork: EmojiArtwork
+
+    final class Player: NSView {
+        var artwork: EmojiArtwork? {
+            didSet { if artwork !== oldValue { play() } }
+        }
+
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); play() }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        private func play() {
+            guard let layer else { return }
+            layer.removeAnimation(forKey: "frames")
+            guard let artwork, window != nil else { return }
+            let animation = CAKeyframeAnimation(keyPath: "contents")
+            animation.values = artwork.frames + [artwork.frames.last!]
+            animation.keyTimes = (artwork.keyTimes + [1]).map { NSNumber(value: $0) }
+            animation.calculationMode = .discrete
+            animation.duration = artwork.duration
+            animation.repeatCount = artwork.plays
+            layer.contentsGravity = .resizeAspect
+            layer.contents = artwork.frames.last
+            layer.add(animation, forKey: "frames")
+        }
+    }
+
+    func makeNSView(context: Context) -> Player {
+        let player = Player()
+        player.layer = CALayer()
+        player.wantsLayer = true
+        player.setAccessibilityElement(false)
+        return player
+    }
+
+    func updateNSView(_ player: Player, context: Context) { player.artwork = artwork }
 }
 
 struct EmojiChooser: View {
@@ -105,8 +240,8 @@ struct EmojiChooser: View {
                         Button { select(name) } label: {
                             Group {
                                 if let symbol = Self.unicode(for: name) { Text(verbatim: symbol).font(.title2) }
-                                else if let image = emoji?.image(named: name) {
-                                    Image(decorative: image, scale: 1).resizable().scaledToFit().frame(width: 22, height: 22)
+                                else if let artwork = emoji?.artwork(named: name) {
+                                    EmojiImage(artwork: artwork).frame(width: 22, height: 22)
                                 } else { Image(systemName: "face.dashed").foregroundStyle(.secondary) }
                             }.frame(width: 29, height: 29).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityLabel(name).help(":\(name):")

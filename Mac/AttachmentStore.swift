@@ -214,10 +214,13 @@ final class AttachmentStore {
     // The legacy JSON index used Staging/. Only the SQLite-owned directory is swept on open.
     private var stagingDirectory: URL? { support?.appending(path: "StagedFiles") }
 
-    private func updateIndex(_ body: (WorkspaceDatabase) throws -> Void) {
+    private func updateIndex(_ body: @escaping @Sendable (WorkspaceDatabase) throws -> Void) {
         guard let accountID else { return }
-        do { try disk.withDatabase(accountID, body) }
-        catch { message = "Could not update the local file index. \(error.localizedDescription)" }
+        let session = generation
+        disk.enqueueWrite(accountID, body) { [weak self] error in
+            guard let self, generation == session else { return }
+            message = "Could not update the local file index. \(error.localizedDescription)"
+        }
     }
 
     func ingest(_ posts: [MMPost]) {
@@ -233,7 +236,7 @@ final class AttachmentStore {
                 }
             }
         }
-        if !changed.isEmpty { updateIndex { try $0.storeAttachmentRecords(changed) } }
+        if !changed.isEmpty { updateIndex { [changed] in try $0.storeAttachmentRecords(changed) } }
     }
 
     func resolveMetadata(for post: MMPost) async {
@@ -256,6 +259,7 @@ final class AttachmentStore {
     }
 
     func files(for post: MMPost) -> [MMFile] {
+        guard !post.fileIDs.isEmpty || !post.files.isEmpty else { return [] }
         let known = Dictionary(post.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var seen: Set<String> = []
         return (post.fileIDs + post.files.map(\.id)).compactMap { id in
@@ -331,7 +335,7 @@ final class AttachmentStore {
                 guard var detailsWithText = details[file.id] else { return }
                 detailsWithText.textPages = pages
                 details[file.id] = detailsWithText
-                updateIndex { try $0.storeAttachmentDetails(detailsWithText, for: file.id) }
+                updateIndex { [detailsWithText] in try $0.storeAttachmentDetails(detailsWithText, for: file.id) }
                 if let accountID, let record = records[file.id] {
                     WorkspaceIntegration.shared.indexAttachment(id: file.id, name: file.name, text: pages.joined(separator: "\n"),
                                                                  channel: record.channelID, post: record.postID, account: accountID)

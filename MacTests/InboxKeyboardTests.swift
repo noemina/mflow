@@ -118,6 +118,8 @@ final class InboxKeyboardTests: XCTestCase {
             if ContinuousClock.now >= deadline { break }
             try await Task.sleep(for: .milliseconds(20))
         }
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions }, ["posts", "set_unread"],
+                       "Return sends the reply and restores the original unread boundary")
         XCTAssertTrue(store.draftText(in: channel.id).isEmpty)
         XCTAssertTrue(paneShows("Received"))
         XCTAssertTrue(paneShows(incoming))
