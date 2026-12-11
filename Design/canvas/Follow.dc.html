@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MFlow follow levels</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#0A7285}a:hover{color:#075564}
+button{font:inherit;cursor:pointer}
+</style>
+</helmet>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif; color: #1D1D1F; background: radial-gradient(900px 600px at 0% 0%, #CDE7EC 0%, transparent 70%), radial-gradient(800px 700px at 0% 100%, #E2DAF2 0%, transparent 70%), radial-gradient(900px 600px at 100% 0%, #F3E9DC 0%, transparent 70%), #F9FAFB">
+
+<main style="flex: 1 1 100%; min-width: 0; box-sizing: border-box; padding: 40px 32px; display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start; gap: 28px; background: radial-gradient(900px 600px at 0% 0%, #CDE7EC 0%, transparent 70%), radial-gradient(800px 700px at 0% 100%, #E2DAF2 0%, transparent 70%), radial-gradient(900px 600px at 100% 0%, #F3E9DC 0%, transparent 70%), #F9FAFB">
+
+<section aria-label="Channel follow level" style="flex: 1 1 440px; max-width: 560px; border-radius: 28px; background: rgba(255,255,255,.80); backdrop-filter: blur(40px) saturate(180%); border: 1px solid rgba(255,255,255,.8); box-shadow: 0 0 0 .5px rgba(0,0,0,.14), 0 24px 70px rgba(0,0,0,.30), inset 0 1px 0 rgba(255,255,255,.95); padding: 22px; display: flex; flex-direction: column; gap: 14px">
+<div><h1 style="margin: 0; font-size: 17px"># tracking-performance</h1><div style="font-size: 13px; color: #5F6368">How much of this channel do you want to read? Click a level to try it.</div></div>
+<sc-for list="{{levels}}" as="lv" hint-placeholder-count="4">
+<button type="button" onClick="{{lv.pick}}" aria-pressed="{{lv.on}}" style="text-align: left; display: flex; gap: 12px; align-items: flex-start; border: {{lv.border}}; background: {{lv.bg}}; border-radius: 18px; padding: 12px 14px; color: #1D1D1F">
+<span aria-hidden="true" style="flex: none; margin-top: 2px; width: 16px; height: 16px; border-radius: 50%; box-sizing: border-box; border: {{lv.dot}}; background: #FFFFFF"></span>
+<span style="flex: 1; display: flex; flex-direction: column; gap: 2px"><strong style="font-size: 14px">{{lv.title}}</strong><span style="font-size: 13px; color: #3F464B; line-height: 1.4">{{lv.desc}}</span></span>
+<span style="font-size: 11px; color: #5F6368; white-space: nowrap">{{lv.key}}</span>
+</button>
+</sc-for>
+<div style="border-top: 1px solid #DADDE0; padding-top: 14px; display: grid; grid-template-columns: auto 1fr; gap: 8px 14px; font-size: 13px">
+<span style="color: #5F6368">In the Inbox</span><span>{{sel.inbox}}</span>
+<span style="color: #5F6368">In the sidebar</span><span>{{sel.sidebar}}</span>
+<span style="color: #5F6368">Banners</span><span>{{sel.banner}}</span>
+<span style="color: #5F6368">Threads</span><span>{{sel.threads}}</span>
+<span style="color: #5F6368">Saved on server as</span><code style="font-family: 'SF Mono', Menlo, monospace; font-size: 11.5px; color: #3F464B; line-height: 1.5">{{sel.server}}</code>
+</div>
+<p style="margin: 0; font-size: 12px; color: #5F6368; line-height: 1.45">Levels are stored in Mattermost's own channel notification settings, so the web and mobile apps behave the same way.</p>
+</section>
+
+<section aria-label="Inbox settings" style="flex: 1 1 380px; max-width: 480px; border-radius: 28px; background: rgba(255,255,255,.80); backdrop-filter: blur(40px) saturate(180%); border: 1px solid rgba(255,255,255,.8); box-shadow: 0 0 0 .5px rgba(0,0,0,.14), 0 24px 70px rgba(0,0,0,.30), inset 0 1px 0 rgba(255,255,255,.95); padding: 22px; display: flex; flex-direction: column; gap: 16px; font-size: 13px">
+<h2 style="margin: 0; font-size: 17px">Inbox settings</h2>
+<div style="display: flex; flex-direction: column; gap: 10px">
+<label style="display: flex; justify-content: space-between; align-items: center; gap: 12px">Direct and group messages<select aria-label="Direct and group messages" style="font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid #C9CDD1"><option>Always in Inbox</option></select></label>
+<label style="display: flex; justify-content: space-between; align-items: center; gap: 12px">Channels I join<select aria-label="Default level for new channels" style="font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid #C9CDD1"><option>Mentions and threads</option></select></label>
+<label style="display: flex; justify-content: space-between; align-items: center; gap: 12px">Order<select aria-label="Inbox order" style="font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid #C9CDD1"><option>Direct first, then oldest unread</option></select></label>
+</div>
+<div style="border-top: 1px solid #DADDE0; padding-top: 14px; display: flex; flex-direction: column; gap: 10px">
+<label style="display: flex; gap: 10px; align-items: flex-start"><input type="checkbox" checked="checked" style="margin-top: 2px; accent-color: #0A7285"><span>Mark as read while I scroll past<br><span style="color: #5F6368; font-size: 12px">Off means nothing is read until you press E</span></span></label>
+<label style="display: flex; gap: 10px; align-items: flex-start"><input type="checkbox" checked="checked" style="margin-top: 2px; accent-color: #0A7285"><span>Collapse channels with more than 10 new messages<br><span style="color: #5F6368; font-size: 12px">Shows the latest 3 with “Show earlier”</span></span></label>
+<label style="display: flex; gap: 10px; align-items: flex-start"><input type="checkbox" checked="checked" style="margin-top: 2px; accent-color: #0A7285"><span>Dock badge counts Inbox items only<br><span style="color: #5F6368; font-size: 12px">Unfollowed channels never raise the number</span></span></label>
+</div>
+<div style="border-top: 1px solid #DADDE0; padding-top: 14px; display: flex; flex-direction: column; gap: 8px">
+<label for="kw" style="font-weight: 600">Keywords that count as a mention</label>
+<input id="kw" value="GX2F, seeding, material map" style="font: inherit; font-size: 13px; padding: 6px 9px; border-radius: 999px; border: 1px solid #C9CDD1">
+</div>
+<div style="border-top: 1px solid #DADDE0; padding-top: 14px; display: flex; flex-direction: column; gap: 8px">
+<strong>During a macOS Focus</strong>
+<label style="display: flex; justify-content: space-between; align-items: center; gap: 12px">Work<select aria-label="Work focus" style="font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid #C9CDD1"><option>Everything in Inbox</option></select></label>
+<label style="display: flex; justify-content: space-between; align-items: center; gap: 12px">Deep work<select aria-label="Deep work focus" style="font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid #C9CDD1"><option>Direct messages only</option></select></label>
+<label style="display: flex; justify-content: space-between; align-items: center; gap: 12px">Meeting (screen sharing)<select aria-label="Meeting focus" style="font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid #C9CDD1"><option>Hide message text in banners</option></select></label>
+</div>
+</section>
+</main>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":720}}'>
+class Component extends DCLogic {
+renderVals() {
+const ACTIVE = 'none';
+const A = '#0A7285';
+const mk = (id, kind, label, count, e) => {
+e = e || {};
+const on = id === ACTIVE;
+const unread = !!count;
+return { label: label, count: count, href: e.href || '#', ini: e.ini || '', av: e.av || '#5F6368', d: e.d || '',
+isNav: kind === 'nav', isHash: kind === 'hash', isLock: kind === 'lock', isDm: kind === 'dm', hasCount: unread,
+fw: (unread || on) ? 600 : 400, fg: (on || unread || kind === 'nav') ? '#1D1D1F' : '#3F464B',
+bg: on ? 'rgba(0,0,0,.09)' : 'transparent', ic: (on || kind === 'nav') ? A : '#5F6368',
+bb: e.mention ? '#B45309' : 'transparent', bf: e.mention ? '#FFFFFF' : '#3F464B' };
+};
+const sections = [
+{ title: '', note: '', hasTitle: false, items: [
+mk('inbox', 'nav', 'Inbox', '23', { href: 'Main.dc.html', d: 'M4 13l2.5-8h11L20 13v6H4v-6zm0 0h5a3 3 0 006 0h5' }),
+mk('threads', 'nav', 'Threads', '3', { d: 'M4 5h16v11H9l-5 4V5z' }),
+mk('files', 'nav', 'Files', '', { href: 'Files.dc.html', d: 'M20 11.5l-8 8a5 5 0 01-7-7l8.5-8.5a3.3 3.3 0 014.7 4.7L9.8 17a1.7 1.7 0 01-2.4-2.4L15 7' }),
+mk('drafts', 'nav', 'Drafts', '', { d: 'M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l-4 1z' }),
+mk('saved', 'nav', 'Saved', '', { d: 'M6 4h12v16l-6-4-6 4V4z' }) ] },
+{ title: 'Following', note: 'all messages', hasTitle: true, items: [
+mk('perf', 'hash', 'tracking-performance', '16', { href: 'Channel.dc.html' }),
+mk('acts', 'hash', 'acts-developers', '', {}),
+mk('plots', 'lock', 'id-cp-plots', '', {}) ] },
+{ title: 'Direct messages', note: '', hasTitle: true, items: [
+mk('lena', 'dm', 'Lena Hoffmann', '3', { ini: 'LH', av: '#7C3AED' }),
+mk('marco', 'dm', 'Marco Rossi', '', { ini: 'MR', av: '#0369A1' }),
+mk('aiko', 'dm', 'Aiko Tanaka', '', { ini: 'AT', av: '#BE185D' }),
+mk('grp', 'dm', 'Jonas, Priya, Tomás', '', { ini: '3', av: '#4338CA' }) ] },
+{ title: 'Channels', note: 'mentions only', hasTitle: true, items: [
+mk('gen', 'hash', 'general-software', '1', { mention: true }),
+mk('ci', 'hash', 'acts-ci', '', {}),
+mk('gx2f', 'hash', 'gx2f', '', {}),
+mk('geo', 'hash', 'detector-geometry', '', {}),
+mk('town', 'hash', 'town-square', '', {}),
+mk('comp', 'lock', 'offline-computing', '', {}) ] }
+];
+const lvl = (this.state && this.state.lvl) || 'all';
+const defs = [
+{ id: 'all', key: '⌥⌘1', title: 'Follow everything', desc: 'Every message comes to your Inbox, like a direct message.', inbox: 'Every message, grouped under the channel', sidebar: 'Listed under Following with an unread count', banner: 'Off unless you are mentioned', threads: 'All threads followed automatically', server: 'mark_unread=all · desktop=all · channel_auto_follow_threads=on' },
+{ id: 'mention', key: '⌥⌘2', title: 'Mentions and threads', desc: 'Only what is addressed to you. The channel name turns bold when there is more to skim.', inbox: 'Mentions, keywords and threads you follow', sidebar: 'Bold name, no count', banner: 'For mentions', threads: 'Followed when you post or are mentioned', server: 'mark_unread=all · desktop=mention' },
+{ id: 'quiet', key: '⌥⌘3', title: 'Quiet', desc: 'Direct mentions only. @channel and @here are ignored and the name never turns bold.', inbox: 'Direct @mentions only', sidebar: 'Stays grey', banner: 'For direct mentions', threads: 'Followed only when you are mentioned', server: 'mark_unread=mention · desktop=mention · ignore_channel_mentions=on' },
+{ id: 'mute', key: '⌥⌘4', title: 'Muted', desc: 'Nothing reaches you. The channel moves to the bottom of the sidebar.', inbox: 'Nothing', sidebar: 'Dimmed, at the bottom', banner: 'Never', threads: 'Not followed', server: 'mark_unread=mention · desktop=none · push=none' }
+];
+const levels = defs.map((d) => Object.assign({}, d, { on: d.id === lvl,
+border: d.id === lvl ? '2px solid #0A7285' : '1px solid #DADDE0', bg: d.id === lvl ? '#E3F3F5' : '#FFFFFF',
+dot: d.id === lvl ? '5px solid #0A7285' : '1.5px solid #5F6368', pick: () => this.setState({ lvl: d.id }) }));
+const extra = { levels: levels, sel: defs.filter((d) => d.id === lvl)[0] };
+return Object.assign({ sections: sections }, extra);
+}
+}
+</script>
+</body>
+</html>

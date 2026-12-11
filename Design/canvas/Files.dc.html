@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MFlow files</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+a{color:#0A7285}a:hover{color:#075564}
+button{font:inherit;cursor:pointer}
+</style>
+</helmet>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif; color: #1D1D1F; background: radial-gradient(900px 600px at 0% 0%, #CDE7EC 0%, transparent 70%), radial-gradient(800px 700px at 0% 100%, #E2DAF2 0%, transparent 70%), radial-gradient(900px 600px at 100% 0%, #F3E9DC 0%, transparent 70%), #F9FAFB">
+
+<nav aria-label="Conversations" style="flex: 1 1 250px; box-sizing: border-box; margin: 10px; border-radius: 22px; background: rgba(255,255,255,.58); backdrop-filter: blur(30px) saturate(180%); border: 1px solid rgba(255,255,255,.75); box-shadow: 0 0 0 .5px rgba(0,0,0,.10), 0 10px 30px rgba(0,0,0,.10), inset 0 1px 0 rgba(255,255,255,.9); padding: 16px 10px; display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; align-items: center; gap: 7px; padding: 0 6px">
+<span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #EC6A5E"></span><span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #F4BF4F"></span><span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #61C554"></span>
+<strong style="margin-left: 10px; font-size: 13px; flex: 1">CERN Mattermost</strong>
+<button type="button" aria-label="New message" style="border: 0; background: transparent; padding: 4px; color: #3F464B"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l-4 1z"/></svg></button>
+</div>
+<a href="Palette.dc.html" style="display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border-radius: 999px; background: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.8); box-shadow: inset 0 0 0 .5px rgba(0,0,0,.10); font-size: 13px; color: #5F6368; text-decoration: none"><span style="flex: 1">Jump to…</span><span style="font-size: 11px">⌘K</span></a>
+<sc-for list="{{sections}}" as="sec" hint-placeholder-count="4">
+<div style="display: flex; flex-direction: column; gap: 1px">
+<sc-if value="{{sec.hasTitle}}" hint-placeholder-val="{{true}}"><div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 0 8px 4px; display: flex; justify-content: space-between"><span>{{sec.title}}</span><span style="font-weight: 400">{{sec.note}}</span></div></sc-if>
+<sc-for list="{{sec.items}}" as="it" hint-placeholder-count="4">
+<a href="{{it.href}}" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: {{it.fw}}; color: {{it.fg}}; background: {{it.bg}}">
+<sc-if value="{{it.isNav}}" hint-placeholder-val="{{false}}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="{{it.ic}}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="{{it.d}}"/></svg></sc-if>
+<sc-if value="{{it.isHash}}" hint-placeholder-val="{{true}}"><span aria-hidden="true" style="width: 16px; text-align: center; color: {{it.ic}}">#</span></sc-if>
+<sc-if value="{{it.isLock}}" hint-placeholder-val="{{false}}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="{{it.ic}}" stroke-width="1.8" stroke-linejoin="round"><path d="M8 11V8a4 4 0 018 0v3M6 11h12v8H6z"/></svg></sc-if>
+<sc-if value="{{it.isDm}}" hint-placeholder-val="{{false}}"><span aria-hidden="true" style="width: 16px; height: 16px; border-radius: 50%; background: {{it.av}}; color: #FFFFFF; font-size: 8px; font-weight: 700; display: flex; align-items: center; justify-content: center">{{it.ini}}</span></sc-if>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{it.label}}</span>
+<sc-if value="{{it.hasCount}}" hint-placeholder-val="{{false}}"><span style="min-width: 18px; box-sizing: border-box; padding: 0 5px; height: 18px; border-radius: 14px; background: {{it.bb}}; color: {{it.bf}}; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">{{it.count}}</span></sc-if>
+</a>
+</sc-for>
+</div>
+</sc-for>
+<div style="margin-top: auto; display: flex; align-items: center; gap: 8px; padding: 10px 6px 0; border-top: 1px solid rgba(0,0,0,.08)">
+<span aria-hidden="true" style="width: 26px; height: 26px; border-radius: 50%; background: #0A7285; color: #FFFFFF; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center">AM</span>
+<div style="flex: 1; font-size: 12px; line-height: 1.3"><div style="font-weight: 600">Alex Meyer</div><div style="color: #5F6368">Live · synced just now</div></div>
+</div>
+</nav>
+
+<main style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column">
+<header style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 20px">
+<div style="flex: 1 1 200px"><h1 style="margin: 0; font-size: 17px">Files</h1><div style="font-size: 12px; color: #5F6368">1,284 attachments across 31 conversations · text inside PDFs is searchable</div></div>
+<label style="display: flex; align-items: center; gap: 6px; border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 0 14px; height: 34px; font-size: 12px; color: #5F6368; flex: 1 1 240px; max-width: 360px">Search<input aria-label="Search files" value="pull endcap" style="flex: 1; min-width: 0; border: 0; outline: 0; font: inherit; background: transparent; color: #1D1D1F"></label>
+<div role="group" aria-label="View" style="display: flex; background: rgba(120,128,136,.16); border-radius: 999px; padding: 3px; font-size: 12px"><button type="button" aria-pressed="true" style="border: 0; border-radius: 999px; padding: 5px 12px; background: #FFFFFF; font-weight: 600; color: #1D1D1F">Gallery</button><button type="button" style="border: 0; background: transparent; padding: 5px 12px; color: #3F464B">List</button></div>
+</header>
+<div style="display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 20px; font-size: 12px">
+<button type="button" aria-pressed="true" style="border: 0; border-radius: 999px; padding: 7px 14px; background: #0A7285; color: #FFFFFF; font-weight: 600">Plots 9</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 6px 14px; color: #1D1D1F">Slides and documents 4</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 6px 14px; color: #1D1D1F">Images 2</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 6px 14px; color: #1D1D1F">Data and code 1</button>
+<span style="flex: 1"></span>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 6px 13px; color: #1D1D1F">From: anyone ▾</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 6px 13px; color: #1D1D1F">In: all conversations ▾</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 6px 13px; color: #1D1D1F">Last 30 days ▾</button>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; flex: 1">
+<div style="flex: 999 1 480px; min-width: 0; padding: 18px 24px; display: flex; flex-direction: column; gap: 14px">
+<h2 style="margin: 0; font-size: 12px; font-weight: 600; color: #5F6368">Today</h2>
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px">
+<sc-for list="{{plots}}" as="pl" hint-placeholder-count="3">
+<figure style="margin: 0; border: {{pl.border}}; border-radius: 16px; overflow: hidden; background: #FFFFFF">
+<svg role="img" aria-label="{{pl.alt}}" viewBox="0 0 240 150" style="display: block; width: 100%">
+<path d="{{pl.d}}" fill="{{pl.fill}}" stroke="{{pl.stroke}}" stroke-width="1.4"/>
+<path d="M24 12V128H222" fill="none" stroke="#1D1D1F" stroke-width="1.2"/>
+</svg>
+<figcaption style="padding: 7px 10px; border-top: 1px solid #DADDE0; background: #F6F7F8; font-size: 12px; line-height: 1.35"><strong style="display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{pl.file}}</strong><span style="color: #5F6368">{{pl.meta}}</span></figcaption>
+</figure>
+</sc-for>
+</div>
+<h2 style="margin: 6px 0 0; font-size: 12px; font-weight: 600; color: #5F6368">Earlier this week</h2>
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px">
+<sc-for list="{{older}}" as="pl" hint-placeholder-count="3">
+<figure style="margin: 0; border: {{pl.border}}; border-radius: 16px; overflow: hidden; background: #FFFFFF">
+<svg role="img" aria-label="{{pl.alt}}" viewBox="0 0 240 150" style="display: block; width: 100%">
+<path d="{{pl.d}}" fill="{{pl.fill}}" stroke="{{pl.stroke}}" stroke-width="1.4"/>
+<path d="M24 12V128H222" fill="none" stroke="#1D1D1F" stroke-width="1.2"/>
+</svg>
+<figcaption style="padding: 7px 10px; border-top: 1px solid #DADDE0; background: #F6F7F8; font-size: 12px; line-height: 1.35"><strong style="display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{pl.file}}</strong><span style="color: #5F6368">{{pl.meta}}</span></figcaption>
+</figure>
+</sc-for>
+</div>
+<h2 style="margin: 6px 0 0; font-size: 12px; font-weight: 600; color: #5F6368">Matches inside documents</h2>
+<a href="PDF.dc.html" style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; border: 1px solid #DADDE0; border-radius: 16px; padding: 10px 12px; text-decoration: none; color: #1D1D1F">
+<span style="font-size: 10px; font-weight: 700; color: #FFFFFF; background: #B42318; border-radius: 4px; padding: 1px 5px">PDF</span>
+<span style="flex: 1 1 300px; font-size: 13px; line-height: 1.4"><strong style="display: block">tracking_status_week50.pdf · page 7</strong><span style="color: #3F464B">“<mark style="background: #FDE68A">Pull</mark> widths — <mark style="background: #FDE68A">endcap</mark>s … 5–8% too wide”</span></span>
+<span style="font-size: 12px; color: #5F6368">Aiko Tanaka · # tracking-performance · today</span>
+</a>
+<a href="PDF.dc.html" style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; border: 1px solid #DADDE0; border-radius: 16px; padding: 10px 12px; text-decoration: none; color: #1D1D1F">
+<span style="font-size: 10px; font-weight: 700; color: #FFFFFF; background: #B42318; border-radius: 4px; padding: 1px 5px">PDF</span>
+<span style="flex: 1 1 300px; font-size: 13px; line-height: 1.4"><strong style="display: block">alignment_note_v3.pdf · pages 4, 9</strong><span style="color: #3F464B">“residual <mark style="background: #FDE68A">pull</mark>s in the <mark style="background: #FDE68A">endcap</mark> disks after the December iteration”</span></span>
+<span style="font-size: 12px; color: #5F6368">Jonas Weber · # acts-developers · Monday</span>
+</a>
+</div>
+
+<aside aria-label="Selected file" style="flex: 1 1 300px; box-sizing: border-box; margin: 0 10px 10px 0; border-radius: 22px; background: rgba(255,255,255,.58); backdrop-filter: blur(30px) saturate(180%); border: 1px solid rgba(255,255,255,.75); box-shadow: 0 0 0 .5px rgba(0,0,0,.10), 0 10px 30px rgba(0,0,0,.10), inset 0 1px 0 rgba(255,255,255,.9); padding: 18px; display: flex; flex-direction: column; gap: 14px; font-size: 13px">
+<svg role="img" aria-label="Preview of pull_d0.pdf" viewBox="0 0 240 170" style="display: block; width: 100%; background: #FFFFFF; border: 1px solid #DADDE0; border-radius: 12px">
+<path d="M30 140V136h14V130h14V118h14V96h14V68h14V44h14V36h14V48h14V70h14V98h14V118h14V130h14V136h14V140Z" fill="#CFE3F5" stroke="#0A5FA8" stroke-width="1.2"/>
+<path d="M30 138C80 136 95 34 121 34S165 136 212 138" fill="none" stroke="#B45309" stroke-width="1.6"/>
+<path d="M24 20V140H220" fill="none" stroke="#1D1D1F" stroke-width="1.2"/>
+<g font-size="9" fill="#3F464B" font-family="-apple-system, sans-serif"><text x="220" y="158" text-anchor="end">pull(d₀)</text><text x="150" y="30">σ = 1.02 ± 0.01</text></g>
+</svg>
+<div><h2 style="margin: 0; font-size: 15px">pull_d0.pdf</h2><div style="color: #5F6368; font-size: 12px">PDF · 1 page · vector · 61 KB</div></div>
+<dl style="margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; font-size: 12px">
+<dt style="color: #5F6368">Posted by</dt><dd style="margin: 0">Tomás Silva · today 09:55</dd>
+<dt style="color: #5F6368">In</dt><dd style="margin: 0"><a href="Channel.dc.html" style="text-decoration: none"># tracking-performance</a></dd>
+<dt style="color: #5F6368">Message</dt><dd style="margin: 0">“Pulls with the new alignment tag.”</dd>
+<dt style="color: #5F6368">Text in plot</dt><dd style="margin: 0">pull(d₀), σ = 1.02 ± 0.01</dd>
+<dt style="color: #5F6368">Also posted</dt><dd style="margin: 0">2 earlier versions in this channel</dd>
+</dl>
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<button type="button" style="border: 0; border-radius: 999px; background: #0A7285; color: #FFFFFF; padding: 7px 14px; font-size: 12px; font-weight: 600">Quick Look</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 7px 14px; font-size: 12px; color: #1D1D1F">Jump to message</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 7px 14px; font-size: 12px; color: #1D1D1F">Copy as PNG</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 7px 14px; font-size: 12px; color: #1D1D1F">Open in Preview</button>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 7px 14px; font-size: 12px; color: #1D1D1F">Forward…</button>
+</div>
+<p style="margin: 0; padding: 10px; border: 1px dashed #C9CDD1; border-radius: 12px; font-size: 12px; color: #3F464B; line-height: 1.45">Select several plots and drag them into Keynote, or press ⌘C to copy them as a contact sheet.</p>
+</aside>
+</div>
+</main>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1000}}'>
+class Component extends DCLogic {
+renderVals() {
+const ACTIVE = 'files';
+const A = '#0A7285';
+const mk = (id, kind, label, count, e) => {
+e = e || {};
+const on = id === ACTIVE;
+const unread = !!count;
+return { label: label, count: count, href: e.href || '#', ini: e.ini || '', av: e.av || '#5F6368', d: e.d || '',
+isNav: kind === 'nav', isHash: kind === 'hash', isLock: kind === 'lock', isDm: kind === 'dm', hasCount: unread,
+fw: (unread || on) ? 600 : 400, fg: (on || unread || kind === 'nav') ? '#1D1D1F' : '#3F464B',
+bg: on ? 'rgba(0,0,0,.09)' : 'transparent', ic: (on || kind === 'nav') ? A : '#5F6368',
+bb: e.mention ? '#B45309' : 'transparent', bf: e.mention ? '#FFFFFF' : '#3F464B' };
+};
+const sections = [
+{ title: '', note: '', hasTitle: false, items: [
+mk('inbox', 'nav', 'Inbox', '23', { href: 'Main.dc.html', d: 'M4 13l2.5-8h11L20 13v6H4v-6zm0 0h5a3 3 0 006 0h5' }),
+mk('threads', 'nav', 'Threads', '3', { d: 'M4 5h16v11H9l-5 4V5z' }),
+mk('files', 'nav', 'Files', '', { href: 'Files.dc.html', d: 'M20 11.5l-8 8a5 5 0 01-7-7l8.5-8.5a3.3 3.3 0 014.7 4.7L9.8 17a1.7 1.7 0 01-2.4-2.4L15 7' }),
+mk('drafts', 'nav', 'Drafts', '', { d: 'M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l-4 1z' }),
+mk('saved', 'nav', 'Saved', '', { d: 'M6 4h12v16l-6-4-6 4V4z' }) ] },
+{ title: 'Following', note: 'all messages', hasTitle: true, items: [
+mk('perf', 'hash', 'tracking-performance', '16', { href: 'Channel.dc.html' }),
+mk('acts', 'hash', 'acts-developers', '', {}),
+mk('plots', 'lock', 'id-cp-plots', '', {}) ] },
+{ title: 'Direct messages', note: '', hasTitle: true, items: [
+mk('lena', 'dm', 'Lena Hoffmann', '3', { ini: 'LH', av: '#7C3AED' }),
+mk('marco', 'dm', 'Marco Rossi', '', { ini: 'MR', av: '#0369A1' }),
+mk('aiko', 'dm', 'Aiko Tanaka', '', { ini: 'AT', av: '#BE185D' }),
+mk('grp', 'dm', 'Jonas, Priya, Tomás', '', { ini: '3', av: '#4338CA' }) ] },
+{ title: 'Channels', note: 'mentions only', hasTitle: true, items: [
+mk('gen', 'hash', 'general-software', '1', { mention: true }),
+mk('ci', 'hash', 'acts-ci', '', {}),
+mk('gx2f', 'hash', 'gx2f', '', {}),
+mk('geo', 'hash', 'detector-geometry', '', {}),
+mk('town', 'hash', 'town-square', '', {}),
+mk('comp', 'lock', 'offline-computing', '', {}) ] }
+];
+const H1 = 'M30 128V124h14V118h14V106h14V84h14V56h14V34h14V26h14V38h14V60h14V88h14V106h14V118h14V124h14V128Z';
+const H2 = 'M30 128V122h14V116h14V102h14V80h14V58h14V38h14V30h14V36h14V56h14V84h14V104h14V116h14V124h14V128Z';
+const pl = (file, meta, alt, d, fill, stroke, sel) => ({ file: file, meta: meta, alt: alt, d: d, fill: fill, stroke: stroke, border: sel ? '2px solid #0A7285' : '1px solid #DADDE0' });
+const extra = {
+plots: [
+pl('pull_d0.pdf', 'Tomás Silva · # tracking-performance · 09:55', 'Plot thumbnail: pull d0 histogram', H1, '#CFE3F5', '#0A5FA8', true),
+pl('pull_z0.pdf', 'Tomás Silva · # tracking-performance · 09:55', 'Plot thumbnail: pull z0 histogram', H2, '#D5EFE6', '#047857', false),
+pl('eff_vs_eta_newseeding.pdf', 'Lena Hoffmann · direct message · 09:41', 'Plot thumbnail: efficiency versus eta', 'M30 100C50 60 70 36 120 32S190 60 212 100', 'none', '#0A5FA8', false) ],
+older: [
+pl('resolution_d0_vs_pt.pdf', 'Marco Rossi · # tracking-performance · Tue', 'Plot thumbnail: d0 resolution versus pT', 'M30 30C60 80 110 105 212 112', 'none', '#B45309', false),
+pl('fake_rate_mu200.png', 'Priya Nair · # id-cp-plots · Tue', 'Plot thumbnail: fake rate steps', 'M30 110h26V90h26V96h26V64h26V70h26V40h26V48h26', 'none', '#7C3AED', false),
+pl('pull_d0.pdf', 'Tomás Silva · # tracking-performance · Mon · older version', 'Plot thumbnail: earlier pull d0 histogram', H2, '#EEF1F2', '#5F6368', false) ]
+};
+return Object.assign({ sections: sections }, extra);
+}
+}
+</script>
+</body>
+</html>

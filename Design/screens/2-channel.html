@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MFlow channel</title>
+<style>
+body{margin:0}
+a{color:#0A7285}a:hover{color:#075564}
+button{font:inherit;cursor:pointer}
+</style>
+</head>
+<body>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif; color: #1D1D1F; background: radial-gradient(900px 600px at 0% 0%, #CDE7EC 0%, transparent 70%), radial-gradient(800px 700px at 0% 100%, #E2DAF2 0%, transparent 70%), radial-gradient(900px 600px at 100% 0%, #F3E9DC 0%, transparent 70%), #F9FAFB">
+
+<nav aria-label="Conversations" style="flex: 1 1 250px; box-sizing: border-box; margin: 10px; border-radius: 22px; background: rgba(255,255,255,.58); backdrop-filter: blur(30px) saturate(180%); border: 1px solid rgba(255,255,255,.75); box-shadow: 0 0 0 .5px rgba(0,0,0,.10), 0 10px 30px rgba(0,0,0,.10), inset 0 1px 0 rgba(255,255,255,.9); padding: 16px 10px; display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; align-items: center; gap: 7px; padding: 0 6px">
+<span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #EC6A5E"></span><span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #F4BF4F"></span><span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #61C554"></span>
+<strong style="margin-left: 10px; font-size: 13px; flex: 1">CERN Mattermost</strong>
+<button type="button" aria-label="New message" style="border: 0; background: transparent; padding: 4px; color: #3F464B"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l-4 1z"/></svg></button>
+</div>
+<a href="Palette.dc.html" style="display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border-radius: 999px; background: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.8); box-shadow: inset 0 0 0 .5px rgba(0,0,0,.10); font-size: 13px; color: #5F6368; text-decoration: none"><span style="flex: 1">Jump to…</span><span style="font-size: 11px">⌘K</span></a>
+
+<div style="display: flex; flex-direction: column; gap: 1px">
+
+
+<a href="Main.dc.html" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 600; color: #1D1D1F; background: transparent">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0A7285" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13l2.5-8h11L20 13v6H4v-6zm0 0h5a3 3 0 006 0h5"/></svg>
+
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Inbox</span>
+<span style="min-width: 18px; box-sizing: border-box; padding: 0 5px; height: 18px; border-radius: 14px; background: transparent; color: #3F464B; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">23</span>
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 600; color: #1D1D1F; background: transparent">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0A7285" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4V5z"/></svg>
+
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Threads</span>
+<span style="min-width: 18px; box-sizing: border-box; padding: 0 5px; height: 18px; border-radius: 14px; background: transparent; color: #3F464B; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">3</span>
+</a>
+
+<a href="Files.dc.html" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #1D1D1F; background: transparent">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0A7285" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5l-8 8a5 5 0 01-7-7l8.5-8.5a3.3 3.3 0 014.7 4.7L9.8 17a1.7 1.7 0 01-2.4-2.4L15 7"/></svg>
+
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Files</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #1D1D1F; background: transparent">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0A7285" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l-4 1z"/></svg>
+
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Drafts</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #1D1D1F; background: transparent">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0A7285" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12v16l-6-4-6 4V4z"/></svg>
+
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Saved</span>
+
+</a>
+
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 0 8px 4px; display: flex; justify-content: space-between"><span>Following</span><span style="font-weight: 400">all messages</span></div>
+
+<a href="Channel.dc.html" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 600; color: #1D1D1F; background: rgba(0,0,0,.09)">
+
+<span aria-hidden="true" style="width: 16px; text-align: center; color: #0A7285">#</span>
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">tracking-performance</span>
+<span style="min-width: 18px; box-sizing: border-box; padding: 0 5px; height: 18px; border-radius: 14px; background: transparent; color: #3F464B; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">16</span>
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+<span aria-hidden="true" style="width: 16px; text-align: center; color: #5F6368">#</span>
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">acts-developers</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#5F6368" stroke-width="1.8" stroke-linejoin="round"><path d="M8 11V8a4 4 0 018 0v3M6 11h12v8H6z"/></svg>
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">id-cp-plots</span>
+
+</a>
+
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 0 8px 4px; display: flex; justify-content: space-between"><span>Direct messages</span><span style="font-weight: 400"></span></div>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 600; color: #1D1D1F; background: transparent">
+
+
+
+<span aria-hidden="true" style="width: 16px; height: 16px; border-radius: 50%; background: #7C3AED; color: #FFFFFF; font-size: 8px; font-weight: 700; display: flex; align-items: center; justify-content: center">LH</span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Lena Hoffmann</span>
+<span style="min-width: 18px; box-sizing: border-box; padding: 0 5px; height: 18px; border-radius: 14px; background: transparent; color: #3F464B; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">3</span>
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+
+
+<span aria-hidden="true" style="width: 16px; height: 16px; border-radius: 50%; background: #0369A1; color: #FFFFFF; font-size: 8px; font-weight: 700; display: flex; align-items: center; justify-content: center">MR</span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Marco Rossi</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+
+
+<span aria-hidden="true" style="width: 16px; height: 16px; border-radius: 50%; background: #BE185D; color: #FFFFFF; font-size: 8px; font-weight: 700; display: flex; align-items: center; justify-content: center">AT</span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Aiko Tanaka</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+
+
+<span aria-hidden="true" style="width: 16px; height: 16px; border-radius: 50%; background: #4338CA; color: #FFFFFF; font-size: 8px; font-weight: 700; display: flex; align-items: center; justify-content: center">3</span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Jonas, Priya, Tomás</span>
+
+</a>
+
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 0 8px 4px; display: flex; justify-content: space-between"><span>Channels</span><span style="font-weight: 400">mentions only</span></div>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 600; color: #1D1D1F; background: transparent">
+
+<span aria-hidden="true" style="width: 16px; text-align: center; color: #5F6368">#</span>
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">general-software</span>
+<span style="min-width: 18px; box-sizing: border-box; padding: 0 5px; height: 18px; border-radius: 14px; background: #B45309; color: #FFFFFF; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">1</span>
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+<span aria-hidden="true" style="width: 16px; text-align: center; color: #5F6368">#</span>
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">acts-ci</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+<span aria-hidden="true" style="width: 16px; text-align: center; color: #5F6368">#</span>
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">gx2f</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+<span aria-hidden="true" style="width: 16px; text-align: center; color: #5F6368">#</span>
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">detector-geometry</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+<span aria-hidden="true" style="width: 16px; text-align: center; color: #5F6368">#</span>
+
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">town-square</span>
+
+</a>
+
+<a href="#" style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border-radius: 10px; text-decoration: none; font-size: 13px; font-weight: 400; color: #3F464B; background: transparent">
+
+
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#5F6368" stroke-width="1.8" stroke-linejoin="round"><path d="M8 11V8a4 4 0 018 0v3M6 11h12v8H6z"/></svg>
+
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">offline-computing</span>
+
+</a>
+
+</div>
+
+<div style="margin-top: auto; display: flex; align-items: center; gap: 8px; padding: 10px 6px 0; border-top: 1px solid rgba(0,0,0,.08)">
+<span aria-hidden="true" style="width: 26px; height: 26px; border-radius: 50%; background: #0A7285; color: #FFFFFF; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center">AM</span>
+<div style="flex: 1; font-size: 12px; line-height: 1.3"><div style="font-weight: 600">Alex Meyer</div><div style="color: #5F6368">Live · synced just now</div></div>
+</div>
+</nav>
+
+<main style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column">
+<header style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 20px">
+<div style="flex: 1 1 240px; min-width: 0"><h1 style="margin: 0; font-size: 17px"># tracking-performance</h1><div style="font-size: 12px; color: #5F6368">Public channel · 86 members · Weekly meeting Thursday 14:00</div></div>
+<a href="Follow.dc.html" style="display: flex; align-items: center; gap: 6px; border-radius: 999px; background: #E3F3F5; padding: 7px 13px; font-size: 12px; font-weight: 600; text-decoration: none">Following · all messages ▾</a>
+<a href="Files.dc.html" style="border: 1px solid #C9CDD1; border-radius: 999px; padding: 7px 13px; font-size: 12px; color: #1D1D1F; text-decoration: none">Files 212</a>
+<button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 7px 13px; font-size: 12px; color: #1D1D1F">Pinned 4</button>
+<label style="display: flex; align-items: center; gap: 6px; border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 0 14px; height: 34px; font-size: 12px; color: #5F6368">Search<input aria-label="Search this channel" placeholder="in this channel  ⌘F" style="border: 0; outline: 0; font: inherit; width: 130px; background: transparent"></label>
+</header>
+
+<div style="display: flex; flex-wrap: wrap; flex: 1">
+<div style="flex: 999 1 480px; min-width: 0; display: flex; flex-direction: column">
+<div style="flex: 1; padding: 18px 24px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; gap: 10px">
+<span aria-hidden="true" style="flex: none; width: 32px; height: 32px; border-radius: 50%; background: #0369A1; color: #FFFFFF; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center">MR</span>
+<div style="flex: 1; min-width: 0"><div style="display: flex; gap: 8px; align-items: baseline"><strong style="font-size: 13px">Marco Rossi</strong><span style="font-size: 11px; color: #5F6368">09:12</span></div>
+<p style="margin: 2px 0 0; font-size: 13.5px; line-height: 1.45">Nightly validation is green again after the material map fix. Fake rate is back under 1% everywhere.</p></div>
+</div>
+
+<div style="display: flex; align-items: center; gap: 10px; font-size: 11px; font-weight: 600; color: #B42318"><span style="flex: 1; height: 1px; background: #F0B4AD"></span>New since you were last here · 09:20<span style="flex: 1; height: 1px; background: #F0B4AD"></span></div>
+
+<div style="display: flex; gap: 10px">
+<span aria-hidden="true" style="flex: none; width: 32px; height: 32px; border-radius: 50%; background: #BE185D; color: #FFFFFF; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center">AT</span>
+<div style="flex: 1; min-width: 0"><div style="display: flex; gap: 8px; align-items: baseline"><strong style="font-size: 13px">Aiko Tanaka</strong><span style="font-size: 11px; color: #5F6368">09:30</span></div>
+<p style="margin: 2px 0 8px; font-size: 13.5px; line-height: 1.45">Slides for today, comments welcome before 13:00.</p>
+<div style="max-width: 560px; border: 1px solid #DADDE0; border-radius: 16px; overflow: hidden">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 10px; background: #F6F7F8; border-bottom: 1px solid #DADDE0; font-size: 12px">
+<span style="font-size: 10px; font-weight: 700; color: #FFFFFF; background: #B42318; border-radius: 4px; padding: 1px 5px">PDF</span>
+<strong style="flex: 1; min-width: 0">tracking_status_week50.pdf</strong>
+<span style="color: #5F6368">24 pages · 3.1 MB</span>
+</div>
+<div style="display: flex; gap: 8px; padding: 10px; overflow-x: auto">
+<a href="PDF.dc.html" aria-label="Open page 1" style="flex: none; width: 120px; height: 68px; border: 1px solid #C9CDD1; border-radius: 4px; padding: 8px; box-sizing: border-box; display: flex; flex-direction: column; gap: 5px; text-decoration: none"><span style="height: 7px; width: 80%; background: #0A7285; border-radius: 2px"></span><span style="height: 4px; width: 55%; background: #C9CDD1; border-radius: 2px"></span><span style="margin-top: auto; font-size: 9px; color: #5F6368">1</span></a>
+<a href="PDF.dc.html" aria-label="Open page 2" style="flex: none; width: 120px; height: 68px; border: 1px solid #C9CDD1; border-radius: 4px; padding: 8px; box-sizing: border-box; display: flex; flex-direction: column; gap: 5px; text-decoration: none"><span style="height: 5px; width: 60%; background: #3F464B; border-radius: 2px"></span><span style="height: 4px; width: 90%; background: #C9CDD1; border-radius: 2px"></span><span style="height: 4px; width: 75%; background: #C9CDD1; border-radius: 2px"></span><span style="margin-top: auto; font-size: 9px; color: #5F6368">2</span></a>
+<a href="PDF.dc.html" aria-label="Open page 3" style="flex: none; width: 120px; height: 68px; border: 1px solid #C9CDD1; border-radius: 4px; padding: 8px; box-sizing: border-box; display: flex; flex-direction: column; gap: 5px; text-decoration: none"><span style="height: 5px; width: 50%; background: #3F464B; border-radius: 2px"></span><span style="flex: 1; background: #E3F3F5; border-radius: 2px"></span><span style="font-size: 9px; color: #5F6368">3</span></a>
+<a href="PDF.dc.html" aria-label="Open page 4" style="flex: none; width: 120px; height: 68px; border: 1px solid #C9CDD1; border-radius: 4px; padding: 8px; box-sizing: border-box; display: flex; flex-direction: column; gap: 5px; text-decoration: none"><span style="height: 5px; width: 65%; background: #3F464B; border-radius: 2px"></span><span style="flex: 1; background: #E3F3F5; border-radius: 2px"></span><span style="font-size: 9px; color: #5F6368">4</span></a>
+<a href="PDF.dc.html" style="flex: none; width: 76px; height: 68px; border-radius: 4px; background: #EEF1F2; display: flex; align-items: center; justify-content: center; font-size: 12px; text-decoration: none">+20</a>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 14px; padding: 7px 10px; border-top: 1px solid #DADDE0; font-size: 12px">
+<a href="PDF.dc.html" style="font-weight: 600; text-decoration: none">Space · Quick Look</a><span style="color: #5F6368">Double-click · open in Preview</span><span style="color: #5F6368">Drag out to Finder</span>
+</div>
+</div>
+</div>
+</div>
+
+<div style="display: flex; gap: 10px">
+<span aria-hidden="true" style="flex: none; width: 32px; height: 32px; border-radius: 50%; background: #7C3AED; color: #FFFFFF; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center">LH</span>
+<div style="flex: 1; min-width: 0"><div style="display: flex; gap: 8px; align-items: baseline"><strong style="font-size: 13px">Lena Hoffmann</strong><span style="font-size: 11px; color: #5F6368">09:38</span></div>
+<p style="margin: 2px 0 6px; font-size: 13.5px; line-height: 1.45">Slide 7: the pull widths look 5% too wide in the endcaps. Is that the old alignment tag?</p>
+<button type="button" style="border: 1px solid #DADDE0; border-radius: 999px; background: #F6F7F8; padding: 4px 10px; font-size: 12px; color: #0A7285; font-weight: 600">2 replies · last from Tomás 09:51</button></div>
+</div>
+
+<div style="display: flex; gap: 10px">
+<span aria-hidden="true" style="flex: none; width: 32px; height: 32px; border-radius: 50%; background: #4338CA; color: #FFFFFF; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center">TS</span>
+<div style="flex: 1; min-width: 0"><div style="display: flex; gap: 8px; align-items: baseline"><strong style="font-size: 13px">Tomás Silva</strong><span style="font-size: 11px; color: #5F6368">09:55</span></div>
+<p style="margin: 2px 0 8px; font-size: 13.5px; line-height: 1.45">Pulls with the new alignment tag. Both single-page PDFs, plus the ntuple.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 10px">
+<figure style="margin: 0; flex: 1 1 230px; max-width: 290px; border: 1px solid #DADDE0; border-radius: 16px; overflow: hidden">
+<svg role="img" aria-label="Plot: pull distribution of d0 with Gaussian fit, width 1.02" viewBox="0 0 240 170" style="display: block; width: 100%">
+<path d="M30 140V136h14V130h14V118h14V96h14V68h14V44h14V36h14V48h14V70h14V98h14V118h14V130h14V136h14V140Z" fill="#CFE3F5" stroke="#0A5FA8" stroke-width="1.2"/>
+<path d="M30 138C80 136 95 34 121 34S165 136 212 138" fill="none" stroke="#B45309" stroke-width="1.6"/>
+<path d="M24 20V140H220" fill="none" stroke="#1D1D1F" stroke-width="1.2"/>
+<g font-size="9" fill="#3F464B" font-family="-apple-system, sans-serif"><text x="30" y="153">−4</text><text x="118" y="153">0</text><text x="208" y="153">4</text><text x="220" y="165" text-anchor="end">pull(d₀)</text><text x="150" y="30">σ = 1.02 ± 0.01</text></g>
+</svg>
+<figcaption style="display: flex; gap: 6px; padding: 6px 9px; border-top: 1px solid #DADDE0; font-size: 11px; background: #F6F7F8"><strong style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">pull_d0.pdf</strong><span style="color: #5F6368">PDF · 1 page</span></figcaption>
+</figure>
+<figure style="margin: 0; flex: 1 1 230px; max-width: 290px; border: 1px solid #DADDE0; border-radius: 16px; overflow: hidden">
+<svg role="img" aria-label="Plot: pull distribution of z0 with Gaussian fit, width 1.04" viewBox="0 0 240 170" style="display: block; width: 100%">
+<path d="M30 140V134h14V128h14V114h14V92h14V70h14V48h14V40h14V46h14V66h14V94h14V116h14V128h14V136h14V140Z" fill="#D5EFE6" stroke="#047857" stroke-width="1.2"/>
+<path d="M30 138C80 136 95 38 121 38S165 136 212 138" fill="none" stroke="#B45309" stroke-width="1.6"/>
+<path d="M24 20V140H220" fill="none" stroke="#1D1D1F" stroke-width="1.2"/>
+<g font-size="9" fill="#3F464B" font-family="-apple-system, sans-serif"><text x="30" y="153">−4</text><text x="118" y="153">0</text><text x="208" y="153">4</text><text x="220" y="165" text-anchor="end">pull(z₀)</text><text x="150" y="30">σ = 1.04 ± 0.01</text></g>
+</svg>
+<figcaption style="display: flex; gap: 6px; padding: 6px 9px; border-top: 1px solid #DADDE0; font-size: 11px; background: #F6F7F8"><strong style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">pull_z0.pdf</strong><span style="color: #5F6368">PDF · 1 page</span></figcaption>
+</figure>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; max-width: 590px; border: 1px solid #DADDE0; border-radius: 16px; padding: 8px 10px; font-size: 12px">
+<span style="font-size: 10px; font-weight: 700; color: #FFFFFF; background: #3F464B; border-radius: 4px; padding: 1px 5px">ROOT</span>
+<strong style="flex: 1 1 160px">pulls_newalign.root</strong><span style="color: #5F6368">48 MB · not downloaded</span>
+<button type="button" style="border: 0; background: transparent; padding: 0; color: #0A7285; font-size: 12px">Download</button>
+<button type="button" style="border: 0; background: transparent; padding: 0; color: #0A7285; font-size: 12px">Copy scp-ready link</button>
+</div>
+<div style="margin-top: 6px; font-size: 11px; color: #5F6368">Space flips through both plots · double-click opens in Preview · drag either one out · ⌥-click to pin beside the chat</div>
+</div>
+</div>
+</div>
+
+<div style="padding: 0 24px 18px">
+<div style="border-radius: 24px; overflow: hidden; background: rgba(255,255,255,.58); backdrop-filter: blur(30px) saturate(180%); border: 1px solid rgba(255,255,255,.75); box-shadow: 0 0 0 .5px rgba(0,0,0,.10), 0 10px 30px rgba(0,0,0,.10), inset 0 1px 0 rgba(255,255,255,.9)">
+<div style="display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px 0">
+<div style="display: flex; align-items: center; gap: 8px; border: 1px solid #DADDE0; border-radius: 14px; background: #FFFFFF; padding: 5px 8px; font-size: 12px">
+<svg aria-hidden="true" viewBox="0 0 60 40" width="48" height="32"><path d="M6 4V34H56" fill="none" stroke="#1D1D1F" stroke-width="1.5"/><path d="M10 28L22 20 34 22 52 8" fill="none" stroke="#0A5FA8" stroke-width="2"/></svg>
+<span><strong style="display: block">resolution_d0.pdf</strong><span style="color: #5F6368">1 page · will show inline as a plot</span></span>
+<button type="button" aria-label="Remove resolution_d0.pdf" style="border: 0; background: transparent; padding: 2px 4px; color: #5F6368; font-size: 14px">×</button>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; border: 1px solid #DADDE0; border-radius: 12px; background: #FFFFFF; padding: 5px 8px; font-size: 12px">
+<span style="font-size: 10px; font-weight: 700; color: #FFFFFF; background: #B42318; border-radius: 4px; padding: 1px 5px">PDF</span>
+<span><strong style="display: block">alignment_note_v3.pdf</strong><span style="color: #5F6368">12 pages · attaches as document</span></span>
+<button type="button" aria-label="Remove alignment_note_v3.pdf" style="border: 0; background: transparent; padding: 2px 4px; color: #5F6368; font-size: 14px">×</button>
+</div>
+</div>
+<textarea aria-label="Message tracking-performance" rows="2" placeholder="Message #tracking-performance" style="display: block; width: 100%; box-sizing: border-box; border: 0; outline: 0; resize: none; background: transparent; padding: 10px 14px; font: inherit; font-size: 13.5px">Resolution with the same tag, for comparison:</textarea>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 6px 12px 8px; font-size: 11px; color: #5F6368">
+<span>Drop files anywhere in the window</span><span>⌘V pastes images and PDFs</span><span>⇧⌘4 then paste to share a screenshot</span><span style="flex: 1"></span>
+<button type="button" style="border: 0; border-radius: 999px; background: #0A7285; color: #FFFFFF; padding: 7px 16px; font-size: 12px; font-weight: 600">Send ↩</button>
+</div>
+</div>
+</div>
+</div>
+
+<aside aria-label="Thread" style="flex: 1 1 330px; box-sizing: border-box; margin: 0 10px 10px 0; border-radius: 22px; background: rgba(255,255,255,.58); backdrop-filter: blur(30px) saturate(180%); border: 1px solid rgba(255,255,255,.75); box-shadow: 0 0 0 .5px rgba(0,0,0,.10), 0 10px 30px rgba(0,0,0,.10), inset 0 1px 0 rgba(255,255,255,.9); padding: 18px; display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; align-items: center; gap: 8px"><h2 style="margin: 0; font-size: 14px; flex: 1">Thread</h2><span style="font-size: 11px; font-weight: 600; color: #0A7285; background: #E3F3F5; border-radius: 5px; padding: 2px 7px">Following</span><button type="button" aria-label="Close thread" style="border: 0; background: transparent; color: #5F6368; font-size: 16px; padding: 0 4px">×</button></div>
+<a href="PDF.dc.html" style="display: flex; gap: 10px; border: 1px solid #DADDE0; border-radius: 14px; background: #FFFFFF; padding: 8px; text-decoration: none; color: #1D1D1F">
+<span style="flex: none; width: 96px; height: 54px; border: 1px solid #C9CDD1; border-radius: 3px; padding: 6px; box-sizing: border-box; display: flex; flex-direction: column; gap: 4px"><span style="height: 4px; width: 65%; background: #3F464B; border-radius: 2px"></span><span style="flex: 1; background: #E3F3F5; border-radius: 2px"></span></span>
+<span style="font-size: 12px; line-height: 1.4"><strong style="display: block">tracking_status_week50.pdf</strong><span style="color: #5F6368">Mentioned in this thread · Space to Quick Look</span></span>
+</a>
+<div style="display: flex; gap: 10px">
+<span aria-hidden="true" style="flex: none; width: 28px; height: 28px; border-radius: 50%; background: #7C3AED; color: #FFFFFF; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">LH</span>
+<div style="flex: 1; min-width: 0"><div style="display: flex; gap: 8px; align-items: baseline"><strong style="font-size: 13px">Lena Hoffmann</strong><span style="font-size: 11px; color: #5F6368">09:38</span></div><p style="margin: 2px 0 0; font-size: 13px; line-height: 1.45">Slide 7: the pull widths look 5% too wide in the endcaps. Is that the old alignment tag?</p></div>
+</div>
+<div style="display: flex; gap: 10px">
+<span aria-hidden="true" style="flex: none; width: 28px; height: 28px; border-radius: 50%; background: #BE185D; color: #FFFFFF; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">AT</span>
+<div style="flex: 1; min-width: 0"><div style="display: flex; gap: 8px; align-items: baseline"><strong style="font-size: 13px">Aiko Tanaka</strong><span style="font-size: 11px; color: #5F6368">09:46</span></div><p style="margin: 2px 0 0; font-size: 13px; line-height: 1.45">Good catch, yes. That sample predates the December tag.</p></div>
+</div>
+<div style="display: flex; gap: 10px">
+<span aria-hidden="true" style="flex: none; width: 28px; height: 28px; border-radius: 50%; background: #4338CA; color: #FFFFFF; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center">TS</span>
+<div style="flex: 1; min-width: 0"><div style="display: flex; gap: 8px; align-items: baseline"><strong style="font-size: 13px">Tomás Silva</strong><span style="font-size: 11px; color: #5F6368">09:51</span></div><p style="margin: 2px 0 0; font-size: 13px; line-height: 1.45">Rerunning now, will post the pulls in the channel.</p></div>
+</div>
+<div style="margin-top: auto; display: flex; align-items: center; gap: 8px; border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); padding: 0 16px; height: 40px">
+<input aria-label="Reply in thread" placeholder="Reply in thread…" style="flex: 1; min-width: 0; border: 0; outline: 0; font: inherit; font-size: 13px; background: transparent">
+</div>
+</aside>
+</div>
+</main>
+
+</div>
+</body>
+</html>

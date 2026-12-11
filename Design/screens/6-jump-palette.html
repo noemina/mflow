@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MFlow jump palette</title>
+<style>
+body{margin:0}
+a{color:#0A7285}a:hover{color:#075564}
+button{font:inherit;cursor:pointer}
+</style>
+</head>
+<body>
+<div style="display: flex; flex-wrap: wrap; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif; color: #1D1D1F; background: radial-gradient(900px 600px at 0% 0%, #CDE7EC 0%, transparent 70%), radial-gradient(800px 700px at 0% 100%, #E2DAF2 0%, transparent 70%), radial-gradient(900px 600px at 100% 0%, #F3E9DC 0%, transparent 70%), #F9FAFB">
+
+<main style="flex: 1 1 100%; min-width: 0; box-sizing: border-box; padding: 70px 24px; display: flex; justify-content: center; align-items: flex-start; background: radial-gradient(900px 600px at 10% 0%, #7FB0BA 0%, transparent 70%), radial-gradient(900px 700px at 90% 100%, #9A93BE 0%, transparent 70%), #8C959B">
+<section aria-label="Jump to anything" style="flex: 1; max-width: 720px; border-radius: 28px; background: rgba(255,255,255,.80); backdrop-filter: blur(40px) saturate(180%); border: 1px solid rgba(255,255,255,.8); box-shadow: 0 0 0 .5px rgba(0,0,0,.14), 0 24px 70px rgba(0,0,0,.30), inset 0 1px 0 rgba(255,255,255,.95); overflow: hidden; display: flex; flex-direction: column">
+<div style="display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid #DADDE0">
+<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#5F6368" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+<h1 style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Jump to anything</h1>
+<input aria-label="Jump to a conversation, message, file or command" value="pull" style="flex: 1; min-width: 0; border: 0; outline: 0; font: inherit; font-size: 18px; color: #1D1D1F; background: transparent">
+<span style="font-size: 11px; color: #5F6368">esc to close</span>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 18px; border-bottom: 1px solid #DADDE0; font-size: 12px; color: #3F464B">
+<span style="background: #EEF1F2; border-radius: 6px; padding: 2px 8px">from:</span><span style="background: #EEF1F2; border-radius: 6px; padding: 2px 8px">in:</span><span style="background: #EEF1F2; border-radius: 6px; padding: 2px 8px">has:pdf</span><span style="background: #EEF1F2; border-radius: 6px; padding: 2px 8px">has:plot</span><span style="background: #EEF1F2; border-radius: 6px; padding: 2px 8px">before:</span><span style="background: #EEF1F2; border-radius: 6px; padding: 2px 8px">&gt; commands</span>
+</div>
+
+<div style="padding: 8px; display: flex; flex-direction: column; gap: 2px; font-size: 13.5px">
+<div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 6px 10px 2px">Conversations</div>
+<a href="Channel.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; background: #0A7285; color: #FFFFFF; text-decoration: none"><span aria-hidden="true" style="width: 18px; text-align: center">#</span><span style="flex: 1"><strong>pull</strong>-request-reviews</span><span style="font-size: 12px">↩ open · ⌘↩ new window</span></a>
+<a href="Channel.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; color: #1D1D1F; text-decoration: none"><span aria-hidden="true" style="width: 18px; text-align: center; color: #5F6368">#</span><span style="flex: 1">tracking-performance</span><span style="font-size: 12px; color: #5F6368">12 messages mention “pull” this week</span></a>
+
+<div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 10px 10px 2px">Files</div>
+<a href="Files.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; color: #1D1D1F; text-decoration: none">
+<svg aria-hidden="true" viewBox="0 0 60 40" width="42" height="28" style="border: 1px solid #DADDE0; border-radius: 3px; background: #FFFFFF"><path d="M8 34V32h4V28h4V20h4V10h4V6h4V12h4V22h4V28h4V32h4V34Z" fill="#CFE3F5" stroke="#0A5FA8"/></svg>
+<span style="flex: 1"><strong>pull</strong>_d0.pdf<span style="display: block; font-size: 12px; color: #5F6368">Plot · Tomás Silva · # tracking-performance · today</span></span><span style="font-size: 12px; color: #5F6368">Space to preview</span></a>
+<a href="PDF.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; color: #1D1D1F; text-decoration: none">
+<span style="width: 42px; text-align: center"><span style="font-size: 10px; font-weight: 700; color: #FFFFFF; background: #B42318; border-radius: 4px; padding: 1px 5px">PDF</span></span>
+<span style="flex: 1">tracking_status_week50.pdf<span style="display: block; font-size: 12px; color: #5F6368">Page 7 · “<strong>Pull</strong> widths — endcaps”</span></span><span style="font-size: 12px; color: #5F6368">text match</span></a>
+
+<div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 10px 10px 2px">Messages</div>
+<a href="Channel.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; color: #1D1D1F; text-decoration: none"><span aria-hidden="true" style="flex: none; width: 22px; height: 22px; border-radius: 50%; background: #7C3AED; color: #FFFFFF; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center">LH</span><span style="flex: 1; min-width: 0">Slide 7 the <strong>pull</strong> widths look 5% too wide in the endcaps…<span style="display: block; font-size: 12px; color: #5F6368">Lena Hoffmann · # tracking-performance · 09:38</span></span></a>
+<a href="Channel.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; color: #1D1D1F; text-decoration: none"><span aria-hidden="true" style="flex: none; width: 22px; height: 22px; border-radius: 50%; background: #4338CA; color: #FFFFFF; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center">TS</span><span style="flex: 1; min-width: 0"><strong>Pull</strong>s with the new alignment tag. Both single-page PDFs…<span style="display: block; font-size: 12px; color: #5F6368">Tomás Silva · # tracking-performance · 09:55</span></span></a>
+
+<div style="font-size: 11px; font-weight: 600; color: #5F6368; padding: 10px 10px 2px">Commands</div>
+<a href="Follow.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; color: #1D1D1F; text-decoration: none"><span aria-hidden="true" style="width: 18px; text-align: center; color: #5F6368">&gt;</span><span style="flex: 1">Follow everything in # pull-request-reviews</span><span style="font-size: 12px; color: #5F6368">⌥⌘1</span></a>
+<a href="Main.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; color: #1D1D1F; text-decoration: none"><span aria-hidden="true" style="width: 18px; text-align: center; color: #5F6368">&gt;</span><span style="flex: 1">Go to Inbox</span><span style="font-size: 12px; color: #5F6368">⌘1</span></a>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 16px; padding: 10px 18px; border-top: 1px solid rgba(0,0,0,.08); font-size: 11px; color: #3F464B"><span>↑ ↓ move</span><span>↩ open</span><span>⌘↩ open in new window</span><span>⌥↩ open beside current</span><span>Tab narrows to a section</span></div>
+</section>
+</main>
+
+</div>
+</body>
+</html>
