@@ -43,6 +43,7 @@ public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
     public let name: String
     public internal(set) var displayName: String
     public let lastPostAt: Date
+    public let lastRootPostAt: Date?
     private let channelHeader: String?
     private let messageCount: Int?
     public let totalMsgCountRoot: Int?
@@ -57,6 +58,7 @@ public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
         case teamID = "team_id"
         case displayName = "display_name"
         case lastPostAt = "last_post_at"
+        case lastRootPostAt = "last_root_post_at"
     }
 
     public func directPartnerID(for userID: String) -> String? {

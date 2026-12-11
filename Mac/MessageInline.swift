@@ -171,7 +171,7 @@ enum MessageInline {
                       let captured = Range(match.range(at: 1), in: visible) else { continue }
                 let name = String(visible[captured])
                 if start < range.lowerBound { pieces.append(.literal(linked(Text(AttributedString(part[start..<range.lowerBound])), to: url))) }
-                if let unicode = EmojiChooser.unicode(for: name) { pieces.append(.literal(linked(Text(verbatim: unicode), to: url))) }
+                if let unicode = EmojiSearch.unicode(for: name) { pieces.append(.literal(linked(Text(verbatim: unicode), to: url))) }
                 else { pieces.append(.shortcode(name, Text(AttributedString(part[range])), url)) }
                 start = range.upperBound
             }

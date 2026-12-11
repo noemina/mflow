@@ -581,8 +581,9 @@ final class InboxStore {
                     item.sentReplies = old[item.id]?.sentReplies?.filter { $0.createdAt >= item.since }
                     state.items.append(item)
                 }
-                else if failure == nil, case let .channel(c, m) = job,
-                        !Self.isDirect(c), FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"]) == .mentions {
+                else if failure == nil, case let .channel(c, m) = job, !Self.isDirect(c),
+                        m.unread(in: c, collapsed: collapsed) > 0,
+                        FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"]) == .mentions {
                     state.skim.append(c)
                 }
                 if let failure { issue = failure }
@@ -671,6 +672,28 @@ final class InboxStore {
     func markPast(_ item: InboxItem) async {
         guard settings.markOnScroll, snapshot.keptUnread?.contains(item.id) != true else { return }
         await markRead(item)
+    }
+
+    /// Older servers can include replies in the channel count. Once every unread reply
+    /// in a contiguous latest page has been read in its thread, advance that cursor too.
+    func latestReadPost(in channel: MMChannel, posts: [MMPost], hasOlder: Bool, fetchedLatestID: String?) -> MMPost? {
+        guard snapshot.keptUnread?.contains(channel.id) != true, let member = memberships[channel.id],
+              let latest = posts.last, latest.createdAt > member.lastViewedAt else { return nil }
+        let root = posts.last { $0.rootID.isEmpty }
+        if let root, root.createdAt > member.lastViewedAt { return root }
+        if let lastRoot = channel.lastRootPostAt, lastRoot > member.lastViewedAt { return nil }
+        guard latest.id == fetchedLatestID, latest.createdAt >= channel.lastPostAt, let first = posts.first,
+              !hasOlder || first.createdAt <= member.lastViewedAt,
+              member.unread(in: channel, collapsed: snapshot.collapsed) > 0 else { return nil }
+        let localReads = snapshot.localThreadReads?[channel.id] ?? [:]
+        for post in posts.reversed() {
+            if post.createdAt <= member.lastViewedAt { break }
+            let threadID = post.rootID
+            guard !threadID.isEmpty, snapshot.keptUnread?.contains("thread-" + threadID) != true else { return nil }
+            let viewed = snapshot.threads[threadID]?.lastViewedAt ?? localReads[threadID] ?? .distantPast
+            guard post.createdAt <= viewed else { return nil }
+        }
+        return latest
     }
 
     func needsReadReceipt(channelID: String, rootID: String? = nil, through date: Date) -> Bool {

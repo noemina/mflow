@@ -13,35 +13,51 @@ struct ChannelComposer: View {
     let send: () async -> Void
     var autofocus = true
     var latestPosts: [MMPost] = []
-    @State private var editorHeight: CGFloat = 32
+    @Environment(\.messageEdit) private var transcriptEdit
+    @State private var localEdit = ComposerMessageEdit()
+    private var edit: ComposerMessageEdit { transcriptEdit ?? localEdit }
     @State private var editRequest: UUID?
     @State private var choosingEmoji = false
     @State private var emojiInsertion: ComposerInsertion?
 
     var body: some View {
+        let editing = edit.post != nil
+        let input = editing ? Binding(get: { edit.text }, set: { edit.text = $0 }) : $text
+        let prompt = editing ? String(localized: "Edit message") : placeholder
         VStack(alignment: .leading, spacing: 6) {
-            RemoteDraftAttachments(store: store, key: key)
-            if store.draftRequiresMattermost(in: key) {
-                Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
+            if editing {
+                HStack {
+                    Label("Editing message", systemImage: "pencil").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") { edit.cancel() }.buttonStyle(.borderless).help("Cancel edit (Esc)")
+                }.font(.caption).padding(.horizontal, 4)
+                if let error = edit.error { Text(verbatim: error).font(.caption).foregroundStyle(.red) }
+            } else {
+                RemoteDraftAttachments(store: store, key: key)
+                if store.draftRequiresMattermost(in: key) {
+                    Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
+                }
+                StagedAttachmentStrip(store: store.attachments, key: key)
             }
-            StagedAttachmentStrip(store: store.attachments, key: key)
             HStack(alignment: .bottom, spacing: 6) {
-                Button { store.attachments.pickFiles(for: key) } label: {
-                    Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
-                        .frame(width: 28, height: 28).background(.quaternary, in: Circle()).contentShape(Circle())
-                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files").help("Attach files")
+                if !editing {
+                    Button { store.attachments.pickFiles(for: key) } label: {
+                        Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
+                            .frame(width: 28, height: 28).background(.quaternary, in: Circle()).contentShape(Circle())
+                    }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files").help("Attach files")
+                }
                 ZStack(alignment: .topLeading) {
-                    if text.isEmpty { Text(placeholder).foregroundStyle(.secondary).lineLimit(1).padding(.top, 3).allowsHitTesting(false) }
-                    ComposerEditor(store: store, channelID: channelID, text: $text, height: $editorHeight, accessibleName: placeholder,
-                                   autofocus: autofocus, insertion: $emojiInsertion, editLast: {
-                        if !isSending { editRequest = UUID() }
+                    if input.wrappedValue.isEmpty { Text(prompt).foregroundStyle(.secondary).lineLimit(1).padding(.top, 3).allowsHitTesting(false) }
+                    ComposerEditor(store: store, channelID: channelID, text: input.wrappedValue, textChanged: { input.wrappedValue = $0 },
+                                   accessibleName: prompt, autofocus: autofocus || editing, insertion: $emojiInsertion,
+                                   editingPostID: edit.post?.id, cancelEdit: { edit.cancel() }, editLast: {
+                        if !isSending && !editing { editRequest = UUID() }
                     }, submit: {
-                        if canSend { Task { await send() } }
-                    }, pasteFiles: { store.attachments.pasteFiles(for: key) })
-                    // Grow with the wrapped text for about nine lines, then scroll.
-                    .frame(height: min(160, max(22, editorHeight)))
+                        if canSend { submit() }
+                    }, pasteFiles: { if !editing { store.attachments.pasteFiles(for: key) } })
+                    .frame(maxWidth: .infinity)
                 }.padding(.vertical, 3)
-                ComposerPreviewButton(text: text)
+                ComposerPreviewButton(text: input.wrappedValue)
                 Button { choosingEmoji = true } label: {
                     Image(systemName: "face.smiling").font(.system(size: 15)).frame(width: 28, height: 28).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Insert emoji").help("Insert emoji")
@@ -49,7 +65,7 @@ struct ChannelComposer: View {
                         VStack {
                             EmojiChooser { name in
                                 choosingEmoji = false
-                                emojiInsertion = ComposerInsertion(text: EmojiChooser.symbol(for: name))
+                                emojiInsertion = ComposerInsertion(text: EmojiSearch.insertion(for: name))
                             }
                             Button("Emoji & Symbols…") {
                                 choosingEmoji = false
@@ -57,17 +73,19 @@ struct ChannelComposer: View {
                             }.buttonStyle(.link).padding(.bottom, 10)
                         }
                     }
-                Button { Task { await send() } } label: {
+                Button(action: submit) {
                     ZStack {
-                        if isSending { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(.white) }
+                        if editing ? edit.saving : isSending { ProgressView().controlSize(.small) }
+                        else { Image(systemName: editing ? "checkmark" : "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(.white) }
                     }
                     .frame(width: 28, height: 28)
                     .background(canSend ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary), in: Circle()).contentShape(Circle())
-                }.buttonStyle(.plain).disabled(!canSend).accessibilityLabel("Send").help("Send (Return)")
+                }.buttonStyle(.plain).disabled(!canSend)
+                    .accessibilityLabel(editing ? "Save changes" : "Send").help(editing ? "Save changes (Return)" : "Send (Return)")
             }
-        }.padding(.horizontal, 8).padding(.vertical, 7)
-            .glassEffect(.regular, in: .rect(cornerRadius: 21))
+        }.disabled(edit.saving).padding(.horizontal, 8).padding(.vertical, 7)
+            .background(.regularMaterial, in: .rect(cornerRadius: 21))
+            .overlay { RoundedRectangle(cornerRadius: 21).strokeBorder(.separator, lineWidth: 0.5).allowsHitTesting(false) }
             .onChange(of: text) { _, value in
                 if !value.isEmpty {
                     editRequest = nil
@@ -75,12 +93,16 @@ struct ChannelComposer: View {
                 }
             }
             .modifier(EditLastMessage(store: store, channelID: channelID, rootID: rootID, latestPosts: latestPosts,
-                                      request: $editRequest))
+                                      request: $editRequest, edit: edit))
     }
     private var canSend: Bool {
-        !isSending && !store.draftRequiresMattermost(in: key) && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.attachments.staged(for: key).isEmpty || !store.draftFileIDs(in: key).isEmpty)
+        if edit.post != nil { return edit.canSave }
+        return !isSending && !store.draftRequiresMattermost(in: key) && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.attachments.staged(for: key).isEmpty || !store.draftFileIDs(in: key).isEmpty)
     }
-
+    private func submit() {
+        if edit.post != nil { Task { await edit.save(in: store) } }
+        else { Task { await send() } }
+    }
 }
 
 struct ComposerPreviewButton: View {
@@ -109,7 +131,7 @@ struct EditLastMessage: ViewModifier {
     let rootID: String?
     var latestPosts: [MMPost] = []
     @Binding var request: UUID?
-    @State private var post: MMPost?
+    let edit: ComposerMessageEdit
     @State private var error: String?
 
     func body(content: Content) -> some View {
@@ -140,57 +162,56 @@ struct EditLastMessage: ViewModifier {
                 }
                 try Task.checkCancellation()
                 guard store.client === client else { return }
-                if let candidate { post = candidate }
+                if let candidate { edit.begin(candidate) }
                 else { error = "You haven’t sent a message in this conversation yet." }
             } catch {
                 if !Task.isCancelled, store.client === client { self.error = error.localizedDescription }
             }
         }
-        .sheet(item: $post) { EditMessageSheet(store: store, post: $0) }
         .alert("Edit last message", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
     }
 }
 
-struct EditMessageSheet: View {
-    let store: ChatStore
-    let post: MMPost
-    @Environment(\.dismiss) private var dismiss
-    @State private var text: String
-    @State private var saving = false
-    @State private var error: String?
-    @FocusState private var focused: Bool
+extension EnvironmentValues {
+    @Entry var messageEdit: ComposerMessageEdit? = nil
+}
 
-    init(store: ChatStore, post: MMPost) {
-        self.store = store
-        self.post = post
-        _text = State(initialValue: post.message)
+/// Each transcript owns its edit buffer; the regular draft can still change in another window.
+@MainActor @Observable final class ComposerMessageEdit {
+    private(set) var post: MMPost?
+    var text = ""
+    private(set) var saving = false
+    private(set) var error: String?
+
+    var canSave: Bool {
+        guard let post, !saving else { return false }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !post.files.isEmpty || !post.fileIDs.isEmpty
     }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Edit message").font(.headline)
-            TextEditor(text: $text).focused($focused).frame(minHeight: 110).font(.body)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-            if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
-            HStack {
-                ComposerPreviewButton(text: text)
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    saving = true
-                    Task {
-                        defer { saving = false }
-                        do { try await store.editMessage(text, postID: post.id); dismiss() }
-                        catch { self.error = error.localizedDescription }
-                    }
-                }.keyboardShortcut(.defaultAction)
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && post.files.isEmpty && post.fileIDs.isEmpty)
-            }
+    func begin(_ post: MMPost) {
+        guard self.post == nil else { return }
+        self.post = post
+        text = post.message
+        error = nil
+    }
+    func cancel() {
+        guard !saving else { return }
+        post = nil
+        text = ""
+        error = nil
+    }
+    func save(in store: ChatStore) async {
+        guard let post, canSave, post.userID == store.user?.id else { return }
+        saving = true
+        do {
+            try await store.editMessage(text, postID: post.id)
+            saving = false
+            cancel()
+        } catch {
+            saving = false
+            self.error = error.localizedDescription
         }
-        .disabled(saving).interactiveDismissDisabled(saving).padding(18).frame(width: 420)
-        .onAppear { focused = true }
     }
 }
 
@@ -219,11 +240,13 @@ private struct ComposerInsertion {
 private struct ComposerEditor: NSViewRepresentable {
     let store: ChatStore
     let channelID: String
-    @Binding var text: String
-    @Binding var height: CGFloat
+    let text: String
+    let textChanged: (String) -> Void
     let accessibleName: String
     let autofocus: Bool
     @Binding var insertion: ComposerInsertion?
+    let editingPostID: String?
+    let cancelEdit: () -> Void
     let editLast: () -> Void
     let submit: () -> Void
     let pasteFiles: () -> Void
@@ -233,12 +256,13 @@ private struct ComposerEditor: NSViewRepresentable {
         init(_ parent: ComposerEditor) { self.parent = parent }
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSTextView else { return }
-            parent.text = view.string
+            parent.textChanged(view.string)
         }
     }
 
     final class Editor: CompletingTextView {
         var editLast: (() -> Void)?
+        var cancelEdit: (() -> Void)?
         var handledInsertion: UUID?
         var wantsFocus = false
         var needsFocus = false
@@ -253,27 +277,10 @@ private struct ComposerEditor: NSViewRepresentable {
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); focusWhenAttached() }
         var submit: (() -> Void)?
         var pasteFiles: (() -> Void)?
-        var heightChanged: ((CGFloat) -> Void)?
-        private var reportedHeight: CGFloat = 0
-
-        /// Height of the text as wrapped at the current width, including the insets.
-        func reportHeight() {
-            let width = bounds.width - textContainerInset.width * 2
-            guard width > 0, let font else { return }
-            // A trailing newline starts a line that the measurement would otherwise leave out.
-            let measured = string.isEmpty || string.hasSuffix("\n") ? string + " " : string
-            let rect = NSAttributedString(string: measured, attributes: [.font: font])
-                .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
-                              options: [.usesLineFragmentOrigin, .usesFontLeading])
-            let height = ceil(rect.height) + textContainerInset.height * 2
-            guard height != reportedHeight else { return }
-            reportedHeight = height
-            heightChanged?(height)
-        }
-        override func didChangeText() { super.didChangeText(); reportHeight() }
-        override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); reportHeight() }
         override func handleEditingKey(_ event: NSEvent) {
-            if event.keyCode == 126, string.isEmpty, !hasMarkedText(),
+            if event.keyCode == 53, !hasMarkedText(), let cancelEdit {
+                cancelEdit()
+            } else if event.keyCode == 126, string.isEmpty, !hasMarkedText(),
                event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) {
                 editLast?()
             } else if [36, 76].contains(event.keyCode), !event.modifierFlags.contains(.shift), !hasMarkedText() {
@@ -311,22 +318,34 @@ private struct ComposerEditor: NSViewRepresentable {
         scroll.documentView = editor
         return scroll
     }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite,
+              let editor = scroll.documentView as? Editor, let font = editor.font else { return nil }
+        // Use the proposed width so even the first frame fits the restored draft.
+        // A trailing newline adds an empty line, including while the user presses Shift-Return.
+        let measured = text.isEmpty || text.hasSuffix("\n") ? text + " " : text
+        let textWidth = max(1, width - 2 * editor.textContainerInset.width)
+        let rect = NSAttributedString(string: measured, attributes: [.font: font])
+            .boundingRect(with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
+                          options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let height = ceil(rect.height) + 2 * editor.textContainerInset.height
+        return CGSize(width: width, height: min(160, max(22, height)))
+    }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let editor = scroll.documentView as? Editor else { return }
+        let changedMode = context.coordinator.parent.editingPostID != editingPostID
         context.coordinator.parent = self
         editor.configureCompletion(store: store, channelID: channelID)
-        if editor.wantsFocus != autofocus {
+        if editor.wantsFocus != autofocus || changedMode {
             editor.wantsFocus = autofocus
             editor.needsFocus = autofocus
             editor.focusWhenAttached()
         }
         editor.editLast = editLast
+        editor.cancelEdit = editingPostID == nil ? nil : cancelEdit
         editor.submit = submit
         editor.pasteFiles = pasteFiles
-        editor.heightChanged = { value in
-            // Reported during layout or a view update, so apply it afterwards.
-            DispatchQueue.main.async { if height != value { height = value } }
-        }
+        if editor.isEditable != context.environment.isEnabled { editor.isEditable = context.environment.isEnabled }
         editor.setAccessibilityLabel(accessibleName)
         if editor.string != text {
             editor.string = text
@@ -341,6 +360,5 @@ private struct ComposerEditor: NSViewRepresentable {
                 if self.insertion?.id == insertion.id { self.insertion = nil }
             }
         }
-        editor.reportHeight()
     }
 }

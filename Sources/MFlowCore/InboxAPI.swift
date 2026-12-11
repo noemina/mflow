@@ -37,6 +37,10 @@ public struct MMMembership: Codable, Hashable, Sendable {
         case notifyProps = "notify_props"
     }
     public func unread(in channel: MMChannel, collapsed: Bool) -> Int {
+        // The directory and membership counts are separate snapshots. A confirmed read
+        // cursor covering the latest activity must win even if a counter is still behind.
+        let latest = collapsed ? (channel.lastRootPostAt ?? channel.lastPostAt) : channel.lastPostAt
+        if latest.timeIntervalSince1970 > 0, latest <= lastViewedAt { return 0 }
         if collapsed, let total = channel.totalMsgCountRoot, let count = msgCountRoot { return max(0, total - count) }
         return max(0, channel.totalMsgCount - msgCount)
     }

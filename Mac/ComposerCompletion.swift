@@ -7,32 +7,40 @@ struct ComposerToken: Equatable {
     let trigger: Character
     let query: String
     let range: NSRange
+    let closedShortcode: Bool
 
     init?(_ text: String, selection: NSRange) {
         guard selection.length == 0, let caret = Range(selection, in: text)?.lowerBound else { return nil }
-        func nameCharacter(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" || c == "-" || c == "." }
+        func nameCharacter(_ c: Character) -> Bool { c.isLetter || c.isNumber || "_-.+".contains(c) }
         let prefix = text[..<caret]
-        let fragment = prefix.reversed().prefix(while: nameCharacter)
-        let start = text.index(caret, offsetBy: -fragment.count)
+        let closed = prefix.last == ":" && prefix.dropLast().last.map(nameCharacter) == true
+        let queryEnd = closed ? text.index(before: caret) : caret
+        let fragment = text[..<queryEnd].reversed().prefix(while: nameCharacter)
+        let start = text.index(queryEnd, offsetBy: -fragment.count)
         guard start > text.startIndex else { return nil }
         let symbol = text.index(before: start)
         let trigger = text[symbol]
-        guard "@~#".contains(trigger) else { return nil }
+        guard "@~#:".contains(trigger), !closed || trigger == ":" else { return nil }
         let preceding = text[..<symbol]
         if let last = preceding.last, !last.isWhitespace && !"([{\"'“‘>*".contains(last) { return nil }
         guard !preceding.hasSuffix("]("), !Self.inCode(preceding) else { return nil }
-        let query = String(text[start..<caret])
-        guard trigger == "@" || !query.contains(".") else { return nil }
+        let query = String(text[start..<queryEnd])
+        func valid(_ c: Character) -> Bool {
+            nameCharacter(c) && (c != "." || trigger == "@") && (c != "+" || trigger == ":")
+        }
+        guard query.allSatisfy(valid) else { return nil }
 
         var end = caret
-        while end < text.endIndex, nameCharacter(text[end]), trigger == "@" || text[end] != "." {
-            end = text.index(after: end)
+        if !closed {
+            while end < text.endIndex, valid(text[end]) { end = text.index(after: end) }
+            // Preserve a sentence-ending full stop when replacing an existing handle.
+            while end > caret, text[text.index(before: end)] == "." { end = text.index(before: end) }
+            if trigger == ":", end < text.endIndex, text[end] == ":" { end = text.index(after: end) }
         }
-        // Preserve a sentence-ending full stop when replacing an existing handle.
-        while end > caret, text[text.index(before: end)] == "." { end = text.index(before: end) }
         self.trigger = trigger
         self.query = query
         self.range = NSRange(symbol..<end, in: text)
+        closedShortcode = closed
     }
 
     private static func inCode(_ prefix: Substring) -> Bool {
@@ -69,7 +77,7 @@ struct ComposerToken: Equatable {
     func insertion(of value: String, into text: String) -> (String, NSRange)? {
         guard let original = Range(range, in: text) else { return nil }
         let end = original.upperBound
-        let token = String(trigger) + value
+        let token = trigger == ":" ? EmojiSearch.insertion(for: value) : String(trigger) + value
         if end == text.endIndex { return (token + " ", range) }
         if text[end] == " " {
             return (token + " ", NSRange(original.lowerBound..<text.index(after: end), in: text))
@@ -82,7 +90,7 @@ private struct ComposerMatch: Identifiable, Equatable {
     let id: String
     let value: String
     let title: String
-    let symbol: String
+    let symbol: String?
 
     init(_ user: MMUser) {
         id = user.id; value = user.username; title = user.displayName; symbol = "person"
@@ -91,6 +99,9 @@ private struct ComposerMatch: Identifiable, Equatable {
         id = channel.name; value = channel.name
         title = teamCount > 1 ? String(localized: "\(teamCount) teams") : channel.workspaceTitle
         symbol = teamCount > 1 ? "number" : channel.channelSymbol
+    }
+    init(emoji name: String) {
+        id = name; value = name; title = name; symbol = nil
     }
 }
 
@@ -101,6 +112,7 @@ private struct CompletionList: View {
     let matches: [ComposerMatch]
     let selected: Int
     let trigger: Character
+    let emoji: EmojiStore?
     let choose: (ComposerMatch) -> Void
     @State private var hovered: String?
 
@@ -109,8 +121,12 @@ private struct CompletionList: View {
             ForEach(Array(matches.enumerated()), id: \.element.id) { index, match in
                 Button { choose(match) } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: match.symbol).frame(width: 18).foregroundStyle(.secondary)
-                        Text(verbatim: String(trigger) + match.value).fontWeight(.medium)
+                        if let symbol = match.symbol {
+                            Image(systemName: symbol).frame(width: 18).foregroundStyle(.secondary)
+                        } else {
+                            EmojiGlyph(name: match.value, size: 18, store: emoji).frame(width: 18)
+                        }
+                        Text(verbatim: trigger == ":" ? ":\(match.value):" : String(trigger) + match.value).fontWeight(.medium)
                         if match.title != match.value {
                             Text(verbatim: match.title).foregroundStyle(.secondary).layoutPriority(-1)
                         }
@@ -215,7 +231,12 @@ class CompletingTextView: NSTextView {
                 selected = (selected + (event.keyCode == 125 ? 1 : matches.count - 1)) % matches.count
                 showPanel()
                 return
-            case 36, 76, 48: choose(matches[selected]); return // Return or Tab
+            case 36, 76:
+                if token?.closedShortcode == true {
+                    // The user already finished typing this shortcode. Return sends the draft normally.
+                    resetCompletion()
+                } else { choose(matches[selected]); return }
+            case 48: choose(matches[selected]); return // Tab
             default: break
             }
         }
@@ -244,6 +265,16 @@ class CompletingTextView: NSTextView {
                     self.updateMatches(results.map(ComposerMatch.init) + self.matches, for: next)
                 } catch {}
             }
+        } else if next.trigger == ":" {
+            let emoji = store.emoji
+            updateEmojiMatches(for: next, from: emoji)
+            if emoji.catalog == nil {
+                search = Task { [weak self] in
+                    await emoji.waitForCatalog()
+                    guard !Task.isCancelled, let self, self.token == next else { return }
+                    self.updateEmojiMatches(for: next, from: emoji)
+                }
+            }
         } else {
             let team = store.channel(withID: channelID)?.teamID ?? ""
             let channels = store.sidebarChannels.filter { team.isEmpty || $0.teamID == team }
@@ -255,8 +286,12 @@ class CompletingTextView: NSTextView {
         }
     }
 
+    private func updateEmojiMatches(for token: ComposerToken, from emoji: EmojiStore) {
+        let names = emoji.searchIndex.matches(token.query, exact: token.closedShortcode)
+        setMatches(names.prefix(7).map { ComposerMatch(emoji: $0) })
+    }
+
     private func updateMatches(_ candidates: [ComposerMatch], for token: ComposerToken) {
-        let prior = matches.indices.contains(selected) ? matches[selected].id : nil
         let query = token.query.lowercased()
         var unique = Set<String>()
         let filtered = candidates.filter { match in
@@ -268,7 +303,12 @@ class CompletingTextView: NSTextView {
             if lhs.hasPrefix(query) != rhs.hasPrefix(query) { return lhs.hasPrefix(query) }
             return lhs < rhs
         }
-        matches = Array(ranked.prefix(7))
+        setMatches(Array(ranked.prefix(7)))
+    }
+
+    private func setMatches(_ next: [ComposerMatch]) {
+        let prior = matches.indices.contains(selected) ? matches[selected].id : nil
+        matches = next
         selected = matches.firstIndex { $0.id == prior } ?? 0
         if matches.isEmpty { closePanel() } else { showPanel() }
     }
@@ -304,7 +344,7 @@ class CompletingTextView: NSTextView {
         let choose: (ComposerMatch) -> Void = { [weak self] in self?.choose($0) }
         popup.matches = matches
         popup.choose = choose
-        let list = CompletionList(matches: matches, selected: selected, trigger: token.trigger, choose: choose)
+        let list = CompletionList(matches: matches, selected: selected, trigger: token.trigger, emoji: store?.emoji, choose: choose)
         if let host = popup.contentView as? NSHostingView<CompletionList> { host.rootView = list }
         else {
             popup.contentView = NSHostingView(rootView: list)
@@ -315,7 +355,12 @@ class CompletingTextView: NSTextView {
             popup.animationBehavior = .none
             popup.isReleasedWhenClosed = false
         }
-        popup.setAccessibilityLabel(token.trigger == "@" ? "Suggested people" : "Suggested channels")
+        let label = switch token.trigger {
+        case "@": "Suggested people"
+        case ":": "Suggested emoji"
+        default: "Suggested channels"
+        }
+        popup.setAccessibilityLabel(label)
         let caret = firstRect(forCharacterRange: NSRange(location: token.range.location, length: 0), actualRange: nil)
         let available = screen.visibleFrame
         let width = min(300, available.width)

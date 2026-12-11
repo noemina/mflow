@@ -272,6 +272,8 @@ struct WorkspaceSecondaryView: View {
                 }.frame(minWidth: 270, idealWidth: 380)
             }
         }
+        .modifier(ConversationToolbar(store: store, route: currentRoute, thread: $inspectedThread,
+                                      embedded: embedded, offersNewWindow: embedded, showFiles: { id in navigate(.files); scopedFiles = id }))
         .onAppear {
             if let windowRoute, windowRoute.wrappedValue == nil { palette = true }
         }
@@ -332,8 +334,8 @@ struct WorkspaceSecondaryView: View {
     }
     @ViewBuilder private func channelScreen(_ id: String, post: String?) -> some View {
         if let channel = store.channels.first(where: { $0.id == id }) {
-            ChannelScreen(store: store, channel: channel, independent: true, embedded: embedded, targetPostID: post,
-                          inspectedThread: $inspectedThread, showFiles: { navigate(.files); scopedFiles = id }).id(currentRoute)
+            ChannelScreen(store: store, channel: channel, independent: true, targetPostID: post,
+                          inspectedThread: $inspectedThread).id(currentRoute)
         } else { unavailableChannel }
     }
     private var unavailableChannel: some View {

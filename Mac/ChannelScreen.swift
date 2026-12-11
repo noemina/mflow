@@ -6,10 +6,8 @@ struct ChannelScreen: View {
     let store: ChatStore
     let channel: MMChannel
     let independent: Bool
-    var embedded = false
     var targetPostID: String?
     var inspectedThread: Binding<String?>?
-    let showFiles: () -> Void
 
     @State private var localPosts: [MMPost] = []
     @State private var localCanPage = false
@@ -17,15 +15,17 @@ struct ChannelScreen: View {
     @State private var sending = false
     @State private var localThreadID: String?
     private var thread: Binding<String?> { inspectedThread ?? $localThreadID }
-    @State private var showPins = false
+    @Environment(\.conversationPanels) private var panels
+    private var showPins: Bool { panels.wrappedValue.pinnedChannel == channel.id }
     @AppStorage("conversationInspectorWidth") private var inspectorWidth: Double = 360
     @GestureState private var dividerOffset: CGFloat = 0
-    @State private var search = false
+    private var search: Bool { panels.wrappedValue.searchedChannel == channel.id }
     @State private var searchTerm = ""
     @State private var results: [MMPost] = []
     @State private var searching = false
     @State private var searchFailure: String?
-    @State private var pins: [MMPost] = []
+    @State private var pins: [MMPost]?
+    @State private var pinsError: String?
     @State private var memberCount: Int?
     @State private var selectedAnchor: String?
     @State private var expandedMembershipIDs: Set<String> = []
@@ -48,15 +48,13 @@ struct ChannelScreen: View {
     @State private var showNew = false
     @State private var sentFromComposer: String?
 
-    init(store: ChatStore, channel: MMChannel, independent: Bool, embedded: Bool = false,
-         targetPostID: String? = nil, inspectedThread: Binding<String?>? = nil, showFiles: @escaping () -> Void) {
+    init(store: ChatStore, channel: MMChannel, independent: Bool,
+         targetPostID: String? = nil, inspectedThread: Binding<String?>? = nil) {
         self.store = store
         self.channel = channel
         self.independent = independent
-        self.embedded = embedded
         self.targetPostID = targetPostID
         self.inspectedThread = inspectedThread
-        self.showFiles = showFiles
         if independent {
             let cached = store.openingTimeline(in: channel.id)
             let hasOlder = store.cachedHasOlder(in: channel.id)
@@ -112,25 +110,6 @@ struct ChannelScreen: View {
         .navigationTitle(title)
         .navigationSubtitle(Text(verbatim: subtitle))
         .environment(\.messageTeamID, channel.teamID)
-        .toolbar {
-            if !channel.isDM {
-                ToolbarItem { FollowLevelPicker(store: store.inbox, channel: channel).labelStyle(.iconOnly) }
-            }
-            ToolbarItem { Button("Search", systemImage: "magnifyingglass") { search.toggle() }.keyboardShortcut("f").help("Search in conversation") }
-            ToolbarItem { Button("Pinned Messages", systemImage: showPins ? "pin.fill" : "pin") { thread.wrappedValue = nil; showPins.toggle() }.help("Pinned messages") }
-            ToolbarItem { Button("Files", systemImage: "paperclip", action: showFiles).help("Files in this conversation") }
-            ToolbarItem {
-                Menu("Read Status", systemImage: "envelope") {
-                    MarkMessageUnreadButton(store: store, channel: channel)
-                    Button("Mark Conversation as Read", systemImage: "envelope.open") {
-                        Task { await store.inbox.markRead(channel: channel, through: channel.lastPostAt) }
-                    }.disabled(store.isOffline)
-                }.help("Change conversation read status")
-            }
-            if !independent || embedded {
-                ToolbarItem { OpenConversationWindowButton(route: .channel(channel.id)).labelStyle(.iconOnly) }
-            }
-        }
         .task(id: reloadID) {
             if independent { await refreshIndependent() }
         }
@@ -154,7 +133,7 @@ struct ChannelScreen: View {
                 if independent { await navigateToPost(targetPostID) } else { selectedAnchor = targetPostID }
             }
         }
-        .onChange(of: thread.wrappedValue) { _, root in if root != nil { showPins = false } }
+        .onChange(of: thread.wrappedValue) { _, root in if root != nil { panels.wrappedValue.pinnedChannel = nil } }
     }
 
     private func inspectorDivider(restingWidth: CGFloat, maximumWidth: CGFloat) -> some View {
@@ -298,7 +277,7 @@ struct ChannelScreen: View {
                 }
                 .onChange(of: target?.rootID, initial: true) { _, root in
                     guard let root, !root.isEmpty else { return }
-                    showPins = false
+                    panels.wrappedValue.pinnedChannel = nil
                     thread.wrappedValue = root
                 }
                 .onChange(of: targetRoot?.id, initial: true) { _, id in
@@ -322,7 +301,7 @@ struct ChannelScreen: View {
     private func messageRow(_ post: MMPost, context: [MMPost], summary: ThreadSummary?, grouped: Bool) -> some View {
         ChannelMessageRow(post: post, channel: channel, context: context, store: store, grouped: grouped,
                           thread: summary, threadOpen: thread.wrappedValue == post.id,
-                          openThread: { showPins = false; thread.wrappedValue = post.id })
+                          openThread: { panels.wrappedValue.pinnedChannel = nil; thread.wrappedValue = post.id })
     }
 
     private func pagingAnchor(for post: MMPost) -> String {
@@ -387,8 +366,9 @@ struct ChannelScreen: View {
         .attachmentDropTarget(store: store.attachments, key: draftKey)
         .onChange(of: hasLatestPosts, initial: true) { _, loaded in
             guard loaded else { return }
-            latestAtOpening = posts.last(where: { $0.rootID.isEmpty })?.createdAt ?? .distantPast
-            if posts.isEmpty && targetPostID == nil { positioned = true }
+            let latestRoot = posts.last(where: { $0.rootID.isEmpty })
+            latestAtOpening = latestRoot?.createdAt ?? .distantPast
+            if latestRoot == nil && targetPostID == nil { positioned = true }
         }
         .onChange(of: posts.last(where: { $0.rootID.isEmpty })?.createdAt) { previous, latest in
             guard let latestAtOpening, let latest, latest > max(latestAtOpening, previous ?? .distantPast),
@@ -411,10 +391,10 @@ struct ChannelScreen: View {
         }
     }
     private var visibleLatestPost: MMPost? {
-        guard positioned, readingInForeground, bottomVisible, hasLatestPosts, !store.isOffline,
-              let latest = posts.last(where: { $0.rootID.isEmpty }),
-              store.inbox.needsReadReceipt(channelID: channel.id, through: latest.createdAt) else { return nil }
-        return latest
+        guard positioned, readingInForeground, hasLatestPosts, !store.isOffline,
+              bottomVisible || !posts.contains(where: { $0.rootID.isEmpty }) else { return nil }
+        return store.inbox.latestReadPost(in: channel, posts: posts, hasOlder: independent ? localCanPage : store.canLoadOlder,
+                                          fetchedLatestID: store.latestFetchedIDs[channel.id])
     }
     private var readingInForeground: Bool { scenePhase == .active && windowState == .key && enabled }
     @ViewBuilder private var inspectorContent: some View {
@@ -423,18 +403,37 @@ struct ChannelScreen: View {
                           targetReplyID: targetPostID != threadID ? targetPostID : nil)
                 .id(threadID)
         } else if showPins {
-            VStack(alignment: .leading) {
-                HStack { Text("Pinned messages").font(.headline); Spacer(); Button("Close", systemImage: "xmark") { showPins = false }.labelStyle(.iconOnly) }.padding()
-                if pins.isEmpty { ContentUnavailableView("No pinned messages", systemImage: "pin") }
-                else {
-                    List(pins) { post in
-                        Button { Task { await navigateToPost(post.id); showPins = false } } label: {
-                            CompactPost(post: post, store: store)
-                        }.buttonStyle(.plain)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Pinned messages").font(.headline)
+                    Spacer()
+                    Button("Close pinned messages", systemImage: "xmark") { panels.wrappedValue.pinnedChannel = nil }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("Close pinned messages")
+                }.padding(.horizontal, 14).padding(.vertical, 10)
+                Divider()
+                if let pinsError {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: pinsError).foregroundStyle(.secondary)
+                        Button("Retry") { revision += 1 }
+                    }.padding()
+                } else if let pins {
+                    if pins.isEmpty {
+                        Label("No pinned messages", systemImage: "pin")
+                            .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 32)
+                    } else {
+                        List(pins) { post in
+                            Button { Task { await navigateToPost(post.id); panels.wrappedValue.pinnedChannel = nil } } label: {
+                                CompactPost(post: post, store: store).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }.listStyle(.plain)
                     }
+                } else {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading pinned messages")
+                        .frame(maxWidth: .infinity).padding(.top, 32)
                 }
             }
-                .task(id: reloadID) { await refreshPins() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .task(id: reloadID) { await refreshPins() }
         }
     }
     private func dayPill(_ date: Date) -> some View {
@@ -454,14 +453,14 @@ struct ChannelScreen: View {
                 Image(systemName: "magnifyingglass")
                 TextField("Search this conversation", text: $searchTerm).textFieldStyle(.plain)
                 if searching { ProgressView().controlSize(.small) }
-                Button("Close search", systemImage: "xmark.circle.fill") { search = false }.labelStyle(.iconOnly)
+                Button("Close search", systemImage: "xmark.circle.fill") { panels.wrappedValue.searchedChannel = nil }.labelStyle(.iconOnly)
             }.padding(.horizontal, 14).padding(.vertical, 8)
             if let searchFailure { Text(searchFailure).foregroundStyle(.secondary).font(.caption) }
             else if !searchTerm.isEmpty && !searching && results.isEmpty { Text("No matching messages").font(.caption).padding(4) }
             if !results.isEmpty {
                 ScrollView { LazyVStack(alignment: .leading) {
                     ForEach(results) { post in
-                        Button { search = false; Task { await navigateToPost(post.id) } } label: { CompactPost(post: post, store: store) }.buttonStyle(.plain)
+                        Button { panels.wrappedValue.searchedChannel = nil; Task { await navigateToPost(post.id) } } label: { CompactPost(post: post, store: store) }.buttonStyle(.plain)
                     }
                 }.padding(.horizontal, 14) }.frame(maxHeight: 190)
             }
@@ -634,10 +633,13 @@ struct ChannelScreen: View {
         scrollPosition.scrollTo(edge: .bottom)
     }
     private func refreshPins() async {
+        pinsError = nil
         do {
-            pins = try await store.client?.pinnedMessages(channelID: channel.id) ?? []
-            await store.resolveAuthors(pins)
-        } catch { if !Task.isCancelled { presentationError = error.localizedDescription } }
+            let fetched = try await store.client?.pinnedMessages(channelID: channel.id) ?? []
+            try Task.checkCancellation()
+            pins = fetched
+            await store.resolveAuthors(fetched)
+        } catch { if !Task.isCancelled { pinsError = error.localizedDescription } }
     }
 }
 

@@ -23,6 +23,31 @@ final class ComposerCompletionTests: XCTestCase {
         XCTAssertNil(ComposerToken(text, selection: fragment))
     }
 
+    func testShortcodeSearchAndReplacementRespectTheCaretAndAlias() throws {
+        let index = EmojiSearch(customNames: ["damaged", "party-parrot", "smile-today"])
+        XCTAssertEqual(index.matches(":ROFL:").first, "rolling_on_the_floor_laughing")
+        XCTAssertEqual(EmojiSearch.unicode(for: "rofl"), "🤣")
+        XCTAssertEqual(index.matches("party parrot"), ["party-parrot"])
+        XCTAssertEqual(index.matches("thumbs up").first, "thumbsup")
+        XCTAssertEqual(index.matches("dam", exact: true), [])
+        XCTAssertEqual(index.matches("dam"), ["damaged"])
+
+        let draft = "👋 :dam_old:, okay"
+        let caret = NSMaxRange((draft as NSString).range(of: ":dam"))
+        let token = try XCTUnwrap(ComposerToken(draft, selection: NSRange(location: caret, length: 0)))
+        XCTAssertFalse(token.closedShortcode)
+        let (insert, range) = try XCTUnwrap(token.insertion(of: "damaged", into: draft))
+        XCTAssertEqual((draft as NSString).replacingCharacters(in: range, with: insert), "👋 :damaged:, okay")
+        for (content, closed) in [(":damaged:", true), (":dam", false), (":+1", false)] {
+            let token = try XCTUnwrap(ComposerToken(content, selection: NSRange(location: (content as NSString).length, length: 0)))
+            XCTAssertEqual(token.closedShortcode, closed)
+            XCTAssertEqual(token.trigger, ":")
+        }
+        for literal in ["https:", "https://server:443", "10:30", "`code :dam", "[image](:dam", "\\:dam"] {
+            XCTAssertNil(ComposerToken(literal, selection: NSRange(location: (literal as NSString).length, length: 0)), literal)
+        }
+    }
+
     func testInboxAndChannelEditorsKeepFocusAndCompleteWithKeyboard() async throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
@@ -34,7 +59,9 @@ final class ComposerCompletionTests: XCTestCase {
         }
         let selected = try channel("general", team: "physics")
         let store = ChatStore()
-        let client = try MattermostClient(server: URL(string: "https://completion-tests.invalid")!, token: "fixture")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: configuration)
         store.apply(WorkspaceSnapshot(user: me, channels: [selected, try channel("archive", team: "physics"),
                                                            try channel("algebra", team: "another")]), client: client)
 
@@ -47,6 +74,7 @@ final class ComposerCompletionTests: XCTestCase {
                                     onBegin: {}, onEnd: {}, escape: {}, editLast: {}, submit: { _ in submits += 1 }))
         ]
         for root in roots {
+            let priorSubmits = submits
             store.setDraftText("", in: selected.id)
             let window = NSWindow(contentViewController: NSHostingController(rootView: root))
             window.setContentSize(.init(width: 600, height: 180))
@@ -87,7 +115,7 @@ final class ComposerCompletionTests: XCTestCase {
             XCTAssertTrue(window.childWindows?.isEmpty ?? true)
             XCTAssertTrue(window.firstResponder === editor)
             XCTAssertTrue(text.wrappedValue.hasSuffix("#"))
-            XCTAssertEqual(submits, 0)
+            XCTAssertEqual(submits, priorSubmits)
             editor.insertText("ge", replacementRange: editor.selectedRange())
             let popup = try XCTUnwrap(window.childWindows?.first { $0.isVisible && $0.accessibilityLabel() == "Suggested channels" })
             let list = try XCTUnwrap(popup.contentView)
@@ -107,6 +135,38 @@ final class ComposerCompletionTests: XCTestCase {
             popup.sendEvent(try click(.leftMouseUp, at: point))
             XCTAssertTrue(text.wrappedValue.hasSuffix("#general "), "\(field == nil ? "Channel" : "Inbox") editor: \(text.wrappedValue)")
             XCTAssertTrue(window.firstResponder === editor)
+
+            editor.insertText(":party-par", replacementRange: editor.selectedRange())
+            func emojiPanel() -> NSWindow? {
+                window.childWindows?.first { $0.isVisible && $0.accessibilityLabel() == "Suggested emoji" }
+            }
+            func hasArtwork(_ view: NSView) -> Bool {
+                view.layer?.animation(forKey: "frames") is CAKeyframeAnimation || view.subviews.contains(where: hasArtwork)
+            }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline {
+                if let list = emojiPanel()?.contentView {
+                    list.layoutSubtreeIfNeeded()
+                    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || hasArtwork(list) { break }
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let emojiList = try XCTUnwrap(emojiPanel()?.contentView, "The popup updates when the custom catalog arrives")
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                XCTAssertTrue(hasArtwork(emojiList), "The suggestion displays the server's animated artwork")
+            }
+            key("\t", code: 48)
+            XCTAssertTrue(text.wrappedValue.hasSuffix(":party-parrot: "))
+            editor.insertText(":rofl", replacementRange: editor.selectedRange())
+            key("\r", code: 36)
+            XCTAssertTrue(text.wrappedValue.hasSuffix(":party-parrot: 🤣 "))
+            XCTAssertEqual(submits, priorSubmits)
+            editor.insertText(":party-parrot:", replacementRange: editor.selectedRange())
+            XCTAssertNotNil(emojiPanel(), "Typing the closing colon previews the exact match")
+            try await Task.sleep(for: .milliseconds(40))
+            key("\r", code: 36)
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(submits, priorSubmits + 1, "Return sends a manually completed shortcode")
         }
     }
 }

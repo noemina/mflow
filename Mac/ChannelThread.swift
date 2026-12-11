@@ -145,8 +145,8 @@ struct ChannelThread: View {
                 }
             }
         }
-            .modifier(TranscriptActions(store: store, refresh: refresh, report: { errorText = $0 }))
             .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+            .modifier(TranscriptActions(store: store, refresh: refresh, report: { errorText = $0 }))
             .environment(\.messageTeamID, channel.teamID)
             .onAppear { store.openedThread(rootID, in: channel.id) }
             .onChange(of: store.inbox.threadReadDate(rootID, in: channel.id)) { _, date in

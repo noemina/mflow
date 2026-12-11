@@ -92,25 +92,25 @@ private extension EnvironmentValues {
     @Entry var postActions: PostActions? = nil
 }
 
-/// Present one editor and one confirmation dialog for the transcript, even when its rows are recycled.
+/// Keep message actions and the composer's edit buffer scoped to this transcript.
 struct TranscriptActions: ViewModifier {
     let store: ChatStore
     let refresh: () async -> Void
     let report: (String) -> Void
     @State private var savedIDs: Set<String> = []
-    @State private var editing: MMPost?
+    @State private var edit = ComposerMessageEdit()
     @State private var deleting: MMPost?
 
     func body(content: Content) -> some View {
         content
             .environment(\.postActions, PostActions(savedIDs: savedIDs, perform: perform))
+            .environment(\.messageEdit, edit)
             .task {
                 guard let client = store.client, let user = store.user,
                       let ids = try? await client.savedPostIDs(userID: user.id),
                       !Task.isCancelled, store.client === client else { return }
                 savedIDs = ids
             }
-            .sheet(item: $editing) { EditMessageSheet(store: store, post: $0) }
             .confirmationDialog("Delete this message?", isPresented: Binding(get: { deleting != nil },
                 set: { if !$0 { deleting = nil } }), presenting: deleting) { post in
                 Button("Delete", role: .destructive) { mutate { try await $0.deleteMessage(post.id) } }
@@ -130,7 +130,7 @@ struct TranscriptActions: ViewModifier {
                 if add { savedIDs.insert(post.id) } else { savedIDs.remove(post.id) }
             }
         case .pin: mutate { try await $0.setPinned(!post.isPinned, postID: post.id) }
-        case .edit: editing = post
+        case .edit: edit.begin(post)
         case .delete: deleting = post
         }
     }
@@ -156,6 +156,7 @@ struct ChannelMessageRow: View {
     var threadOpen = false
     var openThread: (() -> Void)? = nil
     @Environment(\.postActions) private var actions
+    @Environment(\.messageEdit) private var edit
     private var saved: Bool { actions?.savedIDs.contains(post.id) == true }
     private func perform(_ action: PostAction) { actions?.perform(action, post) }
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
@@ -238,7 +239,7 @@ struct ChannelMessageRow: View {
             let selected = reactions.contains { $0.userID == store.user?.id }
             Button { perform(.react(name, add: !selected)) } label: {
                 HStack(spacing: 3) {
-                    if let symbol = EmojiChooser.unicode(for: name) { Text(verbatim: symbol) }
+                    if let symbol = EmojiSearch.unicode(for: name) { Text(verbatim: symbol) }
                     else if let artwork = emoji?.artwork(named: name) {
                         EmojiImage(artwork: artwork).frame(width: 14, height: 14)
                     }
@@ -262,7 +263,7 @@ struct ChannelMessageRow: View {
         CopyMessageLink(channel: channel, postID: post.id)
         if post.userID == store.user?.id {
             Divider()
-            Button("Edit Message…", systemImage: "pencil") { perform(.edit) }
+            Button("Edit Message", systemImage: "pencil") { perform(.edit) }.disabled(edit?.post != nil)
             Button("Delete Message…", systemImage: "trash", role: .destructive) { perform(.delete) }
         }
     }

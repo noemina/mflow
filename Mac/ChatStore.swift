@@ -127,7 +127,7 @@ final class ChatStore {
     private var history: [String: [MMPost]] = [:]
     @ObservationIgnored private var historyVersions: [String: UUID] = [:]
     private var historyHasOlder: [String: Bool] = [:]
-    private var latestFetchedIDs: [String: String] = [:]
+    private(set) var latestFetchedIDs: [String: String] = [:]
     private(set) var recentThreads: [String: [TransferThread]] = [:]
     @ObservationIgnored private var changes = WorkspaceChanges()
     private var activeDeliveries = Set<String>()

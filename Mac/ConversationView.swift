@@ -208,6 +208,8 @@ struct ConversationView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .modifier(ConversationToolbar(store: store, route: currentPlace.route, thread: $inspectedThread,
+                                      offersNewWindow: true, showFiles: { id in scopedFiles = id; store.navigate(.files) }))
         .navigationHistory(at: currentPlace) { place in
             open(place.route, .current)
             scopedFiles = place.filesChannelID
@@ -472,7 +474,7 @@ struct ConversationView: View {
         case let .channel(id):
             if let channel = store.channel(withID: id) {
                 ChannelScreen(store: store, channel: channel, independent: false, targetPostID: store.jumpPostID,
-                              inspectedThread: $inspectedThread, showFiles: { scopedFiles = id; store.navigate(.files) })
+                              inspectedThread: $inspectedThread)
                     .id(id)
                     .task(id: fileToPreview?.id) {
                         guard let request = fileToPreview, case let .file(channelID, _, fileID) = request.route,

@@ -87,8 +87,9 @@ final class ChannelReadReceiptTests: XCTestCase {
         try await wait("New post appears in the active window") { rowSpacing(before: 2) != nil }
         XCTAssertEqual(try XCTUnwrap(rowSpacing(before: 2)), normalSpacing, accuracy: 3,
                        "A post read as it arrives should not add an unread divider")
-        try await wait("Viewing a live post at the bottom sends its read receipt") { receipts() == [2] }
-        XCTAssertEqual(store.inbox.memberships[channel.id]?.lastViewedAt, Date(timeIntervalSince1970: 2))
+        try await wait("Viewing a live post at the bottom confirms the read receipt and advances the cursor") {
+            receipts() == [2] && store.inbox.memberships[channel.id]?.lastViewedAt == Date(timeIntervalSince1970: 2)
+        }
 
         activity.focus = .anotherWindow
         try await wait("The transcript receives the background window state") { activity.presented == .anotherWindow }
@@ -136,7 +137,7 @@ private struct ReceiptTestWindow: View {
     let channel: MMChannel
     let activity: ReceiptTestActivity
     var body: some View {
-        ChannelScreen(store: store, channel: channel, independent: false, showFiles: {})
+        ChannelScreen(store: store, channel: channel, independent: false)
             .environment(\.accessibilityEnabled, true)
             .environment(\.controlActiveState, activity.focus == .anotherWindow ? .inactive : .key)
             .environment(\.scenePhase, activity.focus == .inactiveApp ? .inactive : .active)

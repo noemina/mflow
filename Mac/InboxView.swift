@@ -10,6 +10,7 @@ struct InboxView: View {
     @State private var focusRequest = 0
     @State private var threadTarget: MMPost?
     @State private var editRequest: UUID?
+    @State private var messageEdit = ComposerMessageEdit()
     @State private var spaceOwner = UUID()
     @FocusState private var listFocus: Bool
     @Environment(\.attachmentWindow) private var attachmentWindow
@@ -111,6 +112,7 @@ struct InboxView: View {
         .onChange(of: active?.id) { _, id in
             threadTarget = nil
             editRequest = nil
+            messageEdit = ComposerMessageEdit()
             if listFocus || editingID != nil {
                 attachmentWindow?.claimSpace(for: spaceOwner)
                 let currentFiles = active.map { files(in: $0) } ?? []
@@ -130,13 +132,6 @@ struct InboxView: View {
         .navigationTitle("Inbox")
         .navigationSubtitle(inbox.items.isEmpty ? Text("Nothing unread")
                             : Text("\(inbox.totalUnread) unread in ^[\(InboxConversation.rows(for: inbox.items).count) conversation](inflect: true)"))
-        .toolbar {
-            ToolbarItem {
-                Button("Mark Inbox as Read", systemImage: "checkmark.circle") { Task { await inbox.markAllRead() } }
-                    .keyboardShortcut("a", modifiers: [.shift, .command]).disabled(inbox.items.isEmpty)
-                    .help("Mark everything in the Inbox as read (⇧⌘A)")
-            }
-        }
     }
 
     // MARK: List
@@ -444,17 +439,28 @@ struct InboxView: View {
                     }.labelStyle(.iconOnly).buttonStyle(.borderless).help("Reply in conversation")
                 }.font(.caption)
             }
-            StagedAttachmentStrip(store: store.attachments, key: key)
-            RemoteDraftAttachments(store: store, key: key)
-            if store.draftRequiresMattermost(in: key) {
-                Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
+            if let post = messageEdit.post, post.channelID == item.channel.id,
+               rootID.map({ post.rootID == $0 || post.id == $0 }) ?? post.rootID.isEmpty {
+                ChannelComposer(store: store, key: key, channelID: item.channel.id, rootID: rootID, placeholder: "Edit message",
+                                text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
+                                isSending: false, send: {})
+                    .environment(\.messageEdit, messageEdit)
+            } else {
+                StagedAttachmentStrip(store: store.attachments, key: key)
+                RemoteDraftAttachments(store: store, key: key)
+                if store.draftRequiresMattermost(in: key) {
+                    Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
+                }
+                replyRow(item, key: key, rootID: rootID)
             }
-            replyRow(item, key: key, rootID: rootID)
         }
         .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
-        .onChange(of: key) { editRequest = nil }
+        .onChange(of: key) { editRequest = nil; messageEdit = ComposerMessageEdit() }
+        .onChange(of: messageEdit.post?.id) { old, new in
+            if old != nil, new == nil, active?.id == item.id { beginEditing(item) }
+        }
         .onChange(of: store.draftText(in: key)) { _, text in if !text.isEmpty { editRequest = nil } }
-        .modifier(EditLastMessage(store: store, channelID: item.channel.id, rootID: rootID, request: $editRequest))
+        .modifier(EditLastMessage(store: store, channelID: item.channel.id, rootID: rootID, request: $editRequest, edit: messageEdit))
     }
 
     private func replyInThread(to post: MMPost, item: InboxItem) {

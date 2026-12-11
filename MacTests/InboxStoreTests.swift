@@ -238,6 +238,72 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertFalse(InboxTransport.state.withLock { $0[host]?.actions.contains("view") == true })
     }
 
+    @MainActor
+    func testQuietChannelClearsAfterReadingItsRootAndReplies() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let store = InboxStore()
+        let me = try user()
+        func room(last: Int, root: Int? = nil) throws -> MMChannel {
+            var fields: [String: Any] = ["id": "skim", "type": "O", "team_id": "team", "name": "skim",
+                                         "display_name": "Skim", "total_msg_count": 14, "last_post_at": last]
+            if let root { fields["last_root_post_at"] = root }
+            return try decode(MMChannel.self, fields)
+        }
+        let roomWithReplies = try room(last: 9_000)
+        await store.refresh(client: client, user: me, channels: [roomWithReplies])
+        XCTAssertEqual(store.skimChannels.map(\.id), ["skim"])
+        let root = MMPost(pendingID: "root", channelID: "skim", userID: "peer", message: "Read root",
+                          rootID: nil, createdAt: Date(timeIntervalSince1970: 1))
+        func reply(_ id: String, in thread: String, at time: Double) -> MMPost {
+            MMPost(pendingID: id, channelID: "skim", userID: "peer", message: "Reply",
+                   rootID: thread, createdAt: Date(timeIntervalSince1970: time))
+        }
+        let first = reply("a", in: "older-root", at: 4), last = reply("b", in: root.id, at: 9)
+        let posts = [root, first, last]
+        func candidate(_ page: [MMPost], channel: MMChannel, fetched latestID: String) -> MMPost? {
+            store.latestReadPost(in: channel, posts: page, hasOlder: true, fetchedLatestID: latestID)
+        }
+        XCTAssertNil(candidate(posts, channel: roomWithReplies, fetched: last.id), "Two replies are still unread")
+        store.rememberThreadRead(root.id, in: "skim", through: last.createdAt)
+        XCTAssertNil(candidate(posts, channel: roomWithReplies, fetched: last.id), "Another thread is still unread")
+        store.rememberThreadRead("older-root", in: "skim", through: first.createdAt)
+        XCTAssertNil(candidate([last], channel: roomWithReplies, fetched: last.id),
+                     "A partial page cannot account for all activity since the channel cursor")
+        XCTAssertNil(candidate(posts, channel: roomWithReplies, fetched: first.id),
+                     "A live reply after reconnect can leave a gap until the latest page is fetched")
+        let seenReply = reply("earlier", in: "older-root", at: 2)
+        let replyOnlyPage = [seenReply, first, last]
+        XCTAssertEqual(candidate(replyOnlyPage, channel: roomWithReplies, fetched: last.id)?.id, last.id,
+                       "The root can have scrolled off the page if it is older than the covered read cursor")
+        XCTAssertNil(candidate(replyOnlyPage, channel: try room(last: 9_000, root: 6_000), fetched: last.id),
+                     "A newer root missing from the page is still unread")
+        XCTAssertTrue(InboxTransport.state.withLock { $0[host]?.actions.isEmpty ?? true },
+                      "Viewing threads alone leaves the channel cursor untouched")
+        let latest = try XCTUnwrap(candidate(posts, channel: roomWithReplies, fetched: last.id))
+        XCTAssertEqual(latest.id, last.id)
+        await store.viewedLatest(channel: roomWithReplies, through: latest.createdAt)
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions }, ["view"])
+        XCTAssertEqual(store.unread(in: roomWithReplies), 0)
+        XCTAssertTrue(store.skimChannels.isEmpty)
+
+        // Membership counters can lag a successful read. A fresh directory can also contain
+        // a later reply while the latest top-level post is still covered by the read cursor.
+        InboxTransport.state.withLock { $0[host, default: .init()].skimViewedAt = 11_000 }
+        for channel in [roomWithReplies, try room(last: 12_000, root: 1_000)] {
+            await store.refresh(client: client, user: me, channels: [channel])
+            XCTAssertEqual(store.unread(in: channel), 0)
+            XCTAssertTrue(store.skimChannels.isEmpty)
+        }
+        let newRoot = try room(last: 13_000, root: 13_000)
+        await store.refresh(client: client, user: me, channels: [newRoot])
+        XCTAssertGreaterThan(store.unread(in: newRoot), 0)
+        XCTAssertEqual(store.skimChannels.map(\.id), ["skim"])
+    }
+
     func testWindowHistoryPreservesThreadAndFileScopeAcrossBackAndForward() {
         let inbox = WorkspacePlace(route: .inbox)
         let channel = WorkspacePlace(route: .channel("a"))
@@ -466,6 +532,7 @@ final class InboxTransport: URLProtocol {
         var unreadPaths: [String] = []
         var viewedByPosting = false
         var followingGate: DispatchGroup?
+        var skimViewedAt: Int?
     }
     static let state = OSAllocatedUnfairLock(initialState: [String: State]())
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -516,9 +583,11 @@ final class InboxTransport: URLProtocol {
                     return states[url.host!]?.delayFirstPage == true && states[url.host!]?.pages == 1
                 }
                 if delay { Thread.sleep(forTimeInterval: 0.1) }
+                var skim = InboxStoreTests.membershipJSON("skim", level: .mentions, mentions: 0)
+                if let viewed = Self.state.withLock({ $0[url.host!]?.skimViewedAt }) { skim["last_viewed_at"] = viewed }
                 json = [InboxStoreTests.membershipJSON("direct", level: .muted),
                         InboxStoreTests.membershipJSON("following", level: undoFixture ? .mentions : .everything),
-                        InboxStoreTests.membershipJSON("skim", level: .mentions, mentions: 0)]
+                        skim]
             case "preferences": json = []
             case "threads":
                 let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems

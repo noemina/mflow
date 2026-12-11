@@ -78,6 +78,24 @@ struct InboxReplyField: NSViewRepresentable {
 
     final class Field: NSTextField {
         var submit: ((Bool) -> Void)?
+        var focusRequest: Int?
+        private var handledRequest: Int?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            focusWhenAttached()
+        }
+
+        func focusWhenAttached() {
+            guard let focusRequest, focusRequest != handledRequest, let window else { return }
+            Task { @MainActor [weak self, weak window] in
+                guard let self, let window, self.window === window, self.focusRequest == focusRequest,
+                      self.handledRequest != focusRequest else { return }
+                if self.currentEditor() === window.firstResponder || window.makeFirstResponder(self) {
+                    self.handledRequest = focusRequest
+                }
+            }
+        }
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if event.modifierFlags.contains(.command), [36, 76].contains(event.keyCode),
                let editor = currentEditor(), window?.firstResponder === editor {
@@ -90,7 +108,6 @@ struct InboxReplyField: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: InboxReplyField
-        var handledRequest: Int?
         init(_ parent: InboxReplyField) { self.parent = parent }
 
         func controlTextDidBeginEditing(_ notification: Notification) { parent.onBegin() }
@@ -140,14 +157,7 @@ struct InboxReplyField: NSViewRepresentable {
         field.setAccessibilityLabel(placeholder)
         field.submit = submit
         if field.stringValue != text { field.stringValue = text }
-        if let focusRequest, coordinator.handledRequest != focusRequest {
-            coordinator.handledRequest = focusRequest
-            Task { @MainActor [weak field] in
-                guard let field, let window = field.window,
-                      coordinator.parent.focusRequest == focusRequest,
-                      field.currentEditor() == nil else { return }
-                window.makeFirstResponder(field)
-            }
-        }
+        field.focusRequest = focusRequest
+        field.focusWhenAttached()
     }
 }

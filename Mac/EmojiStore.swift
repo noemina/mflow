@@ -95,6 +95,7 @@ final class EmojiStore {
     }
 
     private(set) var catalog: [String: String]?
+    private(set) var searchIndex = EmojiSearch.standard
     private struct CachedArtwork {
         let artwork: EmojiArtwork
         var lastUse: UInt64
@@ -125,6 +126,7 @@ final class EmojiStore {
         cache.removeAll()
         cachedBytes = 0
         catalog = nil
+        searchIndex = .standard
         retryCatalog = .distantPast
     }
 
@@ -132,15 +134,21 @@ final class EmojiStore {
         guard catalog == nil, catalogTask == nil, Date.now >= retryCatalog, let client else { return }
         catalogTask = Task {
             do {
-                let entries = try await client.customEmoji()
+                let (ids, index) = try await EmojiSearch.loadCatalog(using: client)
                 try Task.checkCancellation()
-                catalog = Dictionary(entries.map { ($0.name, $0.id) }, uniquingKeysWith: { _, latest in latest })
+                catalog = ids
+                searchIndex = index
             } catch {
                 guard !Task.isCancelled else { return }
                 retryCatalog = .now.addingTimeInterval(10)
             }
             catalogTask = nil
         }
+    }
+
+    func waitForCatalog() async {
+        loadCatalog()
+        await catalogTask?.value
     }
 
     func artwork(named name: String) -> EmojiArtwork? {
@@ -238,38 +246,120 @@ private struct EmojiPlayback: NSViewRepresentable {
     func updateNSView(_ player: Player, context: Context) { player.artwork = artwork }
 }
 
+/// The picker and the composer use the same canonical Mattermost names and search order.
+struct EmojiSearch {
+    private struct Entry {
+        let name: String
+        let glyph: String?
+        let aliases: [String]
+        let searchTerms: [String]
+
+        init(_ name: String, _ glyph: String? = nil, aliases: [String] = [], keywords: [String] = []) {
+            self.name = name
+            self.glyph = glyph
+            self.aliases = aliases
+            searchTerms = ([name] + aliases + keywords).map {
+                $0.lowercased().replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+            }
+        }
+    }
+
+    private static let common: [Entry] = [
+        Entry("thumbsup", "👍", aliases: ["+1"], keywords: ["thumbs up", "like", "approve", "yes"]),
+        Entry("heart", "❤️", keywords: ["red heart", "love"]),
+        Entry("eyes", "👀", keywords: ["look", "watch"]),
+        Entry("tada", "🎉", keywords: ["party popper", "celebrate", "congratulations"]),
+        Entry("rocket", "🚀", keywords: ["launch", "ship"]),
+        Entry("white_check_mark", "✅", keywords: ["check", "done", "success"]),
+        Entry("thinking", "🤔", aliases: ["thinking_face"], keywords: ["hmm", "ponder"]),
+        Entry("wave", "👋", keywords: ["hello", "goodbye", "hi"]),
+        Entry("laughing", "😆", aliases: ["satisfied"], keywords: ["laugh", "haha"]),
+        Entry("clap", "👏", keywords: ["applause", "bravo"]),
+        Entry("fire", "🔥", keywords: ["flame", "hot"]),
+        Entry("pray", "🙏", keywords: ["please", "thanks", "thank you"]),
+        Entry("star", "⭐", keywords: ["favorite"]),
+        Entry("smile", "😄", keywords: ["happy", "smiling"]),
+        Entry("thumbsdown", "👎", aliases: ["-1"], keywords: ["thumbs down", "dislike", "no"]),
+        Entry("rolling_on_the_floor_laughing", "🤣", aliases: ["rofl"], keywords: ["lmao", "rotfl", "lol", "laugh"]),
+        Entry("joy", "😂", keywords: ["tears of joy", "lol", "crying laughing"]),
+        Entry("slightly_smiling_face", "🙂", keywords: ["smile", "happy"]),
+        Entry("grin", "😁", keywords: ["smile", "happy"]),
+        Entry("wink", "😉", keywords: ["winking"]),
+        Entry("sob", "😭", keywords: ["cry", "sad", "tears"]),
+        Entry("sweat_smile", "😅", keywords: ["phew", "relief"]),
+        Entry("raised_hands", "🙌", keywords: ["hooray", "celebrate"]),
+        Entry("ok_hand", "👌", keywords: ["okay", "perfect"]),
+        Entry("muscle", "💪", keywords: ["strong", "flex"]),
+        Entry("100", "💯", keywords: ["hundred", "perfect"]),
+        Entry("warning", "⚠️", keywords: ["caution", "alert"]),
+        Entry("x", "❌", keywords: ["cross mark", "no", "cancel"])
+    ]
+    private static let unicodeByName = Dictionary(uniqueKeysWithValues: common.flatMap { entry in
+        ([entry.name] + entry.aliases).compactMap { name in entry.glyph.map { (name, $0) } }
+    })
+    static let standard = EmojiSearch(customNames: [])
+    private let entries: [Entry]
+
+    init(customNames: some Collection<String>) {
+        entries = Self.common + customNames.sorted().compactMap { Self.unicode(for: $0) == nil ? Entry($0) : nil }
+    }
+
+    @concurrent static func loadCatalog(using client: MattermostClient) async throws -> ([String: String], EmojiSearch) {
+        let entries = try await client.customEmoji()
+        try Task.checkCancellation()
+        let ids = Dictionary(entries.map { ($0.name, $0.id) }, uniquingKeysWith: { _, latest in latest })
+        return (ids, EmojiSearch(customNames: ids.keys))
+    }
+
+    static func unicode(for name: String) -> String? { unicodeByName[name] }
+    static func insertion(for name: String) -> String { unicode(for: name) ?? ":\(name):" }
+
+    func matches(_ rawQuery: String, exact: Bool = false) -> [String] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ":"))).lowercased()
+        guard !query.isEmpty else { return entries.map(\.name) }
+        let normalized = query.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+        var ranked = Array(repeating: [String](), count: 4)
+        for entry in entries {
+            if entry.name == query || entry.aliases.contains(query) || entry.glyph == query { ranked[0].append(entry.name) }
+            else if !exact {
+                if entry.name.hasPrefix(query) { ranked[1].append(entry.name) }
+                else if entry.searchTerms.contains(where: { $0.hasPrefix(normalized) }) { ranked[2].append(entry.name) }
+                else if entry.searchTerms.contains(where: { $0.contains(normalized) }) { ranked[3].append(entry.name) }
+            }
+        }
+        return ranked.flatMap { $0 }
+    }
+}
+
+struct EmojiGlyph: View {
+    let name: String
+    let size: CGFloat
+    let store: EmojiStore?
+
+    var body: some View {
+        Group {
+            if let symbol = EmojiSearch.unicode(for: name) { Text(verbatim: symbol).font(.system(size: size)) }
+            else if let artwork = store?.artwork(named: name) { EmojiImage(artwork: artwork).frame(width: size, height: size) }
+            else { Image(systemName: "face.dashed").foregroundStyle(.secondary) }
+        }.accessibilityHidden(true)
+    }
+}
+
 struct EmojiChooser: View {
     let select: (String) -> Void
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
     @State private var query = ""
-    static let common = [("thumbsup", "👍"), ("heart", "❤️"), ("eyes", "👀"), ("tada", "🎉"), ("rocket", "🚀"),
-                         ("white_check_mark", "✅"), ("thinking", "🤔"), ("wave", "👋"), ("laughing", "😆"), ("clap", "👏"),
-                         ("fire", "🔥"), ("pray", "🙏"), ("star", "⭐"), ("smile", "😄"), ("thumbsdown", "👎")]
-    static func unicode(for name: String) -> String? {
-        if name == "+1" { return "👍" }
-        if name == "-1" { return "👎" }
-        return common.first { $0.0 == name }?.1
-    }
-    static func symbol(for name: String) -> String { unicode(for: name) ?? ":\(name):" }
-
-    private var term: String { query.trimmingCharacters(in: CharacterSet(charactersIn: ": ")) }
-
     var body: some View {
-        let custom = emoji?.catalog?.keys.filter { Self.unicode(for: $0) == nil }.sorted() ?? []
-        let names = Self.common.map(\.0) + custom
-        let matches = names.filter { term.isEmpty || $0.localizedCaseInsensitiveContains(term) }
+        let matches = (emoji?.searchIndex ?? .standard).matches(query)
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Search emoji", text: $query).onSubmit { if !term.isEmpty { select(term) } }
+            TextField("Search emoji", text: $query).onSubmit {
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let name = matches.first { select(name) }
+            }
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 6) {
                     ForEach(matches, id: \.self) { name in
                         Button { select(name) } label: {
-                            Group {
-                                if let symbol = Self.unicode(for: name) { Text(verbatim: symbol).font(.title2) }
-                                else if let artwork = emoji?.artwork(named: name) {
-                                    EmojiImage(artwork: artwork).frame(width: 22, height: 22)
-                                } else { Image(systemName: "face.dashed").foregroundStyle(.secondary) }
-                            }.frame(width: 29, height: 29).contentShape(Rectangle())
+                            EmojiGlyph(name: name, size: 22, store: emoji).frame(width: 29, height: 29).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityLabel(name).help(":\(name):")
                     }
                 }
