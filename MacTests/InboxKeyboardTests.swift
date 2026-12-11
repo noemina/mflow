@@ -98,8 +98,6 @@ final class InboxKeyboardTests: XCTestCase {
             content.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
             return descendants(content).contains { view in
-                // The left list can show the incoming message even if the selected pane lost it.
-                guard view.convert(view.bounds, to: content).midX > content.bounds.width * 0.38 else { return false }
                 let value = view.accessibilityValue()
                 return value as? String == text || (value as? NSAttributedString)?.string == text || view.accessibilityLabel() == text
             }

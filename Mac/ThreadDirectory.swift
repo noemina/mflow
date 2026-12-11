@@ -79,6 +79,7 @@ struct InboxThreadsView: View {
     /// Threads opened while unread stay in the Unread group, so the row does not move while it is being read.
     @State private var opened: Set<String> = []
     @FocusState private var listFocus: Bool
+    @AppStorage("conversationInspectorWidth") private var inspectorWidth: Double = 360
 
     enum Scope: Hashable { case all, unread, mine }
 
@@ -144,18 +145,12 @@ struct InboxThreadsView: View {
             let split = geo.size.width >= 620
             HStack(spacing: 0) {
                 list(groups, all: all, selected: split ? selected?.id : nil, split: split)
-                    .frame(width: split ? min(380, max(280, geo.size.width * 0.38)) : nil)
-                if split {
+                    .frame(maxWidth: .infinity)
+                if split, let selected, let channel = store.channel(withID: selected.post.channelID) {
                     Divider()
-                    Group {
-                        if let selected, let channel = store.channel(withID: selected.post.channelID) {
-                            ChannelThread(store: store, channel: channel, rootID: selected.id, embedded: true)
-                                .id(selected.id).environment(\.messageTeamID, channel.teamID)
-                        } else {
-                            ContentUnavailableView("No thread selected", systemImage: "bubble.left.and.bubble.right",
-                                                   description: Text("Choose a thread to read it here."))
-                        }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ChannelThread(store: store, channel: channel, rootID: selected.id, close: { selectedID = nil; listFocus = true })
+                        .id(selected.id).environment(\.messageTeamID, channel.teamID)
+                        .frame(width: min(inspectorWidth, geo.size.width - 300))
                 }
             }
             .background {
@@ -181,15 +176,12 @@ struct InboxThreadsView: View {
 
     private func list(_ groups: [Section], all: [MMFollowedThread], selected: String?, split: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Picker("Show", selection: $scope) {
-                        Text("All").tag(Scope.all)
-                        Text("Unread").tag(Scope.unread)
-                        Text("Mine").tag(Scope.mine)
-                    }.pickerStyle(.segmented).labelsHidden().help("Mine shows threads you started")
-                    if loading && !all.isEmpty { ProgressView().controlSize(.small) }
-                }
+            HStack(spacing: 10) {
+                Picker("Show", selection: $scope) {
+                    Text("All").tag(Scope.all)
+                    Text("Unread").tag(Scope.unread)
+                    Text("Mine").tag(Scope.mine)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize().help("Mine shows threads you started")
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary).accessibilityHidden(true)
                     TextField("Filter threads", text: $query).textFieldStyle(.plain)
@@ -200,7 +192,10 @@ struct InboxThreadsView: View {
                 }
                 .padding(.horizontal, 8).padding(.vertical, 5)
                 .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-            }.padding(.horizontal, 12).padding(.vertical, 8)
+                .frame(maxWidth: 260)
+                Spacer(minLength: 0)
+                if loading && !all.isEmpty { ProgressView().controlSize(.small) }
+            }.padding(.horizontal, 16).padding(.vertical, 8)
             if let loadError {
                 HStack {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -222,21 +217,21 @@ struct InboxThreadsView: View {
             } else {
                 ScrollViewReader { reader in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 1) {
+                        LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(groups) { group in
                                 Text(group.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
+                                    .padding(.horizontal, 10).padding(.top, 10)
                                     .accessibilityAddTraits(.isHeader)
                                 ForEach(group.threads) { thread in
                                     row(thread, selected: thread.id == selected, split: split).id(thread.id)
                                 }
                             }
-                        }.padding(.horizontal, 8).padding(.bottom, 10)
+                        }.padding(.horizontal, 14).padding(.bottom, 12)
                     }
                     .onChange(of: selectedID) { _, id in if let id { reader.scrollTo(id) } }
                 }
                 if split {
-                    Text("J K move · E mark read · → open in channel")
+                    Text("J K move · E mark read · Esc close · → open in channel")
                         .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                         .padding(.horizontal, 18).padding(.vertical, 7)
                 }
@@ -249,36 +244,64 @@ struct InboxThreadsView: View {
         let channel = store.channel(withID: post.channelID)
         let count = unread(thread)
         let name = author(post)
-        let line = post.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? post.files.first?.name ?? String(localized: "Thread")
+        let text = post.message.split(whereSeparator: \.isNewline).joined(separator: " ")
+        let line = text.isEmpty ? post.files.first?.name ?? String(localized: "Thread") : text
+        let replies = max(thread.replyCount ?? 0, post.replyCount)
+        let people = (thread.participants ?? []).map(\.id).filter { $0 != post.userID }.prefix(4)
         return Button {
             if split { select(thread) } else { openThread(post) }
         } label: {
             HStack(alignment: .top, spacing: 10) {
-                WorkspaceAvatar(name: name, id: post.userID, size: 32, user: post.userID)
-                VStack(alignment: .leading, spacing: 2) {
+                Circle().fill(count > 0 ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.clear))
+                    .frame(width: 7, height: 7).padding(.top, 14).accessibilityHidden(true)
+                WorkspaceAvatar(name: name, id: post.userID, size: 36, user: post.userID)
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(verbatim: name).font(.callout.weight(.semibold)).lineLimit(1)
+                        Text(verbatim: name).fontWeight(.semibold).lineLimit(1)
                         if let channel {
-                            Text(verbatim: (channel.isDM ? "" : "# ") + channel.workspaceTitle)
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1)
+                            HStack(spacing: 3) {
+                                Image(systemName: channel.type == "D" ? "person" : channel.channelSymbol).imageScale(.small)
+                                // A direct thread started by the other person would only repeat their name.
+                                if channel.type == "D", post.userID != store.user?.id { Text("Direct message").lineLimit(1) }
+                                else { Text(verbatim: channel.workspaceTitle).lineLimit(1) }
+                            }
+                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(.quaternary.opacity(0.7), in: Capsule())
+                            if !channel.isDM, let team = channel.teamDisplayName {
+                                Text(verbatim: team).font(.caption2).foregroundStyle(.tertiary).lineLimit(1).layoutPriority(-1)
+                            }
                         }
                         Spacer(minLength: 4)
-                        Text(thread.lastReplyAt, format: Calendar.current.isDateInToday(thread.lastReplyAt)
-                             ? .dateTime.hour().minute() : .dateTime.day().month(.abbreviated))
-                            .font(.caption2).foregroundStyle(.secondary)
+                        Text(thread.lastReplyAt, format: .relative(presentation: .named))
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     MessageText(source: line).fontWeight(count > 0 ? .semibold : .regular).lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 6) {
-                        Text("^[\(post.replyCount) reply](inflect: true)")
-                        if let team = channel?.teamDisplayName, channel?.isDM == false { Text(verbatim: "· " + team).lineLimit(1) }
+                    HStack(spacing: 8) {
+                        if !people.isEmpty {
+                            HStack(spacing: -5) {
+                                ForEach(Array(people), id: \.self) { id in
+                                    WorkspaceAvatar(name: store.users[id]?.displayName ?? "Member", id: id, size: 18, user: id)
+                                        .overlay { Circle().strokeBorder(.background, lineWidth: 1.5) }
+                                }
+                            }.accessibilityHidden(true)
+                        }
+                        if replies > 0 {
+                            Label { Text("^[\(replies) reply](inflect: true)") } icon: { Image(systemName: UnreadBadge.Kind.reply.symbol) }
+                                .labelStyle(.titleAndIcon)
+                        }
                         Spacer(minLength: 0)
                         if count > 0 { UnreadBadge(.reply, count: count) }
-                    }.font(.caption).foregroundStyle(.secondary)
+                    }.font(.caption).foregroundStyle(.secondary).padding(.top, 1)
                 }
             }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.leading, 8).padding(.trailing, 14).padding(.vertical, 10)
+            .background(selected ? AnyShapeStyle(Color.accentColor.opacity(0.14)) : AnyShapeStyle(.quaternary.opacity(0.3)),
+                        in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                if selected { RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor.opacity(0.6)) }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -299,6 +322,7 @@ struct InboxThreadsView: View {
     private func handle(_ press: KeyPress, in threads: [MMFollowedThread], split: Bool) -> KeyPress.Result {
         if NSApp.keyWindow?.firstResponder is NSTextView { return .ignored }
         guard split, press.modifiers.isDisjoint(with: [.command, .control, .option]), !threads.isEmpty else { return .ignored }
+        if press.key == .escape, selectedID != nil { selectedID = nil; return .handled }
         let index = threads.firstIndex { $0.id == selectedID }
         switch press.characters.lowercased() {
         case "j", "k":

@@ -1672,6 +1672,9 @@ final class PresentationProtocol: URLProtocol {
         case "/api/v4/files/search": payload = ["order": [], "file_infos": [:]] as [String: Any]
         case "/api/v4/channels/tracking/stats": payload = ["member_count": 86]
         case "/api/v4/users/sam/preferences": payload = []
+        case "/api/v4/files/plot":
+            // The Inbox feed shows every card's attachments, so it may ask for this file on any screen.
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable)); return
         default:
             XCTFail("Unexpected presentation request \(request.httpMethod ?? "") \(url.path)")
             client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable)); return

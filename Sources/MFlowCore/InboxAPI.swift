@@ -52,8 +52,13 @@ public struct MMFollowedThread: Codable, Hashable, Sendable, Identifiable {
     public var lastViewedAt: Date
     public let lastReplyAt: Date
     public var unreadReplies: Int
+    /// The thread's own count. The embedded root post does not carry one in thread listings.
+    public var replyCount: Int?
+    public var participants: [Participant]?
+    public struct Participant: Codable, Hashable, Sendable { public let id: String }
     enum CodingKeys: String, CodingKey {
         case id, post, lastViewedAt = "last_viewed_at", lastReplyAt = "last_reply_at", unreadReplies = "unread_replies"
+        case replyCount = "reply_count", participants
     }
 }
 
