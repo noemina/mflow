@@ -167,7 +167,9 @@ private struct SignInView: View {
                 .padding(.top, 2)
 
             VStack(spacing: 12) {
-                if store.isSigningIn {
+                if store.isRestoring {
+                    ProgressView().controlSize(.small).accessibilityLabel("Restoring your session")
+                } else if store.isSigningIn {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("Completing sign-in…")

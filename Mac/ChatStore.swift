@@ -103,6 +103,7 @@ final class ChatStore {
         self.attachments = attachments
         avatars.knownUser = { [weak self] id in self?.users[id] ?? self?.inbox.authors[id] }
         if let disk { attachments.useWorkspaceDisk(disk) }
+        isRestoring = disk != nil
     }
 
     private(set) var user: MMUser?
@@ -111,6 +112,8 @@ final class ChatStore {
     private(set) var posts: [MMPost] = []
     private(set) var users: [String: MMUser] = [:]
     private(set) var isSigningIn = false
+    /// True from launch until the saved session has been looked up, so the sign-in prompt does not flash.
+    private(set) var isRestoring = false
     private(set) var isLoadingChannels = false
     private(set) var isLoadingPosts = false
     private(set) var isLoadingOlder = false
@@ -719,6 +722,7 @@ extension ChatStore {
             WorkspaceIntegration.shared.update(self)
         }
         guard disk != nil else { return }
+        defer { isRestoring = false }
         do {
             guard let credential = try await keychain.read(), self.client == nil, !isSigningIn else { return }
             let client = try MattermostClient(server: DesktopLogin.server, token: credential.token)
