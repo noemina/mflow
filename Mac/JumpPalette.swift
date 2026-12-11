@@ -1,0 +1,311 @@
+import AppKit
+import MFlowCore
+import SwiftUI
+
+struct JumpQuery: Equatable {
+    let text: String
+    let channel: String?
+    let author: String?
+    let before: String?
+    let fileKind: String?
+    let dateLimit: Date?
+    let commandsOnly: Bool
+
+    init(_ input: String) {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        commandsOnly = trimmed.first == ">"
+        var channel: String?, author: String?, before: String?, kind: String?
+        var words: [String] = []
+        let body = commandsOnly ? String(trimmed.dropFirst()) : trimmed
+        for token in body.split(whereSeparator: \.isWhitespace).map(String.init) {
+            if token.hasPrefix("in:") { channel = String(token.dropFirst(3)).trimmingCharacters(in: CharacterSet(charactersIn: "#")) }
+            else if token.hasPrefix("from:") { author = String(token.dropFirst(5)).trimmingCharacters(in: CharacterSet(charactersIn: "@")) }
+            else if token.hasPrefix("before:") { before = String(token.dropFirst(7)) }
+            else if token == "has:pdf" || token == "has:plot" { kind = String(token.dropFirst(4)) }
+            else { words.append(token) }
+        }
+        if let before {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd"
+            dateLimit = formatter.date(from: before)
+        } else { dateLimit = nil }
+        self.channel = channel; self.author = author; self.before = before; self.fileKind = kind
+        text = words.joined(separator: " ")
+    }
+    var serverTerms: String {
+        [text, channel.flatMap { $0.isEmpty ? nil : "in:" + $0 }, author.flatMap { $0.isEmpty ? nil : "from:" + $0 },
+         before.flatMap { $0.isEmpty ? nil : "before:" + $0 }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    var fileTerms: String {
+        if fileKind == "plot" && serverTerms.isEmpty { return "after:1970-01-01" }
+        return [serverTerms, fileKind == "pdf" ? "ext:pdf" : nil].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+}
+
+private enum JumpSection: String, CaseIterable { case conversations = "Conversations", files = "Files", messages = "Messages", commands = "Commands" }
+private struct JumpHit: Identifiable {
+    let id: String
+    let section: JumpSection
+    let title: String
+    var detail = ""
+    let icon: String
+    let route: JumpRoute
+    var file: MMFile?
+    var followChannel: MMChannel?
+}
+
+struct JumpOverlay: View {
+    let store: ChatStore
+    let close: () -> Void
+    let open: (JumpRoute, OpenLocation) -> Void
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.12).ignoresSafeArea().onTapGesture(perform: close)
+            JumpPalette(store: store, close: close, open: open)
+                .frame(maxWidth: 720).padding(.horizontal, 28).padding(.top, 32)
+        }
+    }
+}
+
+struct JumpPalette: View {
+    @Environment(\.attachmentWindow) private var attachmentWindow
+    let store: ChatStore
+    let close: () -> Void
+    let open: (JumpRoute, OpenLocation) -> Void
+    @State private var input = ""
+    @State private var section: JumpSection?
+    @State private var remotePosts: [MMPost] = []
+    @State private var remoteFiles: Set<String> = []
+    @State private var chosen: String?
+    @State private var searching = false
+    @State private var errorText: String?
+
+    private var query: JumpQuery { JumpQuery(input) }
+    private var hits: [JumpHit] {
+        let q = query
+        let terms = q.text.lowercased()
+        let matches: (String) -> Bool = { terms.isEmpty || $0.localizedCaseInsensitiveContains(terms) }
+        var list: [JumpHit] = []
+        if !q.commandsOnly {
+            if q.author == nil && q.fileKind == nil && q.before == nil {
+                let channels = store.channels.filter { ch in
+                    matches(ch.workspaceTitle + " " + ch.name) && (q.channel.map { $0.isEmpty || ch.name.localizedCaseInsensitiveContains($0) } ?? true)
+                }
+                list += channels.prefix(12).map { .init(id: "c" + $0.id, section: .conversations, title: $0.workspaceTitle,
+                                                        detail: $0.teamDisplayName ?? "", icon: $0.channelSymbol, route: .channel($0.id)) }
+            }
+            let fileMatches = store.attachments.records.values.filter { entry in
+                let f = entry.file
+                let info = store.attachments.info(for: f)
+                guard q.fileKind != "plot" || f.isImage || info?.isPlot == true else { return false }
+                guard q.fileKind != "pdf" || f.isPDF else { return false }
+                guard qualifies(q, channelID: entry.channelID, userID: entry.userID, date: entry.createdAt, remote: remoteFiles.contains(entry.id)) else { return false }
+                return remoteFiles.contains(entry.id) || matches(f.name) || (!terms.isEmpty && matches(info?.text ?? ""))
+            }.sorted { $0.createdAt > $1.createdAt }
+            list += fileMatches.prefix(12).map { entry in
+                .init(id: "f" + entry.id, section: .files, title: entry.file.name,
+                      detail: store.channels.first(where: { $0.id == entry.channelID })?.workspaceTitle ?? "",
+                      icon: entry.file.isImage ? "photo" : "doc", route: .file(channelID: entry.channelID, postID: entry.postID, fileID: entry.id), file: entry.file)
+            }
+            let local = q.serverTerms.isEmpty && q.fileKind == nil ? [] : store.channels.flatMap { store.cachedPosts(in: $0.id) }
+            let known = (local + remotePosts).sorted { $0.createdAt > $1.createdAt }
+            let remoteIDs = Set(remotePosts.map(\.id))
+            var seen = Set<String>()
+            for post in known {
+                guard list.filter({ $0.section == .messages }).count < 12 else { break }
+                guard !q.serverTerms.isEmpty || q.fileKind != nil,
+                      seen.insert(post.id).inserted,
+                      qualifies(q, channelID: post.channelID, userID: post.userID, date: post.createdAt, remote: remoteIDs.contains(post.id)),
+                      matches(post.message) || remoteIDs.contains(post.id) else { continue }
+                if q.fileKind == "pdf" && !post.files.contains(where: \.isPDF) { continue }
+                if q.fileKind == "plot" && !post.files.contains(where: { $0.isImage || store.attachments.info(for: $0)?.isPlot == true }) { continue }
+                list.append(.init(id: "p" + post.id, section: .messages, title: post.message.isEmpty ? "Attachment" : post.message,
+                                  detail: store.users[post.userID]?.displayName ?? "Member", icon: "bubble.left",
+                                  route: .message(channelID: post.channelID, postID: post.id)))
+            }
+        }
+        let destinations: [(String, String, JumpRoute)] = [("Inbox", "tray", .inbox), ("Files", "paperclip", .files), ("Threads", "bubble.left.and.bubble.right", .threads),
+                                                           ("Drafts", "square.and.pencil", .drafts), ("Saved", "bookmark", .saved)]
+        if q.channel == nil && q.author == nil && q.fileKind == nil && q.before == nil {
+            for (name, symbol, route) in destinations where matches("Go to " + name) {
+                list.append(.init(id: "go" + name, section: .commands, title: "Go to " + name, icon: symbol, route: route))
+            }
+            if let ch = store.channels.first(where: { !$0.isDM && (q.text.isEmpty ? $0.id == store.selectedID : matches("Follow everything in " + $0.workspaceTitle)) }) {
+                list.append(.init(id: "follow" + ch.id, section: .commands, title: "Follow everything in #\(ch.workspaceTitle)", icon: "bell", route: .channel(ch.id), followChannel: ch))
+            }
+        }
+        return list.filter { section == nil || $0.section == section }
+    }
+    private var selected: JumpHit? { hits.first { $0.id == chosen } ?? hits.first }
+    var body: some View {
+        let options = hits
+        let activeID = options.first(where: { $0.id == chosen })?.id ?? options.first?.id
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                PaletteField(text: $input, activate: activate, move: move, nextSection: narrow, escape: close, preview: preview)
+                    .frame(height: 32)
+                if searching { ProgressView().controlSize(.small) }
+                Button("esc", action: close).buttonStyle(.plain).foregroundStyle(.secondary)
+            }.padding(.horizontal, 16).padding(.vertical, 7)
+            Divider()
+            HStack(spacing: 6) {
+                if let section { Button(section.rawValue + " ×") { self.section = nil }.buttonStyle(.borderedProminent).controlSize(.small) }
+                ForEach(["from:", "in:", "has:pdf", "has:plot", "before:", ">"], id: \.self) { op in
+                    Button(op == ">" ? "> commands" : op) {
+                        if op == ">" { input = "> " } else { input = (input.isEmpty ? "" : input.trimmingCharacters(in: .whitespaces) + " ") + op }
+                    }.buttonStyle(.bordered).controlSize(.small)
+                }
+            }.padding(.horizontal, 16).padding(.vertical, 7)
+            Divider()
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(JumpSection.allCases, id: \.self) { s in
+                            let entries = options.filter { $0.section == s }
+                            if !entries.isEmpty {
+                                Text(s.rawValue).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 3)
+                                ForEach(entries) { hit in row(hit, active: activeID == hit.id).id(hit.id) }
+                            }
+                        }
+                        if options.isEmpty && !searching { Text(errorText ?? "No results").foregroundStyle(.secondary).padding(16) }
+                    }.padding(.horizontal, 6).padding(.bottom, 8)
+                }.frame(maxHeight: 440).onChange(of: chosen) { _, id in if let id { reader.scrollTo(id) } }
+            }
+            Divider()
+            Text("↑ ↓ move     ↩ open     ⌘↩ new window     ⌥↩ beside     Tab narrow")
+                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.vertical, 7)
+        }
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.94), in: .rect(cornerRadius: 18))
+            .glassEffect(.regular, in: .rect(cornerRadius: 18)).shadow(color: .black.opacity(0.12), radius: 18, y: 8)
+        .task(id: input) { await searchRemote() }
+    }
+    private func row(_ item: JumpHit, active: Bool) -> some View {
+        return Button {
+            chosen = item.id
+            activate(.current)
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: item.icon).frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.title).fontWeight(.medium).lineLimit(1)
+                    if !item.detail.isEmpty { Text(verbatim: item.detail).font(.caption).lineLimit(1).opacity(0.75) }
+                }
+                Spacer()
+                if active && item.file != nil { Text(chosen != nil || input.isEmpty ? "Space to preview" : "↓ to select").font(.caption) }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5).padding(.horizontal, 9)
+                .contentShape(Rectangle()).foregroundStyle(active ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+                .background(active ? Color.accentColor : .clear, in: .rect(cornerRadius: 7))
+        }.buttonStyle(.plain)
+    }
+    private func qualifies(_ q: JumpQuery, channelID: String, userID: String, date: Date, remote: Bool) -> Bool {
+        if let name = q.channel, !name.isEmpty {
+            guard let c = store.channels.first(where: { $0.id == channelID }),
+                  c.name.localizedCaseInsensitiveContains(name) || c.workspaceTitle.localizedCaseInsensitiveContains(name) else { return false }
+        }
+        if let username = q.author, !username.isEmpty {
+            if let user = store.users[userID] {
+                guard user.username.caseInsensitiveCompare(username) == .orderedSame else { return false }
+            } else if !remote { return false }
+        }
+        if let limit = q.dateLimit, date >= limit { return false }
+        return true
+    }
+    private func activate(_ location: OpenLocation) {
+        guard let hit = selected else { return }
+        if let ch = hit.followChannel { Task { await store.inbox.setLevel(.everything, for: ch) } }
+        open(hit.route, location)
+    }
+    private func preview() -> Bool {
+        guard chosen != nil || input.isEmpty, let file = selected?.file else { return false }
+        store.attachments.quickLook(file, among: hits.compactMap(\.file), in: attachmentWindow); return true
+    }
+    private func move(_ amount: Int) {
+        let options = hits
+        guard !options.isEmpty else { return }
+        let index = options.firstIndex { $0.id == selected?.id } ?? 0
+        chosen = options[(index + amount + options.count) % options.count].id
+    }
+    private func narrow() {
+        if section != nil { section = nil } else { section = selected?.section ?? .conversations }
+        chosen = nil
+    }
+    private func searchRemote() async {
+        chosen = nil; remotePosts = []; remoteFiles = []; searching = false; errorText = nil
+        let q = query
+        guard !q.commandsOnly, !q.serverTerms.isEmpty || !q.fileTerms.isEmpty, let client = store.client else { return }
+        searching = true
+        do {
+            try await Task.sleep(for: .milliseconds(220))
+            async let searchPosts = q.serverTerms.isEmpty ? [] : client.searchMessages(q.serverTerms)
+            async let searchFiles = q.fileTerms.isEmpty ? [] : store.attachments.search(q.fileTerms)
+            do {
+                let posts = try await searchPosts
+                try Task.checkCancellation()
+                remotePosts = posts
+                await store.resolveAuthors(posts)
+            } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
+            let files = try await searchFiles
+            try Task.checkCancellation()
+            remoteFiles = Set(files.map(\.id))
+        } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
+        if !Task.isCancelled { searching = false }
+    }
+}
+
+// A field editor owns the keyboard while this palette is open. Only intercept
+// palette shortcuts in this field's window; normal text editing stays native.
+private struct PaletteField: NSViewRepresentable {
+    @Binding var text: String
+    var activate: (OpenLocation) -> Void
+    var move: (Int) -> Void
+    var nextSection: () -> Void
+    var escape: () -> Void
+    var preview: () -> Bool
+
+    @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
+        var owner: PaletteField
+        var monitor: Any?
+        weak var field: NSTextField?
+        init(_ owner: PaletteField) { self.owner = owner }
+        func controlTextDidChange(_ obj: Notification) { if let field { owner.text = field.stringValue } }
+        func attach(to field: NSTextField) {
+            self.field = field
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let field = self.field, let window = field.window, event.window === window,
+                      window.firstResponder === field.currentEditor(), !event.isARepeat || [125,126].contains(event.keyCode) else { return event }
+                switch event.keyCode {
+                case 125: self.owner.move(1)
+                case 126: self.owner.move(-1)
+                case 36, 76:
+                    self.owner.activate(event.modifierFlags.contains(.command) ? .window : (event.modifierFlags.contains(.option) ? .beside : .current))
+                case 48: self.owner.nextSection()
+                case 53: self.owner.escape()
+                case 49: if !self.owner.preview() { return event }
+                default: return event
+                }
+                return nil
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.isBordered = false; field.drawsBackground = false; field.focusRingType = .none
+        field.font = .systemFont(ofSize: 17); field.placeholderString = "Jump to a conversation, file, or message"
+        field.setAccessibilityLabel("Jump to"); field.delegate = context.coordinator
+        context.coordinator.attach(to: field)
+        DispatchQueue.main.async { field.window?.makeFirstResponder(field) }
+        return field
+    }
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.owner = self
+        if field.stringValue != text { field.stringValue = text }
+    }
+    static func dismantleNSView(_ field: NSTextField, coordinator: Coordinator) {
+        if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor); coordinator.monitor = nil }
+    }
+}

@@ -1,0 +1,526 @@
+import Foundation
+import MFlowCore
+import Observation
+
+enum InboxKind: String, CaseIterable, Codable, Sendable {
+    case direct = "Direct", following = "Followed channels", thread = "Threads", mentions = "Mentions"
+}
+
+struct InboxItem: Identifiable, Codable, Hashable, Sendable {
+    let channel: MMChannel
+    let kind: InboxKind
+    let posts: [MMPost]
+    let root: MMPost?
+    let omittedCount: Int
+    var id: String { root.map { "thread-" + $0.id } ?? channel.id }
+    var unreadCount: Int { posts.count }
+    var title: String {
+        if let root { return root.message.split(separator: "\n").first.map(String.init) ?? root.files.first?.name ?? "Thread" }
+        return channel.displayName.isEmpty ? channel.name : channel.displayName
+    }
+    var since: Date { posts.first?.createdAt ?? .distantFuture }
+}
+
+enum InboxFocusMode: String, Codable, CaseIterable, Sendable {
+    case all = "Everything in Inbox", directOnly = "Direct messages only", hideText = "Hide message text"
+}
+struct InboxSettings: Codable, Equatable {
+    var newChannelLevel = FollowLevel.mentions
+    var directFirst = true
+    var markOnScroll = true
+    var collapseThreshold = 10
+    var showBadge = true
+    var focusMode = InboxFocusMode.all
+}
+
+struct InboxSnapshot: Codable, Sendable {
+    var userID = ""
+    var memberships: [String: MMMembership] = [:]
+    var items: [InboxItem] = []
+    var threads: [String: MMFollowedThread] = [:]
+    var threadTeams: [String: String] = [:]
+    var authors: [String: MMUser] = [:]
+    var skim: [MMChannel] = []
+    var snoozed: [String: Date] = [:]
+    var keptUnread: Set<String>?
+    var collapsed = true
+    var hasLoadedMemberships = false
+}
+
+@MainActor
+@Observable
+final class InboxStore {
+    private(set) var snapshot = InboxSnapshot()
+    private(set) var errorMessage: String?
+    private(set) var busy = false
+    private(set) var keywords = ""
+    var focusedItemID: String?
+    var settings = InboxSettings() {
+        didSet {
+            guard settings != oldValue else { return }
+            if !snapshot.userID.isEmpty, let bytes = try? JSONEncoder().encode(settings) {
+                UserDefaults.standard.set(bytes, forKey: "inbox.settings." + snapshot.userID)
+            }
+            onChange?()
+        }
+    }
+    @ObservationIgnored var onChange: (() -> Void)?
+    @ObservationIgnored var sendReply: ((String, String, String?) async throws -> MMPost)?
+    @ObservationIgnored private var client: MattermostClient?
+    @ObservationIgnored private var me: MMUser?
+    @ObservationIgnored private var channels: [MMChannel] = []
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var refreshInProgress = false
+    @ObservationIgnored private var refreshAgain = false
+    @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var profileCheckedAt = Date.distantPast
+    @ObservationIgnored private var mutations: Set<String> = []
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var loadIssue: String?
+    @ObservationIgnored private var replyIDs: [String: (String, String)] = [:]
+
+    var memberships: [String: MMMembership] { snapshot.memberships }
+    var lastRefreshFailed: Bool { loadIssue != nil }
+    var authors: [String: MMUser] { snapshot.authors }
+    var skimChannels: [MMChannel] { snapshot.skim }
+    var followedThreads: [MMFollowedThread] { snapshot.threads.values.sorted { $0.lastReplyAt > $1.lastReplyAt } }
+    var items: [InboxItem] {
+        snapshot.items.filter { (snapshot.snoozed[$0.id] ?? .distantPast) <= .now }.sorted {
+            if settings.directFirst, ($0.kind == .direct) != ($1.kind == .direct) { return $0.kind == .direct }
+            return ($0.since, $0.id) < ($1.since, $1.id)
+        }
+    }
+    var totalUnread: Int { items.reduce(0) { $0 + $1.unreadCount } }
+    func count(for kind: InboxKind) -> Int { items.filter { $0.kind == kind }.reduce(0) { $0 + $1.unreadCount } }
+    func isFollowing(thread rootID: String) -> Bool { snapshot.threads[rootID] != nil }
+    func level(for channel: MMChannel) -> FollowLevel {
+        let user = me ?? authors[snapshot.userID]
+        return FollowLevel(notifications: memberships[channel.id]?.notifyProps ?? [:], globalDesktop: user?.notifyProps?["desktop"])
+    }
+    func unread(in channel: MMChannel) -> Int {
+        memberships[channel.id]?.unread(in: channel, collapsed: snapshot.collapsed && !Self.isDirect(channel)) ?? 0
+    }
+    func mentions(in channel: MMChannel) -> Int {
+        guard let m = memberships[channel.id] else { return 0 }
+        return (snapshot.collapsed ? m.mentionCountRoot : nil) ?? m.mentionCount
+    }
+    func restore(_ value: InboxSnapshot) {
+        guard me == nil || me?.id == value.userID else { return }
+        snapshot = value
+        keywords = value.authors[value.userID]?.mentionKeys.joined(separator: ", ") ?? ""
+        loadSettings(userID: value.userID)
+    }
+    private func loadSettings(userID: String) {
+        let bytes = UserDefaults.standard.data(forKey: "inbox.settings." + userID)
+        settings = bytes.flatMap { try? JSONDecoder().decode(InboxSettings.self, from: $0) } ?? InboxSettings()
+    }
+    func reset() {
+        generation += 1
+        finishWaiters()
+        profileCheckedAt = .distantPast
+        me = nil; client = nil; channels = []; snapshot = InboxSnapshot()
+        settings = InboxSettings(); keywords = ""; focusedItemID = nil
+        mutations = []; replyIDs = [:]; errorMessage = nil; loadIssue = nil
+        busy = false; refreshInProgress = false; refreshAgain = false
+    }
+    func dismissError() { errorMessage = nil }
+
+    func refresh(client: MattermostClient, user: MMUser, channels: [MMChannel]) async {
+        if snapshot.userID != user.id {
+            reset()
+            snapshot.userID = user.id
+            loadSettings(userID: user.id)
+        } else if let existing = self.client, existing !== client {
+            generation += 1
+            finishWaiters()
+            refreshInProgress = false
+            profileCheckedAt = .distantPast
+            mutations.removeAll()
+        }
+        if me == nil {
+            me = snapshot.authors[user.id] ?? user
+            keywords = me?.mentionKeys.joined(separator: ", ") ?? ""
+            if !snapshot.hasLoadedMemberships { profileCheckedAt = .now }
+        }
+        self.client = client; self.channels = channels
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+            if refreshInProgress { refreshAgain = true; return }
+            refreshInProgress = true; busy = true
+            let account = generation
+            Task { await runRefresh(client: client, user: user, account: account) }
+        }
+    }
+
+    private func finishWaiters() {
+        let finished = waiters
+        waiters.removeAll()
+        for waiter in finished { waiter.resume() }
+    }
+
+    private func runRefresh(client: MattermostClient, user: MMUser, account: Int) async {
+        guard generation == account else { return }
+        var covered: [CheckedContinuation<Void, Never>] = []
+        defer {
+            for waiter in covered { waiter.resume() }
+            if generation == account {
+                refreshInProgress = false; busy = false
+                finishWaiters()
+            }
+        }
+        repeat {
+            refreshAgain = false
+            covered += waiters
+            waiters.removeAll()
+            let before = snapshot
+            let loadRevision = revision
+            do {
+                if Date.now.timeIntervalSince(profileCheckedAt) > 300 {
+                    if let current = try? await client.currentUser(), current.id == user.id {
+                        guard account == generation else { return }
+                        me = current
+                        keywords = current.mentionKeys.joined(separator: ", ")
+                        profileCheckedAt = .now
+                    }
+                }
+                let result = try await Self.load(client: client, user: me ?? user, channels: self.channels,
+                                                 previous: before, keywords: keywords)
+                try Task.checkCancellation()
+                guard account == generation, self.client === client else { return }
+                // A triage mutation which completed during loading takes precedence.
+                if loadRevision != revision { refreshAgain = true; continue }
+                var updated = result.snapshot
+                updated.snoozed = snapshot.snoozed.filter { $0.value > .now }
+                updated.keptUnread = snapshot.keptUnread?.intersection(updated.items.map(\.id))
+                let newlyJoined = before.hasLoadedMemberships ? Set(updated.memberships.keys).subtracting(before.memberships.keys) : []
+                snapshot = updated
+                updateLoadIssue(result.issue)
+                onChange?()
+                for waiter in covered { waiter.resume() }
+                covered.removeAll()
+                for channel in self.channels where newlyJoined.contains(channel.id) && !Self.isDirect(channel) {
+                    guard let member = memberships[channel.id] else { continue }
+                    if (member.notifyProps["desktop"] ?? "default") == "default", level(for: channel) != settings.newChannelLevel {
+                        await setLevel(settings.newChannelLevel, for: channel)
+                    }
+                }
+            } catch {
+                guard account == generation, !Task.isCancelled else { return }
+                updateLoadIssue(error.localizedDescription)
+                return
+            }
+        } while refreshAgain && !Task.isCancelled
+    }
+
+    private func updateLoadIssue(_ issue: String?) {
+        if issue != nil || errorMessage == loadIssue { errorMessage = issue }
+        loadIssue = issue
+    }
+
+    private struct LoadResult: Sendable { var snapshot: InboxSnapshot; var issue: String? }
+    private enum Job: Sendable {
+        case channel(MMChannel, MMMembership), thread(MMChannel, MMFollowedThread)
+        var channel: MMChannel {
+            switch self { case let .channel(c, _), let .thread(c, _): c }
+        }
+        var id: String { if case let .thread(_, t) = self { return "thread-" + t.id }; return channel.id }
+    }
+
+    private nonisolated static func load(client: MattermostClient, user: MMUser, channels: [MMChannel],
+                                          previous: InboxSnapshot, keywords: String) async throws -> LoadResult {
+        let members = try await client.memberships(userID: user.id)
+        let collapsed = (try? await client.collapsedThreadsEnabled(userID: user.id)) ?? previous.collapsed
+        let byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var state = previous
+        state.collapsed = collapsed; state.hasLoadedMemberships = true
+        state.memberships = Dictionary(members.map { ($0.channelID, $0) }, uniquingKeysWith: { a, _ in a })
+        state.threads = [:]; state.threadTeams = [:]; state.skim = []
+        var issue: String?
+        var teams = Set(channels.map(\.teamID).filter { !$0.isEmpty })
+        // Direct channels have no team ID, even though their thread API needs one.
+        if teams.isEmpty && channels.contains(where: isDirect) {
+            do { teams = Set(try await client.teamIDs(userID: user.id)) }
+            catch {
+                try Task.checkCancellation()
+                issue = error.localizedDescription
+                teams = Set(previous.threadTeams.values)
+            }
+        }
+        for team in teams.sorted() {
+            do {
+                for thread in try await client.followedThreads(userID: user.id, teamID: team) where byID[thread.post.channelID] != nil {
+                    state.threads[thread.id] = thread; state.threadTeams[thread.id] = team
+                }
+            } catch {
+                try Task.checkCancellation()
+                if (error as? MattermostError)?.isUnauthorized == true { throw error }
+                issue = error.localizedDescription
+                if case let MattermostError.http(status, _) = error, [403, 404].contains(status) { continue }
+                for (id, thread) in previous.threads where previous.threadTeams[id] == team && byID[thread.post.channelID] != nil {
+                    state.threads[id] = thread; state.threadTeams[id] = team
+                }
+            }
+        }
+
+        var jobs: [Job] = []
+        for channel in channels {
+            guard let m = state.memberships[channel.id] else { continue }
+            let level = FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"])
+            if (isDirect(channel) || level == .everything) && m.unread(in: channel, collapsed: false) > 0
+                || (level != .muted && m.mentionCount > 0) {
+                jobs.append(.channel(channel, m))
+            } else if level == .mentions && m.unread(in: channel, collapsed: collapsed) > 0 { state.skim.append(channel) }
+        }
+        for thread in state.threads.values where thread.unreadReplies > 0 {
+            guard let c = byID[thread.post.channelID], let m = state.memberships[c.id] else { continue }
+            let level = FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"])
+            if isDirect(c) || level == .everything || level == .mentions { jobs.append(.thread(c, thread)) }
+        }
+        var loaded: [InboxItem] = []
+        let followed = Set(state.threads.keys)
+        let old = Dictionary(previous.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        await withTaskGroup(of: (Job, InboxItem?, String?).self) { group in
+            var iterator = jobs.makeIterator()
+            func submit(_ job: Job) {
+                group.addTask {
+                    do {
+                        switch job {
+                        case let .channel(c, m):
+                            // Replies in followed threads have their own read boundary. Every other
+                            // reply (including a direct mention in an unfollowed thread) belongs here.
+                            let posts = try await client.unreadPosts(userID: user.id, channelID: c.id, since: m.lastViewedAt, collapsed: false)
+                            let item = Self.channelItem(channel: c, member: m, posts: posts, user: user,
+                                                        keys: keywords, followedThreadIDs: followed)
+                            return (job, item, nil)
+                        case let .thread(c, t):
+                            let contents = try await client.thread(t.id, unreadAfter: t.lastViewedAt)
+                            return (job, Self.threadItem(channel: c, thread: t, posts: contents, userID: user.id), nil)
+                        }
+                    } catch {
+                        if case let MattermostError.http(status, _) = error, [403, 404].contains(status) {
+                            return (job, nil, error.localizedDescription)
+                        }
+                        guard let cached = old[job.id] else { return (job, nil, error.localizedDescription) }
+                        let fallback: InboxItem?
+                        switch job {
+                        case let .channel(c, m):
+                            fallback = Self.channelItem(channel: c, member: m, posts: cached.posts, user: user,
+                                                        keys: keywords, followedThreadIDs: followed)
+                        case let .thread(c, t):
+                            fallback = Self.threadItem(channel: c, thread: t, posts: cached.posts, userID: user.id)
+                        }
+                        return (job, fallback, error.localizedDescription)
+                    }
+                }
+            }
+            for _ in 0..<min(6, jobs.count) { if let job = iterator.next() { submit(job) } }
+            for await (job, item, failure) in group {
+                if let item { loaded.append(item) }
+                else if failure == nil, case let .channel(c, m) = job,
+                        !Self.isDirect(c), FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"]) == .mentions {
+                    state.skim.append(c)
+                }
+                if let failure { issue = failure }
+                if let job = iterator.next() { submit(job) }
+            }
+        }
+        state.items = loaded
+        state.skim.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+        let missing = Set(loaded.flatMap { $0.posts.map(\.userID) } + state.threads.values.map(\.post.userID))
+            .subtracting(state.authors.keys)
+        if !missing.isEmpty, let names = try? await client.users(ids: Array(missing)) { state.authors.merge(names) { _, new in new } }
+        state.authors[user.id] = user
+        return LoadResult(snapshot: state, issue: issue)
+    }
+
+    nonisolated static func isDirect(_ channel: MMChannel) -> Bool { ["D", "G"].contains(channel.type) }
+    nonisolated static func channelItem(channel: MMChannel, member: MMMembership, posts: [MMPost], user: MMUser,
+                                        keys: String, followedThreadIDs: Set<String>) -> InboxItem? {
+        let direct = isDirect(channel)
+        let level = FollowLevel(notifications: member.notifyProps, globalDesktop: user.notifyProps?["desktop"])
+        guard direct || level != .muted else { return nil }
+        let kind: InboxKind = direct ? .direct : (level == .everything ? .following : .mentions)
+        let match = InboxMentionMatcher(user: user, keywords: keys, directOnly: level == .quiet,
+                                        broadcast: member.notifyProps["ignore_channel_mentions"] != "on")
+        let unread = posts.filter { p in
+            p.channelID == channel.id && p.userID != user.id && p.createdAt > member.lastViewedAt
+                && (p.rootID.isEmpty || !followedThreadIDs.contains(p.rootID) || (!direct && level == .quiet))
+        }
+        let selected = unread.filter { p in
+            kind != .mentions || match.matches(p.message)
+        }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+        guard !selected.isEmpty else { return nil }
+        return InboxItem(channel: channel, kind: kind, posts: selected, root: nil, omittedCount: unread.count - selected.count)
+    }
+
+    nonisolated static func threadItem(channel: MMChannel, thread: MMFollowedThread, posts: [MMPost], userID: String) -> InboxItem? {
+        let replies = posts.filter { $0.channelID == channel.id && $0.rootID == thread.id && $0.userID != userID && $0.createdAt > thread.lastViewedAt }
+            .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+        guard !replies.isEmpty else { return nil }
+        return InboxItem(channel: channel, kind: .thread, posts: replies, root: thread.post, omittedCount: 0)
+    }
+
+    func setLevel(_ level: FollowLevel, for channel: MMChannel) async {
+        guard let client, let me, !Self.isDirect(channel), var m = memberships[channel.id],
+              mutations.insert(channel.id).inserted else { return }
+        defer { if self.client === client { mutations.remove(channel.id) } }
+        do {
+            let props = level.applying(to: m.notifyProps)
+            try await client.updateFollowLevel(props, in: channel.id, userID: me.id)
+            guard self.client === client else { return }
+            revision += 1
+            m.notifyProps = props; snapshot.memberships[channel.id] = m
+            onChange?()
+            if refreshInProgress { refreshAgain = true; return }
+            await refresh(client: client, user: me, channels: channels)
+        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+    }
+
+    func updateKeywords(_ text: String) async {
+        guard let client, let me else { return }
+        do {
+            let updated = try await client.setMentionKeys(text, for: me)
+            guard self.client === client else { return }
+            profileCheckedAt = .now
+            revision += 1
+            self.me = updated; keywords = updated.mentionKeys.joined(separator: ", ")
+            await refresh(client: client, user: updated, channels: channels)
+        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+    }
+
+    func markRead(_ item: InboxItem) async {
+        guard let through = item.posts.last?.createdAt else { return }
+        await markRead(channel: item.channel, rootID: item.root?.id, through: through)
+    }
+
+    func markPast(_ item: InboxItem) async {
+        guard settings.markOnScroll, snapshot.keptUnread?.contains(item.id) != true else { return }
+        await markRead(item)
+    }
+
+    func viewedLatest(channel: MMChannel, rootID: String? = nil, through date: Date) async {
+        let key = rootID.map { "thread-" + $0 } ?? channel.id
+        guard snapshot.keptUnread?.contains(key) != true else { return }
+        if let rootID {
+            guard let thread = snapshot.threads[rootID], thread.unreadReplies > 0, thread.lastViewedAt < date else { return }
+        } else {
+            guard let member = memberships[channel.id], member.lastViewedAt < date,
+                  member.unread(in: channel, collapsed: false) > 0 || member.mentionCount > 0 else { return }
+        }
+        await markRead(channel: channel, rootID: rootID, through: date)
+    }
+
+    private func markRead(channel: MMChannel, rootID: String?, through date: Date) async {
+        let key = rootID.map { "thread-" + $0 } ?? channel.id
+        guard let client, let me, mutations.insert(key).inserted else { return }
+        defer { if self.client === client { mutations.remove(key) } }
+        do {
+            var through = date
+            if let rootID {
+                guard let team = snapshot.threadTeams[rootID] else { return }
+                try await client.markThreadRead(rootID, teamID: team, userID: me.id, through: date)
+            } else {
+                through = try await client.viewChannel(channel.id, userID: me.id, collapsed: snapshot.collapsed) ?? date
+            }
+            guard self.client === client else { return }
+            snapshot.keptUnread?.remove(key)
+            var remaining: [MMPost] = []
+            if let index = snapshot.items.firstIndex(where: { $0.id == key }) {
+                let item = snapshot.items[index]
+                remaining = item.posts.filter { $0.createdAt > through }
+                if remaining.isEmpty { snapshot.items.remove(at: index) }
+                else { snapshot.items[index] = InboxItem(channel: channel, kind: item.kind, posts: remaining, root: item.root, omittedCount: 0) }
+            }
+            if let rootID {
+                snapshot.threads[rootID]?.unreadReplies = remaining.count
+                snapshot.threads[rootID]?.lastViewedAt = through
+            } else {
+                snapshot.skim.removeAll { $0.id == channel.id }
+                snapshot.memberships[channel.id]?.msgCount = channel.totalMsgCount
+                snapshot.memberships[channel.id]?.msgCountRoot = channel.totalMsgCountRoot
+                snapshot.memberships[channel.id]?.mentionCount = 0
+                snapshot.memberships[channel.id]?.mentionCountRoot = 0
+                snapshot.memberships[channel.id]?.lastViewedAt = through
+            }
+            revision += 1
+            refreshAgain = true
+            onChange?()
+        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+    }
+
+    func keepUnread(_ item: InboxItem) async {
+        guard let client, let me, let first = item.posts.first, mutations.insert(item.id).inserted else { return }
+        defer { if self.client === client { mutations.remove(item.id) } }
+        do {
+            if let root = item.root {
+                guard let team = snapshot.threadTeams[root.id] else { return }
+                try await client.markThreadUnread(root.id, teamID: team, userID: me.id, from: first.id)
+            } else {
+                try await client.markChannelUnread(from: first.id, userID: me.id, collapsed: snapshot.collapsed)
+            }
+            guard self.client === client else { return }
+            snapshot.keptUnread = (snapshot.keptUnread ?? []).union([item.id])
+            revision += 1
+            refreshAgain = true
+            onChange?()
+        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+    }
+
+    func remind(_ item: InboxItem) async {
+        guard let client, let me, let post = item.posts.first else { return }
+        let date = Date.now.addingTimeInterval(3600)
+        do {
+            try await client.remindMe(postID: post.id, userID: me.id, at: date)
+            guard self.client === client else { return }
+            snapshot.snoozed[item.id] = date
+            onChange?()
+        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+    }
+
+    func reply(_ text: String, to item: InboxItem, markRead: Bool) async -> Bool {
+        let client = self.client
+        let account = generation
+        guard client != nil || sendReply != nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              mutations.insert("reply:" + item.id).inserted else { return false }
+        defer { if generation == account { mutations.remove("reply:" + item.id) } }
+        do {
+            let stableID = replyIDs[item.id].flatMap { $0.0 == text ? $0.1 : nil } ?? UUID().uuidString
+            replyIDs[item.id] = (text, stableID)
+            let post: MMPost
+            if let sendReply { post = try await sendReply(text, item.channel.id, item.root?.id) }
+            else if let client { post = try await client.send(text, in: item.channel.id, pendingPostID: stableID, rootID: item.root?.id) }
+            else { return false }
+            guard generation == account else { return false }
+            replyIDs[item.id] = nil
+            if markRead && post.id != post.pendingPostID { await self.markRead(item) }
+            return true
+        } catch { if generation == account { errorMessage = error.localizedDescription }; return false }
+    }
+
+    func markAllRead() async {
+        let original = items
+        for item in original {
+            guard !Task.isCancelled, self.snapshot.items.contains(where: { $0.id == item.id }) else { continue }
+            await markRead(item)
+        }
+    }
+
+
+}
+
+struct InboxMentionMatcher {
+    private let pattern: NSRegularExpression?
+    init(user: MMUser, keywords: String, directOnly: Bool, broadcast: Bool) {
+        var terms = ["@" + user.username]
+        if !directOnly {
+            terms += keywords.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            if let name = user.mentionFirstName, !name.isEmpty { terms.append(name) }
+            if broadcast && user.notifyProps?["channel"] != "false" { terms += ["@channel", "@here", "@all"] }
+        }
+        let alternatives = terms.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        pattern = try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_@])(?:\(alternatives))(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}_])", options: [.caseInsensitive])
+    }
+    func matches(_ text: String) -> Bool {
+        pattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+}

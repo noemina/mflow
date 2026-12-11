@@ -1,370 +1,343 @@
 import MFlowCore
 import SwiftUI
 
+enum JumpRoute: Codable, Hashable {
+    case inbox, threads, files, drafts, saved
+    case channel(String)
+    case message(channelID: String, postID: String)
+    case thread(channelID: String, rootID: String)
+    case file(channelID: String, postID: String, fileID: String)
+
+    static func thread(containing post: MMPost) -> Self {
+        .thread(channelID: post.channelID, rootID: post.rootID.isEmpty ? post.id : post.rootID)
+    }
+}
+
+enum OpenLocation { case current, window, beside }
+
+struct OpenConversationWindowButton: View {
+    let route: JumpRoute
+    var afterOpen: (() -> Void)? = nil
+    @Environment(\.openWindow) private var openWindow
+
+    private var title: LocalizedStringKey {
+        if case .thread = route { return "Open Thread in New Window" }
+        return "Open in New Window"
+    }
+
+    var body: some View {
+        Button(title, systemImage: "macwindow.badge.plus") {
+            openWindow(id: "conversation", value: route)
+            afterOpen?()
+        }
+        .help(Text(title))
+    }
+}
+
 struct ConversationView: View {
     let store: ChatStore
-    @State private var search = ""
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.attachmentWindow) private var attachmentWindow
+    @State private var palette = false
+    @State private var composing = false
+    @State private var confirmSignOut = false
+    @State private var beside: JumpRoute?
+    private let initialFileID: String?
+    @State private var scopedFiles: String?
+    @State private var inspectedThread: String?
+    @State private var fileToPreview: PendingRoute?
+    @Binding private var requestedRoute: PendingRoute?
+    @State private var forwarding: ForwardFile?
 
-    private var selectedChannel: MMChannel? {
-        store.channels.first { $0.id == store.selectedID }
+    init(store: ChatStore, threadID: String? = nil, fileID: String? = nil, requestedRoute: Binding<PendingRoute?> = .constant(nil)) {
+        self.store = store
+        self.initialFileID = fileID
+        _inspectedThread = State(initialValue: threadID)
+        _requestedRoute = requestedRoute
     }
 
     var body: some View {
         NavigationSplitView {
             sidebar
+                .navigationSplitViewColumnWidth(min: 180, ideal: 235, max: 320)
                 .navigationTitle("CERN Mattermost")
-                .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 360)
+
         } detail: {
             VStack(spacing: 0) {
-                if let error = store.errorMessage {
-                    errorBanner(error)
+                if let message = store.errorMessage {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(verbatim: message).textSelection(.enabled)
+                        Spacer()
+                        Button("Dismiss", systemImage: "xmark", action: store.dismissError).labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless).padding(10).background(.orange.opacity(0.10))
                 }
-
-                if let channel = selectedChannel {
-                    timeline(for: channel)
-                    Divider()
-                    composer(for: channel)
-                } else {
-                    ContentUnavailableView(
-                        "Select a conversation", systemImage: "bubble.left.and.bubble.right",
-                        description: Text("Choose a channel or direct message from the sidebar.")
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                HSplitView {
+                    destination
+                        .frame(minWidth: 310, maxWidth: .infinity, maxHeight: .infinity)
+                    if let beside {
+                        VStack(spacing: 0) {
+                            HStack {
+                                Label("Beside", systemImage: "rectangle.split.2x1")
+                                Spacer()
+                                Button("Close pane", systemImage: "xmark") { self.beside = nil }.labelStyle(.iconOnly)
+                            }.foregroundStyle(.secondary).padding(10)
+                            Divider()
+                            WorkspaceSecondaryView(store: store, route: beside, embedded: true).id(beside)
+                        }.frame(minWidth: 300, idealWidth: 410, maxWidth: .infinity)
+                    }
                 }
             }
-            .navigationTitle(selectedChannel?.title ?? "MFlow")
-            .navigationSubtitle(selectedChannel?.subtitle ?? "")
-            .toolbar {
-                Button {
-                    Task { await store.refresh() }
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .keyboardShortcut("r")
-                .disabled(store.isLoadingChannels || store.isLoadingPosts)
-                .help("Refresh conversations and messages (⌘R)")
+        }
+        .navigationSplitViewStyle(.balanced)
+        .resetAttachmentFocus(onChangeOf: store.navigation)
+        .disabled(palette)
+        .overlay {
+            if palette {
+                JumpOverlay(store: store, close: { palette = false }, open: open)
             }
+        }
+        .alert("Discard unsent work and sign out?", isPresented: $confirmSignOut) {
+            Button("Cancel", role: .cancel) {}
+            Button("Discard and Sign Out", role: .destructive) { Task { await store.signOut() } }
+        } message: {
+            Text("Signing out removes " + (store.unsentSummary ?? "your unsent work") + " from this Mac.")
+        }
+        .sheet(isPresented: $composing) { NewDirectMessage(store: store) { id in open(.channel(id), .current) } }
+        .sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.url) }
+        .onReceive(NotificationCenter.default.publisher(for: .mflowShowJumpPalette)) { _ in palette.toggle() }
+        .onReceive(NotificationCenter.default.publisher(for: .mflowCompose)) { _ in composing = true }
+        .background {
+            Group {
+                Button("Jump to", action: { palette.toggle() }).keyboardShortcut("k")
+                Button("Inbox") { open(.inbox, .current) }.keyboardShortcut("1")
+                Button("Refresh") { Task { await store.refresh() } }.keyboardShortcut("r")
+            }.frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+        }
+        .onChange(of: requestedRoute, initial: true) { consumeRequestedRoute() }
+        .onChange(of: store.channels) { consumeRequestedRoute() }
+        .onChange(of: store.navigation) { _, new in
+            if new != .files { scopedFiles = nil }
+            if case .channel = new {} else { inspectedThread = nil }
         }
     }
 
     private var sidebar: some View {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let direct = store.channels.filter { $0.isDirect && $0.matches(query) }
-            .sorted { $0.lastPostAt > $1.lastPostAt }
-        let teams = Dictionary(grouping: store.channels.filter { !$0.isDirect }, by: \.teamID)
-        let sections = teams.compactMap { teamID, channels -> TeamSection? in
-            let matched = channels.filter { $0.matches(query) }.sorted {
-                $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-            guard let first = matched.first else { return nil }
-            let title = teams.count > 1 && !first.teamName.isEmpty ? first.teamName : "Channels"
-            return TeamSection(id: teamID, title: title, channels: matched)
-        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        let selection = Binding<String?>(
-            get: { store.selectedID },
-            set: { if let id = $0 { store.select(id) } }
-        )
-
-        return List(selection: selection) {
-            if !direct.isEmpty {
-                Section("Direct messages") {
-                    ForEach(direct, id: \.id) { channelRow($0) }
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("CERN Mattermost").font(.headline).lineLimit(1)
+                Spacer()
+                Button("New direct message", systemImage: "square.and.pencil") { composing = true }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
+                    .help("New direct message")
+            }.padding(.horizontal, 16).padding(.top, 11)
+            Button { palette = true } label: {
+                HStack { Image(systemName: "magnifyingglass"); Text("Jump to…"); Spacer(); Text("⌘K").font(.caption) }
+                    .foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 8))
+            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 9).padding(.bottom, 4)
+            List(selection: Binding<WorkspaceDestination?>(
+                get: { store.navigation },
+                set: { value in
+                    guard let value else { return }
+                    scopedFiles = nil
+                    inspectedThread = nil
+                    store.navigate(value)
                 }
-            }
-            ForEach(sections) { section in
-                Section(section.title) {
-                    ForEach(section.channels, id: \.id) { channelRow($0) }
+            )) {
+                Section {
+                    shortcut("Inbox", "tray", .inbox, store.inbox.totalUnread)
+                    shortcut("Threads", "bubble.left.and.bubble.right", .threads,
+                             store.inbox.count(for: .thread))
+                    shortcut("Files", "paperclip", .files)
+                    shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)
+                    shortcut("Saved", "bookmark", .saved)
                 }
-            }
-        }
-        .listStyle(.sidebar)
-        .searchable(text: $search, placement: .sidebar, prompt: "Find a conversation or team")
-        .overlay {
-            if direct.isEmpty && sections.isEmpty {
-                if store.isLoadingChannels {
-                    ProgressView("Loading conversations…")
-                } else {
-                    Text(query.isEmpty ? "No conversations yet" : "No matching conversations")
-                        .foregroundStyle(.secondary)
+                if !followed.isEmpty {
+                    Section("Following") { ForEach(followed) { channelRow($0) } }
                 }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                Divider()
-                HStack(spacing: 9) {
-                    if let user = store.user {
-                        Avatar(name: user.displayName, id: user.id, size: 30)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: user.displayName)
-                                .fontWeight(.medium)
-                                .lineLimit(1)
-                            Text(verbatim: "@" + user.username)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                if !direct.isEmpty {
+                    Section("Direct messages") { ForEach(direct) { channelRow($0) } }
+                }
+                if !remaining.isEmpty {
+                    Section("Channels") { ForEach(remaining) { channelRow($0) } }
+                }
+            }.listStyle(.sidebar)
+        }.safeAreaInset(edge: .bottom, spacing: 0) {
+            if let user = store.user {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack {
+                        WorkspaceAvatar(name: user.displayName, id: user.id, size: 30)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(verbatim: user.displayName).fontWeight(.medium).lineLimit(1)
+                            Text(connectionDescription).font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    Spacer(minLength: 2)
-                    Button {
-                        Task { await store.signOut() }
-                    } label: {
-                        Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
-                            .labelStyle(.iconOnly)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Sign out of CERN Mattermost")
-                }
-                .padding(12)
+                        Spacer()
+                        Menu {
+                            SettingsLink { Label("Settings", systemImage: "gearshape") }
+                            Button("Sign out") {
+                                if store.unsentSummary != nil { confirmSignOut = true }
+                                else { Task { await store.signOut() } }
+                            }
+                        } label: { Image(systemName: "ellipsis.circle") }
+                            .menuStyle(.borderlessButton).fixedSize().help("Account and settings")
+                    }.padding(12)
+                }.background(.bar)
             }
-            .background(.bar)
         }
     }
 
+    private var connectionDescription: String {
+        if store.queuedCount > 0 { return "\(store.isOffline ? "Offline" : "Syncing") · \(store.queuedCount) queued" }
+        return store.isConnected ? "Live" : (store.isOffline ? "Offline" : "Connecting…")
+    }
+    private var followed: [MMChannel] {
+        store.channels.filter { !$0.isDM && store.inbox.level(for: $0) == .everything }.sorted(by: channelOrder)
+    }
+    private var direct: [MMChannel] {
+        store.channels.filter(\.isDM).sorted { $0.lastPostAt > $1.lastPostAt }
+    }
+    private var remaining: [MMChannel] {
+        store.channels.filter { !$0.isDM && store.inbox.level(for: $0) != .everything }.sorted { a, b in
+            let mutedA = store.inbox.level(for: a) == .muted
+            let mutedB = store.inbox.level(for: b) == .muted
+            return mutedA == mutedB ? channelOrder(a, b) : !mutedA
+        }
+    }
+    private func channelOrder(_ a: MMChannel, _ b: MMChannel) -> Bool {
+        a.workspaceTitle.localizedStandardCompare(b.workspaceTitle) == .orderedAscending
+    }
+    private func shortcut(_ title: String, _ symbol: String, _ route: WorkspaceDestination, _ count: Int = 0) -> some View {
+        HStack { Label(title, systemImage: symbol); Spacer(); if count > 0 { Text(count.formatted()).monospacedDigit().font(.caption.weight(.semibold)) } }
+            .tag(route)
+    }
     private func channelRow(_ channel: MMChannel) -> some View {
-        Label {
-            Text(verbatim: channel.title)
-                .lineLimit(1)
-        } icon: {
-            Image(systemName: channel.symbol)
-        }
-        .tag(channel.id)
-        .help(channel.title)
-    }
-
-    @ViewBuilder
-    private func timeline(for channel: MMChannel) -> some View {
-        if store.posts.isEmpty {
-            if store.isLoadingPosts {
-                ProgressView("Loading messages…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ContentUnavailableView("No messages yet", systemImage: "bubble.left",
-                                       description: Text("Messages in this conversation will appear here."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        } else {
-            MessageTimeline(store: store)
-                .id(channel.id)
-        }
-    }
-
-    private func composer(for channel: MMChannel) -> some View {
-        @Bindable var store = store
-        let canSend = !store.isSending && !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-        return HStack(spacing: 10) {
-            TextField("Message \(channel.title)", text: $store.draft)
-                .textFieldStyle(.plain)
-                .onSubmit { if canSend { Task { await store.send() } } }
-            Button {
-                Task { await store.send() }
-            } label: {
-                if store.isSending {
-                    ProgressView().controlSize(.small).accessibilityLabel("Sending message")
-                } else {
-                    Label("Send", systemImage: "arrow.up.circle.fill")
-                        .labelStyle(.iconOnly)
-                        .font(.title2)
-                        .symbolRenderingMode(.hierarchical)
-                }
-            }
-            .buttonStyle(.borderless)
-            .disabled(!canSend)
-            .help("Send message (Return)")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.background, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary) }
-        .padding(12)
-        .background(.bar)
-    }
-
-    private func errorBanner(_ message: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            Text(verbatim: message).textSelection(.enabled)
-            Spacer()
-            Button { store.dismissError() } label: {
-                Label("Dismiss error", systemImage: "xmark").labelStyle(.iconOnly)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(12)
-        .background(.orange.opacity(0.1))
-    }
-}
-
-private struct TeamSection: Identifiable {
-    let id: String
-    let title: String
-    let channels: [MMChannel]
-}
-
-private struct MessageTimeline: View {
-    let store: ChatStore
-    @State private var nearBottom = true
-    @State private var hasNewMessages = false
-
-    private enum Anchor { case end }
-
-    var body: some View {
-        let posts = store.posts
-        return ScrollViewReader { reader in
-            GeometryReader { viewport in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if store.canLoadOlder || store.isLoadingOlder {
-                            Button(store.isLoadingOlder ? "Loading…" : "Load older messages") {
-                                let first = store.posts.first?.id
-                                let channelID = store.selectedID
-                                Task {
-                                    await store.loadOlder()
-                                    if store.selectedID == channelID, let first, first != store.posts.first?.id {
-                                        reader.scrollTo(first, anchor: .top)
-                                    }
-                                }
-                            }
-                            .disabled(store.isLoadingOlder)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 14)
-                        }
-                        ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
-                            VStack(alignment: .leading, spacing: 0) {
-                                if index == 0 || !Calendar.current.isDate(posts[index - 1].createdAt,
-                                                                          inSameDayAs: post.createdAt) {
-                                    dayDivider(post.createdAt)
-                                }
-                                messageRow(post)
-                            }
-                            .id(post.id)
-                        }
-                        Color.clear.frame(height: 10).id(Anchor.end)
-                    }
-                    .padding(.horizontal, 20)
-                    .background {
-                        GeometryReader { content in
-                            Color.clear.preference(key: BottomPosition.self,
-                                                   value: content.frame(in: .named("timeline")).maxY)
-                        }
-                    }
-                }
-                .coordinateSpace(name: "timeline")
-                .onPreferenceChange(BottomPosition.self) { bottom in
-                    nearBottom = bottom - viewport.size.height < 80
-                    if nearBottom { hasNewMessages = false }
-                }
-                .onChange(of: store.posts.last?.id, initial: true) { oldID, newID in
-                    guard let newID else { return }
-                    if oldID == nil || oldID == newID || nearBottom {
-                        reader.scrollTo(Anchor.end, anchor: .bottom)
-                    } else {
-                        hasNewMessages = true
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if hasNewMessages {
-                        Button {
-                            reader.scrollTo(Anchor.end, anchor: .bottom)
-                        } label: {
-                            Label("New messages", systemImage: "arrow.down")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .padding(.bottom, 8)
-                    }
-                }
-            }
-        }
-    }
-
-    private func messageRow(_ post: MMPost) -> some View {
-        let name = store.users[post.userID]?.displayName ?? (post.userID.isEmpty ? "System" : "Unknown user")
-        return HStack(alignment: .top, spacing: 10) {
-            Avatar(name: name, id: post.userID, size: 32)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: name).fontWeight(.semibold)
-                    Text(post.createdAt, style: .time)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if post.message.isEmpty {
-                    Text("Non-text message").italic().foregroundStyle(.secondary)
-                } else {
-                    Text(verbatim: post.message)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        let level = store.inbox.level(for: channel)
+        let unread = store.inbox.unread(in: channel)
+        let mentions = store.inbox.mentions(in: channel)
+        let counted = channel.isDM || level == .everything
+        let muted = !channel.isDM && level == .muted
+        let duplicate = !channel.isDM && store.channels.contains { $0.id != channel.id && $0.workspaceTitle == channel.workspaceTitle }
+        return HStack(spacing: 7) {
+            if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17) }
+            else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
+            VStack(alignment: .leading, spacing: 0) {
+                Text(verbatim: channel.workspaceTitle).lineLimit(1).fontWeight(unread > 0 && !muted && level != .quiet ? .semibold : .regular)
+                if duplicate { Text(verbatim: channel.teamDisplayName ?? channel.teamID).font(.caption2).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 0)
-        }
-        .padding(.vertical, 7)
+            if counted && unread > 0 { Text(unread.formatted()).font(.caption.weight(.semibold)).monospacedDigit() }
+            else if !muted && mentions > 0 { Text(mentions.formatted()).font(.caption2.bold()).foregroundStyle(.white).padding(.horizontal, 5).padding(.vertical, 2).background(.orange, in: Capsule()) }
+        }.tag(WorkspaceDestination.channel(channel.id)).opacity(muted ? 0.50 : 1)
+            .contextMenu {
+                OpenConversationWindowButton(route: .channel(channel.id))
+                Button("Open Beside") { open(.channel(channel.id), .beside) }
+            }
     }
 
-    private func dayDivider(_ date: Date) -> some View {
-        HStack(spacing: 10) {
-            Rectangle().fill(.quaternary).frame(height: 1)
-            Text(date.formatted(date: .complete, time: .omitted))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .fixedSize()
-            Rectangle().fill(.quaternary).frame(height: 1)
+    @ViewBuilder private var destination: some View {
+        switch store.navigation {
+        case .inbox:
+            InboxView(store: store, openChannel: { open(.channel($0), .current) }, openThread: openThread)
+        case .threads:
+            InboxThreadsView(store: store, openThread: openThread)
+        case .files:
+            AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles, initialFileID: initialFileID,
+                              jump: { open(.message(channelID: $0, postID: $1), .current) },
+                              forward: { forwarding = ForwardFile(url: $0) })
+        case .drafts:
+            DraftsShelf(store: store) { open($0, .current) }
+        case .saved:
+            SavedShelf(store: store) { open(.message(channelID: $0.channelID, postID: $0.id), .current) }
+        case let .channel(id):
+            if let channel = store.channels.first(where: { $0.id == id }) {
+                ChannelScreen(store: store, channel: channel, independent: false, targetPostID: store.jumpPostID,
+                              inspectedThread: $inspectedThread, showFiles: { scopedFiles = id; store.navigate(.files) })
+                    .id(channel.id)
+                    .task(id: fileToPreview?.id) {
+                        guard let request = fileToPreview, case let .file(channelID, _, fileID) = request.route,
+                              channelID == channel.id else { return }
+                        fileToPreview = nil
+                        store.previewFile(fileID, channelID: channelID, in: attachmentWindow)
+                    }
+            } else { ContentUnavailableView("Conversation unavailable", systemImage: "bubble.left") }
         }
-        .padding(.vertical, 12)
+    }
+
+    private func consumeRequestedRoute() {
+        guard let request = requestedRoute, !store.channels.isEmpty else { return }
+        requestedRoute = nil
+        open(request.route, .current)
+    }
+
+    private func openThread(_ post: MMPost) { open(.thread(containing: post), .current) }
+
+    private func open(_ route: JumpRoute, _ location: OpenLocation) {
+        palette = false
+        switch location {
+        case .window: openWindow(id: "conversation", value: route); return
+        case .beside: beside = route; return
+        case .current: break
+        }
+        inspectedThread = nil
+        fileToPreview = nil
+        switch route {
+        case .inbox: store.navigate(.inbox)
+        case .threads: store.navigate(.threads)
+        case .files: scopedFiles = nil; store.navigate(.files)
+        case .drafts: store.navigate(.drafts)
+        case .saved: store.navigate(.saved)
+        case let .channel(id): store.navigate(.channel(id))
+        case let .message(channelID, postID): store.jump(channelID: channelID, postID: postID)
+        case let .thread(channelID, rootID):
+            guard store.channels.contains(where: { $0.id == channelID }) else { return }
+            inspectedThread = rootID
+            store.jump(channelID: channelID, postID: rootID)
+        case let .file(channelID, postID, _):
+            guard store.channels.contains(where: { $0.id == channelID }) else { return }
+            fileToPreview = PendingRoute(route: route)
+            store.jump(channelID: channelID, postID: postID)
+        }
     }
 }
 
-private struct BottomPosition: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+@MainActor extension ChatStore {
+    func previewFile(_ fileID: String, channelID: String, in window: AttachmentWindowState?) {
+        Task {
+            guard let client else { return }
+            do {
+                let file: MMFile
+                if let record = attachments.records[fileID] { file = record.file }
+                else { file = try await client.fileInfo(fileID) }
+                guard self.client === client else { return }
+                var context = cachedPosts(in: channelID).flatMap(\.files)
+                if !context.contains(where: { $0.id == fileID }) { context.append(file) }
+                attachments.quickLook(file, among: context, in: window)
+            } catch { if self.client === client { showError(error) } }
+        }
+    }
 }
 
-private struct Avatar: View {
+extension MMChannel {
+    var isDM: Bool { type == "D" || type == "G" }
+    var workspaceTitle: String { displayName.isEmpty ? name : displayName }
+    var channelSymbol: String { isDM ? "person.2" : (type == "P" ? "lock" : "number") }
+}
+
+struct WorkspaceAvatar: View {
     let name: String
     let id: String
     let size: CGFloat
-
     var body: some View {
-        let colors: [Color] = [.blue, .purple, .teal, .indigo, .pink, .brown]
+        let colors: [Color] = [.teal, .purple, .indigo, .blue, .pink, .brown]
         let tint = colors[id.utf8.reduce(0) { ($0 + Int($1)) % colors.count }]
-        let initials = name.split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined()
-        Text(verbatim: initials.uppercased())
+        let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "," })
+        let initials = words.prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
+        Text(verbatim: initials.isEmpty ? "?" : initials)
             .font(.system(size: size * 0.37, weight: .semibold, design: .rounded))
-            .foregroundStyle(tint)
-            .frame(width: size, height: size)
-            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.28))
+            .foregroundStyle(.white).frame(width: size, height: size).background(tint, in: Circle())
             .accessibilityHidden(true)
-    }
-}
-
-private extension MMChannel {
-    var isDirect: Bool { type == "D" || type == "G" }
-    var title: String { displayName.isEmpty ? name : displayName }
-    var teamName: String {
-        if let teamDisplayName, !teamDisplayName.isEmpty { return teamDisplayName }
-        return teamID
-    }
-    var subtitle: String { isDirect || teamName.isEmpty ? kind : "\(kind) · \(teamName)" }
-    func matches(_ query: String) -> Bool {
-        query.isEmpty || title.localizedCaseInsensitiveContains(query) ||
-            name.localizedCaseInsensitiveContains(query) ||
-            (!isDirect && teamName.localizedCaseInsensitiveContains(query))
-    }
-    var kind: String {
-        switch type {
-        case "D": "Direct message"
-        case "G": "Group message"
-        case "P": "Private channel"
-        default: "Public channel"
-        }
-    }
-    var symbol: String {
-        switch type {
-        case "D": "person"
-        case "G": "person.2"
-        case "P": "lock"
-        default: "number"
-        }
     }
 }

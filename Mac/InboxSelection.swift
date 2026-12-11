@@ -1,0 +1,108 @@
+import SwiftUI
+import MFlowCore
+
+struct InboxSelection {
+    var focusedID: String?
+    var filter: InboxKind?
+
+    func filtered(_ items: [InboxItem]) -> [InboxItem] {
+        items.filter { filter == nil || $0.kind == filter }
+    }
+    func active(_ items: [InboxItem]) -> InboxItem? {
+        let displayed = filtered(items)
+        return displayed.first { $0.id == focusedID } ?? displayed.first
+    }
+    static func previewFile(in files: [MMFile], hovered: String?, selected: String?) -> MMFile? {
+        files.first { $0.id == hovered } ?? files.first { $0.id == selected } ?? files.first
+    }
+    func successor(to id: String, in list: [String]) -> String? {
+        guard let index = list.firstIndex(of: id), list.count > 1 else { return nil }
+        return list[index + 1 < list.count ? index + 1 : index - 1]
+    }
+    mutating func reconcile(previous: [String], current: [String]) {
+        if let focusedID, current.contains(focusedID) { return }
+        if let old = focusedID, let index = previous.firstIndex(of: old) {
+            let remaining = Set(current)
+            focusedID = previous.dropFirst(index + 1).first(where: remaining.contains)
+                ?? previous.prefix(index).reversed().first(where: remaining.contains)
+                ?? current.first
+        } else { focusedID = current.first }
+    }
+}
+
+/// A single-line AppKit editor so R, Escape and modified Return target the
+/// actual field editor in the current window, including in a split view.
+struct InboxReplyField: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let focusRequest: Int?
+    let onBegin: () -> Void
+    let onEnd: () -> Void
+    let escape: () -> Void
+    let submit: (Bool) -> Void
+
+    final class Field: NSTextField {
+        var submit: ((Bool) -> Void)?
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if event.modifierFlags.contains(.command), [36, 76].contains(event.keyCode),
+               let editor = currentEditor(), window?.firstResponder === editor {
+                submit?(true)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: InboxReplyField
+        var handledRequest: Int?
+        init(_ parent: InboxReplyField) { self.parent = parent }
+
+        func controlTextDidBeginEditing(_ notification: Notification) { parent.onBegin() }
+        func controlTextDidEndEditing(_ notification: Notification) { parent.onEnd() }
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField { parent.text = field.stringValue }
+        }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+                parent.text = textView.string
+                parent.submit(NSApp.currentEvent?.modifierFlags.contains(.command) == true)
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                control.window?.makeFirstResponder(nil)
+                parent.escape()
+                return true
+            default: return false
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.lineBreakMode = .byTruncatingTail
+        field.usesSingleLineMode = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        return field
+    }
+    func updateNSView(_ field: Field, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel(placeholder)
+        field.submit = submit
+        if field.stringValue != text { field.stringValue = text }
+        if let focusRequest, coordinator.handledRequest != focusRequest {
+            coordinator.handledRequest = focusRequest
+            Task { @MainActor [weak field] in
+                guard let field, let window = field.window else { return }
+                window.makeFirstResponder(field)
+            }
+        }
+    }
+}

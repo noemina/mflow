@@ -1,11 +1,17 @@
 import Foundation
 
-public struct MMUser: Decodable, Identifiable, Hashable, Sendable {
+public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     public let id: String
     public let username: String
     private let firstName: String?
     private let lastName: String?
     private let nickname: String?
+    public let notifyProps: [String: String]?
+    public var mentionKeys: [String] {
+        (notifyProps?["mention_keys"] ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+    public var mentionFirstName: String? { notifyProps?["first_name"] == "true" ? firstName : nil }
 
     public var displayName: String {
         let fullName = [firstName, lastName].compactMap { $0 }.filter { !$0.isEmpty }
@@ -19,10 +25,11 @@ public struct MMUser: Decodable, Identifiable, Hashable, Sendable {
         case id, username, nickname
         case firstName = "first_name"
         case lastName = "last_name"
+        case notifyProps = "notify_props"
     }
 }
 
-public struct MMChannel: Decodable, Identifiable, Hashable, Sendable {
+public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
     public let id: String
     public let teamID: String
     public internal(set) var teamDisplayName: String?
@@ -30,9 +37,17 @@ public struct MMChannel: Decodable, Identifiable, Hashable, Sendable {
     public let name: String
     public internal(set) var displayName: String
     public let lastPostAt: Date
+    private let channelHeader: String?
+    private let messageCount: Int?
+    public let totalMsgCountRoot: Int?
+    public var header: String { channelHeader ?? "" }
+    public var totalMsgCount: Int { messageCount ?? 0 }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, type
+        case id, name, type, teamDisplayName
+        case channelHeader = "header"
+        case messageCount = "total_msg_count"
+        case totalMsgCountRoot = "total_msg_count_root"
         case teamID = "team_id"
         case displayName = "display_name"
         case lastPostAt = "last_post_at"
@@ -51,19 +66,97 @@ public struct MMPostPage: Sendable {
     public let hasOlder: Bool
 }
 
-public struct MMPost: Decodable, Identifiable, Hashable, Sendable {
+public struct MMReaction: Codable, Hashable, Sendable {
+    public let userID: String
+    public let emojiName: String
+    enum CodingKeys: String, CodingKey {
+        case userID = "user_id", emojiName = "emoji_name"
+    }
+}
+
+public enum MMJSONValue: Codable, Hashable, Sendable {
+    case string(String), bool(Bool), number(Double), array([Self]), object([String: Self]), null
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
+        else if let v = try? c.decode(Double.self) { self = .number(v) }
+        else if let v = try? c.decode([Self].self) { self = .array(v) }
+        else { self = .object(try c.decode([String: Self].self)) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try c.encode(v)
+        case .bool(let v): try c.encode(v)
+        case .number(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        case .null: try c.encodeNil()
+        }
+    }
+}
+
+public struct MMPost: Codable, Identifiable, Hashable, Sendable {
     public let id: String
     public let channelID: String
     public let userID: String
     public let message: String
     public let createdAt: Date
+    public let pendingPostID: String?
     let deletedAt: Date?
+    private let root: String?
+    private let replies: Int?
+    private let edited: Date?
+    private let pinned: Bool?
+    private let postType: String?
+    private let attachmentIDs: [String]?
+    private let metadata: Metadata?
+    private let props: [String: MMJSONValue]?
+    public var rootID: String { root ?? "" }
+    public var replyCount: Int { replies ?? 0 }
+    public var editedAt: Date? { edited.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil } }
+    public var isPinned: Bool { pinned ?? false }
+    public var type: String { postType ?? "" }
+    public var fileIDs: [String] { attachmentIDs ?? [] }
+    public var files: [MMFile] { metadata?.files ?? [] }
+    public var reactions: [MMReaction] { metadata?.reactions ?? [] }
+    public var properties: [String: MMJSONValue] { props ?? [:] }
+
+    public init(pendingID: String, channelID: String, userID: String, message: String, rootID: String?, createdAt: Date) {
+        self.id = pendingID
+        self.pendingPostID = pendingID
+        self.channelID = channelID
+        self.userID = userID
+        self.message = message
+        self.root = rootID
+        self.createdAt = createdAt
+        deletedAt = nil
+        replies = nil
+        edited = nil
+        pinned = nil
+        postType = nil
+        attachmentIDs = nil
+        metadata = nil
+        props = nil
+    }
+
+    private struct Metadata: Codable, Hashable, Sendable {
+        let files: [MMFile]?
+        let reactions: [MMReaction]?
+    }
 
     private enum CodingKeys: String, CodingKey {
-        case id, message
+        case id, message, metadata, props
+        case root = "root_id", replies = "reply_count", edited = "edit_at", pinned = "is_pinned"
+        case postType = "type", attachmentIDs = "file_ids"
         case channelID = "channel_id"
         case userID = "user_id"
         case createdAt = "create_at"
+        case pendingPostID = "pending_post_id"
         case deletedAt = "delete_at"
     }
 }

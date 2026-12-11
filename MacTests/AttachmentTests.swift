@@ -1,0 +1,249 @@
+import AppKit
+@testable import MFlowCore
+import PDFKit
+import Quartz
+import QuickLookThumbnailing
+import XCTest
+@testable import MFlow
+
+final class AttachmentTests: XCTestCase {
+    private func tempDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    /// Distinct corner colors make rotation, crop origin and vertical orientation independently observable.
+    static func pdf(at url: URL, pages: Int = 1, rotation: Int = 0) throws {
+        let commands = """
+        0 1 0 rg 0 0 400 300 re f
+        1 0 0 rg 50 50 120 60 re f
+        0 0 1 rg 170 50 120 60 re f
+        1 1 0 rg 50 110 120 60 re f
+        0 1 1 rg 170 110 120 60 re f
+        BT /F1 9 Tf 0 0 0 rg 95 125 Td (beam residual) Tj ET
+        """
+        var objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count \(pages) /Kids [\((0..<pages).map { "\(5 + $0) 0 R" }.joined(separator: " "))] >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length \(commands.utf8.count) >>\nstream\n\(commands)\nendstream"
+        ]
+        for _ in 0..<pages {
+            objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /CropBox [50 50 290 170] /Rotate \(rotation) /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>")
+        }
+        var bytes = Data("%PDF-1.4\n".utf8)
+        var offsets = [0]
+        for (index, object) in objects.enumerated() {
+            offsets.append(bytes.count)
+            bytes.append(Data("\(index + 1) 0 obj\n\(object)\nendobj\n".utf8))
+        }
+        let start = bytes.count
+        bytes.append(Data("xref\n0 \(objects.count + 1)\n0000000000 65535 f \n".utf8))
+        for offset in offsets.dropFirst() { bytes.append(Data(String(format: "%010d 00000 n \n", offset).utf8)) }
+        bytes.append(Data("trailer\n<< /Size \(objects.count + 1) /Root 1 0 R >>\nstartxref\n\(start)\n%%EOF\n".utf8))
+        try bytes.write(to: url)
+    }
+
+    func testCroppedPlotAtRetinaResolutionAndQuarterTurn() async throws {
+        let dir = try tempDirectory()
+        for rotation in [0, 90] {
+            let url = dir.appending(component: "plot-\(rotation).pdf")
+            try Self.pdf(at: url, rotation: rotation)
+            let info = await AttachmentRenderer.shared.inspect(url, pdf: true)
+            XCTAssertEqual(info.pageCount, 1)
+            XCTAssertTrue(info.isPlot)
+            XCTAssertEqual(info.aspect, rotation == 0 ? 2 : 0.5, accuracy: 0.001)
+            let output = await AttachmentRenderer.shared.image(url, pdf: true, pixelWidth: 480)
+            let image = try XCTUnwrap(output)
+            XCTAssertEqual(image.width, 480)
+            XCTAssertEqual(image.height, rotation == 0 ? 240 : 960)
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            let topLeft = try XCTUnwrap(bitmap.colorAt(x: 8, y: 8)?.usingColorSpace(.sRGB))
+            // At zero degrees upper left is yellow. Clockwise 90 moves the red lower left corner there.
+            XCTAssertGreaterThan(topLeft.redComponent, 0.9)
+            XCTAssertLessThan(topLeft.blueComponent, 0.1)
+            // Untagged DeviceRGB in this fixture can be color-managed by the host's display profile.
+            if rotation == 0 { XCTAssertGreaterThan(topLeft.greenComponent, 0.85) }
+            else { XCTAssertLessThan(topLeft.greenComponent, 0.25) }
+            let higher = await AttachmentRenderer.shared.image(url, pdf: true, pixelWidth: 960)
+            XCTAssertEqual(higher?.width, 960)
+        }
+    }
+
+    func testMultiPageStripLocalTextAndDamagedFallback() async throws {
+        let dir = try tempDirectory()
+        let url = dir.appending(path: "slides.pdf")
+        try Self.pdf(at: url, pages: 7)
+        let info = await AttachmentRenderer.shared.inspect(url, pdf: true)
+        XCTAssertEqual(info.pageCount, 7)
+        XCTAssertFalse(info.isPlot)
+        for number in 0..<4 {
+            let thumb = await AttachmentRenderer.shared.image(url, pdf: true, page: number, pixelWidth: 160)
+            XCTAssertEqual(thumb?.width, 160)
+        }
+        let text = await AttachmentRenderer.extractText(url)
+        XCTAssertEqual(text.count, 7)
+        XCTAssertTrue(text[2].contains("beam residual"))
+        let broken = dir.appending(path: "damaged.pdf")
+        try Data("damaged".utf8).write(to: broken)
+        let bad = await AttachmentRenderer.shared.inspect(broken, pdf: true)
+        XCTAssertNil(bad.pageCount)
+        XCTAssertFalse(bad.isPlot)
+    }
+
+    @MainActor
+    func testAccountScopedOriginalFilenameAndDurableStage() async throws {
+        let dir = try tempDirectory()
+        let store = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        let source = dir.appending(path: "A plot.pdf")
+        try Self.pdf(at: source)
+        let file = MMFile(id: "plot1", name: "A plot.pdf", size: 1000, mimeType: "application/pdf", fileExtension: "pdf")
+        store.configure(client: nil, accountID: "user1")
+        try await store.importLocal(source, as: file)
+        let path = try await store.url(for: file)
+        XCTAssertEqual(path.suffixComponents(3), ["user1", "plot1", "A plot.pdf"])
+        let export = dir.appending(path: "Exported plot.pdf")
+        try await store.export(file, to: export)
+        XCTAssertEqual(try Data(contentsOf: export), try Data(contentsOf: source))
+        try Data("replaced".utf8).write(to: export)
+        try await store.export(file, to: export)
+        XCTAssertEqual(try Data(contentsOf: export), try Data(contentsOf: source))
+        try await store.stage(urls: [source], for: "channel")
+        let staged = try XCTUnwrap(store.staged(for: "channel").first)
+        XCTAssertEqual(staged.pageCount, 1)
+        try FileManager.default.removeItem(at: source)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.url.path))
+        store.configure(client: nil, accountID: "user2")
+        XCTAssertTrue(store.localFiles.isEmpty)
+        XCTAssertTrue(store.staged(for: "channel").isEmpty)
+        store.configure(client: nil, accountID: "user1")
+        XCTAssertEqual(store.staged(for: "channel").first?.id, staged.id)
+        store.detachStaged([staged], for: "channel")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.url.path))
+        store.discardSubmitted([staged])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.url.path))
+    }
+
+    @MainActor
+    func testLargeFileOnlyStartsOnRequestAndCanBeCancelled() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [WaitingFileProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://attachments.invalid")!, token: "fixture", configuration: config)
+        let dir = try tempDirectory()
+        let store = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        store.configure(client: client, accountID: "user")
+        let large = MMFile(id: "large", name: "large.pdf", size: AttachmentStore.automaticDownloadLimit + 1,
+                           mimeType: "application/pdf", fileExtension: "pdf")
+        await store.prepare(large)
+        XCTAssertTrue(store.downloading.isEmpty)
+        let download = Task { try await store.url(for: large) }
+        while !store.downloading.contains(large.id) { await Task.yield() }
+        store.cancelDownload(large)
+        do { _ = try await download.value; XCTFail("Expected cancellation") }
+        catch { XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled) }
+        XCTAssertTrue(store.downloading.isEmpty)
+        XCTAssertNil(store.localFiles[large.id])
+    }
+
+    @MainActor
+    func testPreviewSelectionAndNavigationAreWindowScoped() {
+        let store = AttachmentStore()
+        let first = AttachmentWindowState()
+        let second = AttachmentWindowState()
+        let a = NSWindow()
+        let b = NSWindow()
+        defer { a.close(); b.close() }
+        a.isReleasedWhenClosed = false; b.isReleasedWhenClosed = false
+        store.bind(first, to: a); store.bind(second, to: b)
+        let file = MMFile(id: "first", name: "a.pdf", size: 20, mimeType: "application/pdf", fileExtension: "pdf")
+        let other = MMFile(id: "second", name: "b.pdf", size: 20, mimeType: "application/pdf", fileExtension: "pdf")
+        first.hover(file, among: [file], inside: true)
+        store.quickLook(file, among: [file], in: first)
+        store.quickLook(other, among: [other], in: second)
+        XCTAssertTrue(first.previewRequest?.window === a)
+        XCTAssertTrue(second.previewRequest?.window === b)
+        XCTAssertEqual(first.selectedID, file.id)
+        XCTAssertNil(second.hoveredID)
+        first.resetFocus()
+        XCTAssertNil(first.previewRequest)
+        XCTAssertEqual(second.previewRequest?.file.id, other.id)
+    }
+
+    func testSystemQuickLookGeneratesPDFAttachmentPreview() async throws {
+        let source = try tempDirectory().appending(path: "Native plot.pdf")
+        try Self.pdf(at: source)
+        let request = QLThumbnailGenerator.Request(fileAt: source, size: CGSize(width: 320, height: 320),
+                                                   scale: 2, representationTypes: .thumbnail)
+        let preview = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
+        XCTAssertEqual(preview.type, .thumbnail)
+        XCTAssertGreaterThan(preview.cgImage.width, 300)
+        XCTAssertGreaterThan(preview.cgImage.height, 100)
+        let bitmap = NSBitmapImageRep(cgImage: preview.cgImage)
+        let bytes = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: "public.png")
+        attachment.name = "system-quick-look-pdf.png"; attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor
+    func testNativeQuickLookPanelOrdersOriginalURLsAndNavigates() async throws {
+        let dir = try tempDirectory()
+        let store = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        store.configure(client: nil, accountID: "user")
+        let files = ["first", "second", "third"].map { MMFile(id: $0, name: $0 + ".pdf", size: 1000, mimeType: "application/pdf", fileExtension: "pdf") }
+        for file in files {
+            let src = dir.appending(component: file.name)
+            try Self.pdf(at: src)
+            try await store.importLocal(src, as: file)
+        }
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 280, height: 150), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let responder = AttachmentPanelResponder(store: store)
+        window.contentView = responder
+        window.makeKeyAndOrderFront(nil)
+        let panel = try XCTUnwrap(QLPreviewPanel.shared())
+        let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+        defer {
+            if locked { responder.endPreviewPanelControl(panel) }
+            panel.orderOut(nil); window.close()
+        }
+        responder.present(AttachmentStore.PreviewRequest(file: files[1], files: files, window: window))
+        // WindowServer withholds the foreground responder chain on a locked CI desktop.
+        // Deliver its lifecycle callback explicitly there. An interactive desktop exercises normal acquisition.
+        if locked { responder.beginPreviewPanelControl(panel) }
+        else {
+            try await Task.sleep(for: .milliseconds(350))
+            XCTAssertTrue(panel.currentController as? AttachmentPanelResponder === responder)
+        }
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(responder.numberOfPreviewItems(in: panel), 3)
+        XCTAssertEqual(panel.currentPreviewItemIndex, 1)
+        XCTAssertEqual(panel.currentPreviewItem?.previewItemURL?.lastPathComponent, "second.pdf")
+        let right = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                   windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 124))
+        XCTAssertTrue(responder.previewPanel(panel, handle: right))
+        XCTAssertEqual(panel.currentPreviewItemIndex, 2)
+        XCTAssertEqual(panel.currentPreviewItem?.previewItemURL?.lastPathComponent, "third.pdf")
+        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53))
+        XCTAssertTrue(responder.previewPanel(panel, handle: escape))
+        if !locked {
+            try await Task.sleep(for: .milliseconds(350))
+            XCTAssertFalse(panel.isVisible)
+        }
+    }
+}
+
+private extension URL {
+    func suffixComponents(_ count: Int) -> [String] { Array(pathComponents.suffix(count)) }
+}
+
+
+private final class WaitingFileProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {} // Stays pending until the user cancels.
+    override func stopLoading() {}
+}

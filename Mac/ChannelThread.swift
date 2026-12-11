@@ -1,0 +1,133 @@
+import MFlowCore
+import SwiftUI
+
+struct ChannelThread: View {
+    let store: ChatStore
+    let channel: MMChannel
+    let rootID: String
+    var close: (() -> Void)? = nil
+    var embedded = false
+    @Environment(\.controlActiveState) private var windowState
+    @Environment(\.isEnabled) private var enabled
+    @State private var bottomVisible = false
+    @State private var posts: [MMPost] = []
+    @State private var sending = false
+    @State private var loading = true
+    @State private var loadedLatest = false
+    @State private var following: Bool?
+    @State private var updatingFollow = false
+    @State private var errorText: String?
+
+    private var key: String { channel.id + ":" + rootID }
+    private var windowTitle: String {
+        let conversation = (channel.isDM ? "" : "#") + channel.workspaceTitle
+        let title = "Thread in " + conversation
+        guard let root = posts.first(where: { $0.id == rootID }),
+              let line = root.message.split(whereSeparator: \.isNewline).first, !line.isEmpty else { return title }
+        return title + " — " + String(line.prefix(72))
+    }
+
+    @ViewBuilder
+    var body: some View {
+        if close == nil && !embedded {
+            content.navigationTitle(windowTitle)
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Thread").font(.title3.weight(.semibold)); Spacer()
+                Button(isFollowing ? "Following" : "Follow") { Task { await toggleFollow() } }
+                    .controlSize(.small).foregroundStyle(isFollowing ? Color.accentColor : .primary).disabled(updatingFollow || teamID == nil)
+                if close != nil || embedded {
+                    OpenConversationWindowButton(route: .thread(channelID: channel.id, rootID: rootID), afterOpen: close)
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+                if let close {
+                    Button("Close thread", systemImage: "xmark", action: close).labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
+            }.padding(12)
+            Divider()
+            if let errorText { Text(errorText).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 6) }
+            if loading && posts.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(posts) { post in
+                                HStack(alignment: .top, spacing: 7) {
+                                    let name = store.users[post.userID]?.displayName ?? "Member"
+                                    WorkspaceAvatar(name: name, id: post.userID, size: 24)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack { Text(verbatim: name).fontWeight(.semibold); Text(post.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary) }
+                                        if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
+                                        if !post.fileIDs.isEmpty || !post.files.isEmpty { PostAttachments(post: post, context: posts, store: store.attachments) }
+                                    }
+                                }.id(post.id)
+                                if post.id == rootID { Divider() }
+                            }
+                            Color.clear.frame(height: 2).onScrollVisibilityChange { bottomVisible = $0 }
+                        }.padding(12)
+                    }.onChange(of: posts.last?.id) { old, new in if old != nil, let new { proxy.scrollTo(new, anchor: .bottom) } }
+                }
+            }
+            Spacer(minLength: 0)
+            ChannelComposer(store: store, key: key, channelID: channel.id, rootID: rootID, placeholder: "Reply in thread…",
+                            text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }), isSending: sending || store.isSubmittingDraft(key), send: submit)
+                .padding(8)
+        }.onAppear { store.openedThread(rootID, in: channel.id) }
+            .task(id: store.revision(in: channel.id)) { await refresh() }
+            .task(id: visibleLatestReply?.id) {
+                guard let latest = visibleLatestReply else { return }
+                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+                guard visibleLatestReply?.id == latest.id else { return }
+                await store.inbox.viewedLatest(channel: channel, rootID: rootID, through: latest.createdAt)
+            }
+            .onChange(of: store.inbox.isFollowing(thread: rootID)) { _, new in following = new }
+            .attachmentDropTarget(store: store.attachments, key: key)
+    }
+    private var visibleLatestReply: MMPost? {
+        guard windowState == .key, enabled, bottomVisible, loadedLatest, !store.isOffline, errorText == nil else { return nil }
+        return posts.last
+    }
+    private var isFollowing: Bool { following ?? store.inbox.isFollowing(thread: rootID) }
+    private var teamID: String? { !channel.teamID.isEmpty ? channel.teamID : store.channels.first { !$0.teamID.isEmpty }?.teamID }
+    private func refresh() async {
+        guard let client = store.client else { return }
+        if posts.isEmpty {
+            posts = store.cachedPosts(in: channel.id).filter { $0.id == rootID || $0.rootID == rootID }
+        }
+        do {
+            let fetched = try await client.thread(rootID)
+            try Task.checkCancellation()
+            guard store.client === client else { return }
+            posts = fetched.filter { $0.channelID == channel.id }
+            loadedLatest = true
+            await store.resolveAuthors(posts)
+            errorText = nil
+        } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
+        if !Task.isCancelled { loading = false }
+    }
+    private func submit() async {
+        guard !sending else { return }
+        let text = store.draftText(in: key); sending = true
+        defer { sending = false }
+        do {
+            _ = try await store.post(text: text, channelID: channel.id, rootID: rootID, stagingKey: key)
+            if store.draftText(in: key) == text { store.setDraftText("", in: key) }
+            await refresh()
+        } catch { errorText = error.localizedDescription }
+    }
+    private func toggleFollow() async {
+        guard let client = store.client, let me = store.user, let teamID else { return }
+        let next = !isFollowing; updatingFollow = true; defer { updatingFollow = false }
+        do {
+            try await client.setThreadFollowing(next, rootID: rootID, teamID: teamID, userID: me.id)
+            following = next; errorText = nil
+            await store.inbox.refresh(client: client, user: me, channels: store.channels)
+        } catch { errorText = error.localizedDescription }
+    }
+}

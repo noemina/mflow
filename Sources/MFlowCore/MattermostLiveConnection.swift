@@ -1,0 +1,76 @@
+import Foundation
+
+public struct MMLiveEvent: Decodable, Sendable {
+    public let event: String?
+    private let data: Payload?
+    private let broadcast: Audience?
+    public var channelID: String? { broadcast?.channelID?.isEmpty == false ? broadcast?.channelID : data?.channelID }
+    public var userID: String? { data?.userID }
+    public var post: MMPost? {
+        guard let text = data?.post else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return try? decoder.decode(MMPost.self, from: Data(text.utf8))
+    }
+    private struct Audience: Decodable {
+        let channelID: String?
+        enum CodingKeys: String, CodingKey { case channelID = "channel_id" }
+    }
+    private struct Payload: Decodable {
+        let channelID: String?
+        let userID: String?
+        let post: String?
+        enum CodingKeys: String, CodingKey { case channelID = "channel_id", userID = "user_id", post }
+    }
+}
+
+public actor MMLiveConnection {
+    private let task: URLSessionWebSocketTask
+    private var sequence = 0
+
+    init(task: URLSessionWebSocketTask) { self.task = task }
+
+    public func receive() async throws -> MMLiveEvent {
+        while true {
+            let packet = try await task.receive()
+            let bytes: Data
+            switch packet {
+            case .string(let string): bytes = Data(string.utf8)
+            case .data(let data): bytes = data
+            @unknown default: continue
+            }
+            // Unknown server events and action acknowledgements do not interrupt delivery.
+            if let event = try? JSONDecoder().decode(MMLiveEvent.self, from: bytes), event.event != nil { return event }
+        }
+    }
+
+    public func typing(channelID: String, rootID: String?) async throws {
+        struct Action: Encodable {
+            let seq: Int
+            let action = "user_typing"
+            let data: [String: String]
+        }
+        sequence += 1
+        var data = ["channel_id": channelID]
+        if let rootID { data["parent_id"] = rootID }
+        let bytes = try JSONEncoder().encode(Action(seq: sequence, data: data))
+        try await task.send(.string(String(decoding: bytes, as: UTF8.self)))
+    }
+
+    public nonisolated func close() { task.cancel(with: .goingAway, reason: nil) }
+}
+
+extension MattermostClient {
+    public func openLiveConnection() throws -> MMLiveConnection {
+        var request = try authenticatedRequest(["websocket"])
+        guard let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "https" else { throw MattermostError.invalidServer }
+        parts.scheme = "wss"
+        guard let socketURL = parts.url else { throw MattermostError.invalidServer }
+        request.url = socketURL
+        let task = session.webSocketTask(with: request)
+        task.maximumMessageSize = 4 * 1024 * 1024
+        task.resume()
+        return MMLiveConnection(task: task)
+    }
+}

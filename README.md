@@ -1,31 +1,45 @@
 # MFlow
 
-MFlow is a native SwiftUI client for CERN Mattermost on macOS 14 or later. It connects directly to CERN and keeps the Mattermost session, conversation history, and drafts in memory. Sign in again after quitting.
+MFlow is a native macOS 26+ client for CERN Mattermost. It connects directly to CERN, keeps your session in the Mac login Keychain, and stores recent conversations, files and drafts locally. The Inbox brings together direct messages, mentions, followed channels and threads.
 
-## Run
+## Build and install
 
-Build and open the macOS app from the project directory.
-
-```sh
-just run
-```
-
-Development uses Xcode, XcodeGen, just, and xcbeautify. The project was built with Xcode 27.2. `just open` generates the project and opens it in Xcode. Build and launch the signed Release app with the following commands.
+Development uses Xcode 27.2, XcodeGen, just and xcbeautify. From the project directory, run:
 
 ```sh
-just release
-open DerivedData/Build/Products/Release/MFlow.app
+just run         # Build and open the signed Debug app
+just release     # Build the signed Release app in DerivedData/Build/Products/Release/
+just install     # Install the Release app in /Applications
 ```
 
-Run `just install` to build the signed release, quit MFlow if it is running, and install it in `/Applications/MFlow.app`. Quitting ends the current sign-in session and clears drafts. For a per-user installation, run `just install_dir="$HOME/Applications" install`.
+For a per-user installation, run `just install_dir="$HOME/Applications" install`. Installation quits the running app. The next launch restores your local workspace. Choose **Sign in with CERN** to authenticate in the browser. **Sign out** removes the local session, messages and downloaded files and requests revocation on CERN. It asks before discarding unsent work. If CERN expires your session, signing back in with the same account restores your drafts and outbox.
 
-Choose **Sign in with CERN** and complete CERN SSO in your browser. Search the sidebar for an existing channel, direct message, or group DM. Press **Return** to send text. The open conversation checks for new posts every four seconds. **Load older messages** pages back through history, and **⌘R** refreshes both the sidebar and the conversation. **Sign out** clears the local session and requests revocation on Mattermost.
+## Using MFlow
+
+- **Inbox** groups unread posts by conversation. Use J/K to move, E to mark read and R to reply. ⌘Return sends the reply and marks the item read. Change the channel’s follow level in its toolbar. Settings controls the order, scroll-to-read behaviour, keywords, badges and notification privacy.
+- **Channels and threads** support Markdown, reactions and staged uploads. Return sends, Shift-Return adds a line. Drag a file into the conversation, paste it or use the attachment button. WebSocket delivers live updates. During a connection failure you can browse cached conversations and queue messages in Drafts. A send with uncertain delivery stays available for manual review.
+- **Conversation windows** are optional. Clicking a channel or DM opens it in the main window, and clicking a thread there opens its inline inspector. Choose **File → New Conversation Window…** (⌥⌘N) to pick a destination, or right-click a channel or DM in the sidebar and choose **Open in New Window**. In the thread inspector, **Open Thread in New Window** moves the replies and composer into their own window and keeps your draft.
+- **Files** searches and filters attachments across conversations. PDFs up to 20 MiB download automatically when displayed. Single-page PDFs render inline at display scale. Multi-page documents show a thumbnail strip. Select or hover an attachment and press Space for system Quick Look, then use the arrow keys to move through the files. Double-click opens the original in its default app. Choose **Save As…** to export a copy. Option-click a plot to float it. Search uses Mattermost file search and locally extracted text from downloaded PDFs. CERN’s public configuration does not expose its server-side text extraction setting.
+- **Jump** opens with ⌘K. Search conversations, messages, files or commands. ⌘Return opens a result in a new window and ⌥Return opens it beside the current conversation.
+- **macOS** exposes the Inbox in the menu bar (⌃⌥M). The app includes a Share extension, Dock file drop, notification reply and preview actions, Focus filters, Spotlight results and Shortcuts actions. Share destinations are drawn from the signed-in workspace. The Share extension may need enabling in System Settings.
+
+## Command-line helper
+
+The installed app bundles a signed helper. To make it available as `mflow`, run `just install-cli` after installing the app, and include `~/.local/bin` in your PATH. For a per-user app installation, give both recipes the same `install_dir` override.
+
+```sh
+mflow inbox --count
+mflow send track-residual.pdf --to tracking-performance -m "Updated fit"
+mflow send slides.pdf --to tracking-performance --thread last
+```
+
+The count is the last locally synced Inbox count. For sends, the helper opens MFlow and reports whether the app posted or queued the request. It accepts a channel name, slug or ID and can also target an exact thread root ID.
 
 ## Project and signing
 
-`Package.swift` defines the Swift 6 `MFlowCore` library for authentication and the Mattermost API. The XcodeGen spec in `project.yml` defines the SwiftUI application in `Mac/` and its hosted tests in `MacTests/`. Edit the spec and run `just generate` to regenerate `MFlow.xcodeproj`.
+`Package.swift` defines the UI-independent Swift 6 `MFlowCore` library, which still supports macOS 14. The XcodeGen spec in `project.yml` defines the app, its tests, helper and Share extension. Edit the spec and run `just generate` to regenerate the project. `just open` opens it in Xcode.
 
-`Config/Version.xcconfig` supplies the version, build number, and bundle ID `com.paulgessinger.MFlow`. Xcode signs local builds automatically with an Apple Development identity for team `ZHKJ4NHK6F`. The app uses the macOS App Sandbox and grants outgoing network access for CERN. The previous `./Scripts/build-app.sh` entry point also builds the signed release, at `.build/MFlow.app`.
+`Config/Version.xcconfig` supplies the version, build number and bundle ID `com.paulgessinger.MFlow`. Xcode signs the app and its helpers with an Apple Development identity for team `ZHKJ4NHK6F`. The sandboxed app has outgoing network and user-selected file access. It exchanges send requests with its signed helpers through a shared app group. The session token stays in the app’s Keychain entry.
 
 ## How sign-in works
 
@@ -39,7 +53,7 @@ The implementation follows the server and web client shipped with the correspond
 
 ## Verification
 
-Run `just test` for both suites. `swift test` covers the core sign-in callbacks, session exchange, API requests, and pagination. Xcode then runs the app-hosted tests for sending and receiving text, retries, history refresh, and session expiry. The live check reached CERN’s authentication redirect. Completing SSO and confirming message delivery on CERN requires a signed-in account. A round-trip check is to send a message in an existing self-DM, open it in CERN’s web client, and reply there while the same conversation is open in MFlow.
+Run `just test` for the core API tests and the signed app-hosted tests. The suites use isolated conversations and generated PDFs. For an authenticated end-to-end check, sign in with CERN, send a single-page plot and a slide deck to your self-DM, and reply from the web client while MFlow is open.
 
 ## Existing clients
 

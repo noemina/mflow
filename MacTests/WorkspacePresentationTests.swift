@@ -1,0 +1,473 @@
+import AppKit
+import CoreText
+import Observation
+import ScreenCaptureKit
+import SwiftUI
+import XCTest
+@testable import MFlow
+@testable import MFlowCore
+
+/// A populated workspace without a network session. The same hosted view used by the app
+/// draws each capture, including its AppKit views and the PDF renderer.
+@MainActor
+final class WorkspacePresentationTests: XCTestCase {
+    func testSignedInWorkspacePresentation() async throws {
+        let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let attachments = AttachmentStore(cacheRoot: temporary.appending(path: "cache"), supportRoot: temporary.appending(path: "support"))
+        let store = ChatStore(attachments: attachments)
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: session)
+        let snapshot = try PresentationFixture.snapshot()
+        store.apply(snapshot, client: client)
+        for entry in attachments.records.values {
+            let source = temporary.appending(path: entry.file.name)
+            if entry.file.isPDF {
+                try Self.writeReport(source, pages: ["slides", "review"].contains(entry.id) ? 4 : 1)
+            } else if entry.file.isImage {
+                try Self.writeMap(source)
+            } else {
+                try "run,entries,mean_residual\n4200,1032,0.04\n4202,1005,0.09\n".write(to: source, atomically: true, encoding: .utf8)
+            }
+            try await attachments.importLocal(source, as: entry.file)
+        }
+        XCTAssertEqual(store.inbox.totalUnread, 5)
+        XCTAssertEqual(attachments.info(for: try XCTUnwrap(attachments.records["slides"]?.file))?.pageCount, 4)
+
+        let controller = NSHostingController(rootView: ConversationView(store: store))
+        let window = NSWindow(contentViewController: controller)
+        window.title = "MFlow"
+        window.setContentSize(NSSize(width: 1330, height: 830))
+        window.appearance = NSAppearance(named: .aqua)
+        window.isReleasedWhenClosed = false
+        window.center()
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        try await capture("inbox", window: window)
+        store.select("tracking")
+        // A new view hierarchy models restoring a window at a specific thread.
+        window.contentViewController = NSHostingController(rootView: ConversationView(store: store, threadID: "handbook").id("thread"))
+        window.setContentSize(NSSize(width: 1330, height: 830))
+        try await capture("channel-thread", window: window)
+        window.appearance = NSAppearance(named: .darkAqua)
+        try await capture("channel-dark", window: window)
+        window.appearance = NSAppearance(named: .aqua)
+        store.navigate(.files)
+        window.contentViewController = NSHostingController(rootView: ConversationView(store: store, fileID: "plot").id("library"))
+        window.setContentSize(NSSize(width: 1330, height: 830))
+        try await capture("files", window: window)
+        store.navigate(.inbox)
+        NotificationCenter.default.post(name: .mflowShowJumpPalette, object: nil)
+        try await capture("jump", window: window)
+
+        window.contentViewController = NSHostingController(rootView: InboxSettingsView(store: store.inbox))
+        window.title = "Inbox Settings"
+        window.setContentSize(NSSize(width: 620, height: 540))
+        try await capture("inbox-settings", window: window)
+
+        // Use the same popover and content as the menu bar item, anchored on the test window.
+        let popover = NSPopover()
+        popover.behavior = .applicationDefined
+        popover.contentViewController = NSHostingController(rootView: StatusInbox(store: store, integration: WorkspaceIntegration.shared))
+        let anchor = try XCTUnwrap(window.contentView)
+        popover.show(relativeTo: NSRect(x: 15, y: 20, width: 24, height: 22), of: anchor, preferredEdge: .maxY)
+        defer { popover.close() }
+        try await capture("menu-bar-inbox", window: try XCTUnwrap(popover.contentViewController?.view.window))
+    }
+
+    func testConversationAndThreadWindowsKeepTheirDestinationsAndShareMatchingDrafts() async throws {
+        let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let store = ChatStore(attachments: AttachmentStore(cacheRoot: temporary.appending(path: "cache"),
+                                                          supportRoot: temporary.appending(path: "support")))
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: session)
+        var snapshot = try PresentationFixture.snapshot()
+        snapshot.inbox?.items.removeAll { $0.kind != .direct }
+        snapshot.history["software"] = try PresentationFixture.decode([PresentationFixture.post(
+            "supportroot", "sam", "Software support", 1, in: "software"
+        )])
+        store.apply(snapshot, client: client)
+        store.setDraftText("Main channel draft", in: "software")
+        store.setDraftText("Original reply", in: "software:supportroot")
+
+        var windows: [NSWindow] = []
+        func host<V: View>(_ view: V) -> NSWindow {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.isReleasedWhenClosed = false
+            window.setContentSize(NSSize(width: 1250, height: 640))
+            window.orderFront(nil)
+            windows.append(window)
+            return window
+        }
+        defer { for window in windows { window.close() } }
+        let integration = WorkspaceIntegration()
+        let main = host(PrimaryWindowRouteHost(store: store, integration: integration))
+        let channel = host(WorkspaceSecondaryView(store: store, route: .channel("software")))
+        let dm = host(WorkspaceSecondaryView(store: store, route: .channel("dm")))
+        let earlierReply = MMPost(pendingID: "reply", channelID: "software", userID: "sam", message: "Existing reply",
+                                  rootID: "supportroot", createdAt: .now)
+        let thread = host(WorkspaceSecondaryView(store: store, route: .thread(containing: earlierReply)))
+        let scene = WindowRouteFixture(.thread(channelID: "software", rootID: "releasecheck"))
+        let otherThread = host(WindowRouteHost(store: store, scene: scene))
+        func composers(in window: NSWindow) -> [NSTextView] {
+            func collect(_ view: NSView) -> [NSTextView] {
+                if let editor = view as? NSTextView, editor.isEditable, !editor.isFieldEditor { return [editor] }
+                return view.subviews.flatMap { collect($0) }
+            }
+            return window.contentView.map { collect($0) } ?? []
+        }
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        }
+        try await waitFor { windows.dropFirst().allSatisfy { !composers(in: $0).isEmpty } }
+        XCTAssertEqual(store.navigation, .inbox)
+        XCTAssertTrue(composers(in: main).isEmpty)
+        integration.pendingRoute = PendingRoute(route: .thread(containing: earlierReply))
+        try await waitFor { composers(in: main).count == 2 && windows.dropFirst().allSatisfy { !composers(in: $0).isEmpty } }
+        XCTAssertNil(integration.pendingRoute, "The main window should consume the thread link after opening its inspector")
+        XCTAssertEqual(store.jumpPostID, "supportroot")
+        let channelLabel = "Message # software-support"
+        let replyLabel = "Reply in thread…"
+        XCTAssertEqual(Set(composers(in: main).compactMap { $0.accessibilityLabel() }), [channelLabel, replyLabel])
+        XCTAssertEqual(composers(in: channel).map { $0.accessibilityLabel() }, [channelLabel])
+        XCTAssertEqual(composers(in: dm).map { $0.accessibilityLabel() }, ["Message Alex Chen"])
+        // At this width a timeline with an inspector would have two editors in each window.
+        XCTAssertEqual(composers(in: thread).map { $0.accessibilityLabel() }, [replyLabel])
+        XCTAssertEqual(composers(in: otherThread).map { $0.accessibilityLabel() }, [replyLabel])
+
+        func replaceText(in window: NSWindow, with value: String) throws {
+            let editor = try XCTUnwrap(composers(in: window).first)
+            editor.insertText(value, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        }
+        XCTAssertEqual(composers(in: thread).first?.string, "Original reply")
+        XCTAssertEqual(composers(in: channel).first?.string, "Main channel draft")
+        try replaceText(in: dm, with: "Private reply")
+        try replaceText(in: thread, with: "Thread draft from pop-out")
+        try replaceText(in: otherThread, with: "Different root")
+        try replaceText(in: channel, with: "Channel draft from pop-out")
+        let expectedMain = Set(["Channel draft from pop-out", "Thread draft from pop-out"])
+        try await waitFor { Set(composers(in: main).map(\.string)) == expectedMain }
+        XCTAssertEqual(Set(composers(in: main).map(\.string)), expectedMain)
+        XCTAssertEqual(store.draftText(in: "dm"), "Private reply")
+        let replyEditor = try XCTUnwrap(composers(in: thread).first)
+        let send = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                  windowNumber: thread.windowNumber, context: nil, characters: "\r",
+                                                  charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        replyEditor.keyDown(with: send)
+        try await waitFor { store.posts.contains { $0.id == "postedreply" } }
+        let posted = try XCTUnwrap(store.posts.first { $0.id == "postedreply" })
+        XCTAssertEqual(posted.channelID, "software")
+        XCTAssertEqual(posted.rootID, "supportroot")
+        XCTAssertEqual(posted.message, "Thread draft from pop-out")
+        XCTAssertEqual(store.draftText(in: "software:supportroot"), "")
+        XCTAssertEqual(store.draftText(in: "software:releasecheck"), "Different root")
+        XCTAssertEqual(store.draftText(in: "software"), "Channel draft from pop-out")
+
+        // SwiftUI restores or retargets the scene value. A different thread in the same
+        // channel must replace its transcript and composer even without another live event.
+        store.setDraftText("Continue on the first root", in: "software:supportroot")
+        scene.route = .thread(containing: earlierReply)
+        try await waitFor { composers(in: otherThread).first?.string == "Continue on the first root" }
+        XCTAssertEqual(composers(in: otherThread).first?.string, "Continue on the first root")
+        scene.route = .inbox
+        otherThread.makeKeyAndOrderFront(nil)
+        try await waitFor { composers(in: otherThread).isEmpty }
+        let openItem = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                      windowNumber: otherThread.windowNumber, context: nil, characters: "\u{f703}",
+                                                      charactersIgnoringModifiers: "\u{f703}", isARepeat: false, keyCode: 124))
+        otherThread.sendEvent(openItem)
+        try await waitFor { scene.route == .channel("direct") }
+        XCTAssertEqual(scene.route, .channel("direct"), "Navigation inside the pop-out must update the scene value")
+        XCTAssertEqual(store.selectedID, "software")
+        XCTAssertEqual(store.navigation, .channel("software"))
+
+        integration.pendingRoute = PendingRoute(route: .channel("dm"))
+        try await waitFor { composers(in: main).map { $0.accessibilityLabel() } == ["Message Alex Chen"] }
+        XCTAssertNil(integration.pendingRoute)
+        XCTAssertEqual(store.navigation, .channel("dm"))
+        XCTAssertEqual(composers(in: main).first?.string, "Private reply")
+        XCTAssertEqual(composers(in: dm).first?.string, "Private reply")
+        XCTAssertEqual(composers(in: thread).first?.string, "Continue on the first root")
+        XCTAssertEqual(scene.route, .channel("direct"))
+    }
+
+    func testJumpOperatorsAndMarkdownBlocks() {
+        let query = JumpQuery("from:@alex has:pdf in:#tracking beam alignment before:2026-09-30")
+        XCTAssertEqual(query.serverTerms, "beam alignment in:tracking from:alex before:2026-09-30")
+        XCTAssertEqual(query.fileTerms, "beam alignment in:tracking from:alex before:2026-09-30 ext:pdf")
+        XCTAssertNotNil(query.dateLimit)
+        XCTAssertTrue(JumpQuery("> files").commandsOnly)
+        XCTAssertEqual(ChannelMarkdown.blocks("# Title\n> prior\n- test\n~~~swift\nprint(42)\n~~~"),
+                       [.heading(1, "Title"), .quote("prior"), .paragraph("•  test"), .code("print(42)")])
+    }
+
+    func testComposerReturnAndShiftReturn() async throws {
+        let store = ChatStore()
+        var draft = "First line"
+        var sent: [String] = []
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        let composer = ChannelComposer(store: store, key: "tracking", channelID: "tracking", rootID: nil,
+                                       placeholder: "Message", text: binding, isSending: false, send: { sent.append(draft) })
+        let controller = NSHostingController(rootView: composer.frame(width: 500))
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func findEditor(_ view: NSView) -> NSTextView? {
+            if let editor = view as? NSTextView { return editor }
+            for subview in view.subviews { if let editor = findEditor(subview) { return editor } }
+            return nil
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let editor = try XCTUnwrap(findEditor(controller.view))
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        editor.setSelectedRange(NSRange(location: (draft as NSString).length, length: 0))
+        func key(_ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        }
+        editor.keyDown(with: try key(.shift))
+        XCTAssertTrue(draft.last?.isNewline == true)
+        XCTAssertTrue(sent.isEmpty)
+        editor.insertText("Second line", replacementRange: editor.selectedRange())
+        editor.keyDown(with: try key([]))
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(sent, [draft])
+        XCTAssertTrue(draft.hasSuffix("Second line"))
+    }
+
+    private func capture(_ name: String, window: NSWindow) async throws {
+        // Give the hosted navigation, inspector and async thumbnail jobs a drawing cycle.
+        try await Task.sleep(for: .milliseconds(650))
+        let view = try XCTUnwrap(window.contentView?.superview)
+        view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let bitmap: NSBitmapImageRep
+        if let own = try? await SCShareableContent.currentProcess.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) {
+            let filter = SCContentFilter(desktopIndependentWindow: own)
+            let config = SCScreenshotConfiguration()
+            config.showsCursor = false
+            config.ignoreShadows = true
+            if let capture = try? await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config), let image = capture.sdrImage {
+                bitmap = NSBitmapImageRep(cgImage: image)
+            } else {
+                bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+            }
+        } else {
+            bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+        }
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(png.count, 15000)
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = name + ".png"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        if let dir = ProcessInfo.processInfo.environment["MFLOW_CAPTURE_DIRECTORY"] {
+            let directory = URL(fileURLWithPath: dir, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try png.write(to: directory.appending(path: name + ".png"), options: .atomic)
+        }
+    }
+
+    private static func writeMap(_ url: URL) throws {
+        let size = 320
+        let cg = try XCTUnwrap(CGContext(data: nil, width: size, height: 160, bitsPerComponent: 8, bytesPerRow: size * 4,
+                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        for x in 0..<40 {
+            for y in 0..<20 {
+                let response = (sin(Double(x) * 0.32) * cos(Double(y) * 0.22) + 1) / 2
+                cg.setFillColor(CGColor(red: 0.12 + response * 0.52, green: 0.16 + response * 0.63, blue: 0.49, alpha: 1))
+                cg.fill(CGRect(x: 8 * x, y: 8 * y, width: 8, height: 8))
+            }
+        }
+        let image = NSBitmapImageRep(cgImage: try XCTUnwrap(cg.makeImage()))
+        try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: url)
+    }
+
+    private static func writeReport(_ url: URL, pages: Int) throws {
+        var bounds = CGRect(x: 0, y: 0, width: 640, height: 320)
+        let pdf = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &bounds, nil))
+        func text(_ string: String, x: Double, y: Double, size: Double) {
+            let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.black]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attributes))
+            pdf.textPosition = CGPoint(x: x, y: y)
+            CTLineDraw(line, pdf)
+        }
+        for page in 1...pages {
+            pdf.beginPDFPage(nil)
+            pdf.setFillColor(CGColor(gray: 1, alpha: 1)); pdf.fill(bounds)
+            text(pages == 1 ? "Track residuals after alignment" : "Tracking performance · Run 3", x: 48, y: 275, size: 21)
+            text("SIMULATION    ·    BARREL REGION    ·    L = 140 fb⁻¹", x: 48, y: 251, size: 11)
+            pdf.setStrokeColor(CGColor(gray: 0.78, alpha: 1)); pdf.setLineWidth(0.75)
+            for row in 0...3 {
+                let y = 55 + CGFloat(row * 50)
+                pdf.move(to: CGPoint(x: 52, y: y)); pdf.addLine(to: CGPoint(x: 594, y: y)); pdf.strokePath()
+            }
+            let colors = [CGColor(red: 0.12, green: 0.38, blue: 0.77, alpha: 1),
+                          CGColor(red: 0.85, green: 0.24, blue: 0.18, alpha: 1)]
+            for (index, color) in colors.enumerated() {
+                pdf.setStrokeColor(color); pdf.setLineWidth(2)
+                for x in 0...100 {
+                    let z = (Double(x - 50 - index * 4)) / Double(13 + index * 3 + page)
+                    let point = CGPoint(x: 52 + Double(x) * 5.42, y: 56 + exp(-z*z/2) * Double(151 - index * 25))
+                    if x == 0 { pdf.move(to: point) } else { pdf.addLine(to: point) }
+                }
+                pdf.strokePath()
+            }
+            text("Residual [µm]", x: 280, y: 24, size: 12)
+            text("\(page) / \(pages)", x: 570, y: 16, size: 9)
+            pdf.endPDFPage()
+        }
+        pdf.closePDF()
+    }
+}
+
+@MainActor @Observable
+private final class WindowRouteFixture {
+    var route: JumpRoute?
+    init(_ route: JumpRoute) { self.route = route }
+}
+
+private struct PrimaryWindowRouteHost: View {
+    let store: ChatStore
+    @Bindable var integration: WorkspaceIntegration
+    var body: some View { ConversationView(store: store, requestedRoute: $integration.pendingRoute) }
+}
+
+/// Mirror the value-backed WindowGroup so SwiftUI invalidates the host on a scene change.
+private struct WindowRouteHost: View {
+    let store: ChatStore
+    @Bindable var scene: WindowRouteFixture
+    var body: some View {
+        WorkspaceSecondaryView(store: store, route: scene.route ?? .inbox, windowRoute: $scene.route)
+    }
+}
+
+private enum PresentationFixture {
+    static func decode<T: Decodable>(_ value: Any) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return try decoder.decode(T.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+    static let base = 1_797_000_000_000
+    static func person(_ id: String, _ name: String) -> [String: Any] { ["id": id, "username": id, "nickname": name] }
+    static func channel(_ id: String, _ name: String, type: String = "O") -> [String: Any] {
+        ["id": id, "team_id": type == "D" ? "" : "physics", "name": id, "display_name": name, "type": type,
+         "last_post_at": base, "total_msg_count": 64, "header": id == "tracking" ? "Detector alignment and tracking performance" : ""]
+    }
+    static func file(_ id: String, _ name: String) -> [String: Any] {
+        let ext = (name as NSString).pathExtension
+        return ["id": id, "name": name, "size": 4000, "mime_type": ext == "pdf" ? "application/pdf" : ext == "png" ? "image/png" : "text/csv", "extension": ext]
+    }
+    static func post(_ id: String, _ who: String, _ text: String, _ minute: Int, in room: String = "tracking",
+                     root: String = "", files: [[String: Any]] = [], replies: Int = 0) -> [String: Any] {
+        ["id": id, "channel_id": room, "user_id": who, "message": text, "create_at": base + minute * 60_000,
+         "root_id": root, "reply_count": replies, "file_ids": files.compactMap { $0["id"] },
+         "metadata": ["files": files, "reactions": id == "handbook" ? [["user_id": "sam", "emoji_name": "+1"]] : []]]
+    }
+    static var history: [[String: Any]] {
+        [post("check", "lina", "The overnight alignment jobs have finished. Do we have the latest validation?", 0),
+         post("handbook", "alex", "The barrel residuals look consistent across runs. Here is the comparison after the alignment update.", 6,
+              files: [file("plot", "track-residual.pdf")], replies: 2),
+         post("ready", "sam", "Great. I’ll include this plot in the performance summary.", 8),
+         post("deck", "lina", "Updated slides for Friday’s tracking meeting.", 10, files: [file("slides", "tracking-review.pdf")])]
+    }
+    static var replies: [[String: Any]] {
+        [post("replyone", "lina", "Does the blue curve include the latest constants?", 11, root: "handbook"),
+         post("replytwo", "alex", "Yes, both fits use the constants from the same overnight run.", 15, root: "handbook")]
+    }
+    static func page(_ array: [[String: Any]]) -> [String: Any] {
+        ["order": array.compactMap { $0["id"] }, "posts": Dictionary(uniqueKeysWithValues: array.map { ($0["id"] as! String, $0) })]
+    }
+    static func snapshot() throws -> WorkspaceSnapshot {
+        let people: [MMUser] = try decode([person("sam", "Sam Martin"), person("lina", "Lina Rossi"), person("alex", "Alex Chen")])
+        let users = Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0) })
+        let channels: [MMChannel] = try decode([channel("tracking", "tracking-performance"), channel("alignment", "alignment"),
+                                                channel("direct", "Lina Rossi", type: "D"), channel("dm", "Alex Chen", type: "D"),
+                                                channel("software", "software-support"), channel("general", "general")])
+        let thread: [MMPost] = try decode(replies)
+        let history: [MMPost] = try decode(Self.history)
+        let direct: [MMPost] = try decode([post("directone", "lina", "Are you joining the tracking review this afternoon?", 2, in: "direct"),
+                                            post("directtwo", "lina", "I added the alignment update to the agenda.", 3, in: "direct")])
+        let alignment: [MMPost] = try decode([
+            post("maps", "alex", "Barrel occupancy and beam-spot stability during the fill.", 7, in: "alignment",
+                 files: [file("occupancy", "barrel-occupancy.png"), file("beam", "beam-spot.pdf"), file("residuals", "alignment-runs.csv")]),
+            post("shift", "lina", "The alignment working group review is ready.", 5, in: "alignment",
+                 files: [file("review", "alignment-review.pdf")])
+        ])
+        var inbox = InboxSnapshot()
+        inbox.userID = "sam"; inbox.authors = users
+        inbox.items = [InboxItem(channel: channels[2], kind: .direct, posts: direct, root: nil, omittedCount: 0),
+                       InboxItem(channel: channels[0], kind: .following, posts: [history[1]], root: nil, omittedCount: 0),
+                       InboxItem(channel: channels[0], kind: .thread, posts: thread, root: history[1], omittedCount: 0)]
+        inbox.skim = [channels[1], channels[4]]
+        for channel in channels {
+            let followed = channel.id == "tracking" || channel.id == "alignment"
+            let membership: MMMembership = try decode(["channel_id": channel.id, "last_viewed_at": base + 300_000, "msg_count": 62,
+                                                       "mention_count": 0, "notify_props": ["desktop": followed ? "all" : "mention"]])
+            inbox.memberships[channel.id] = membership
+        }
+        return WorkspaceSnapshot(user: people[0], channels: channels, users: users,
+                                 history: ["tracking": history, "direct": direct, "alignment": alignment], inbox: inbox)
+    }
+}
+
+private final class PresentationProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, url.host == "workspace.invalid" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return
+        }
+        let payload: Any
+        switch url.path {
+        case "/api/v4/posts/handbook/thread":
+            payload = PresentationFixture.page([PresentationFixture.history[1]] + PresentationFixture.replies)
+        case "/api/v4/posts" where request.httpMethod == "POST":
+            guard let stream = request.httpBody.map(InputStream.init(data:)) ?? request.httpBodyStream else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse)); return
+            }
+            stream.open()
+            defer { stream.close() }
+            guard let fields = try? JSONSerialization.jsonObject(with: stream) as? [String: Any],
+                  let channel = fields["channel_id"] as? String, let text = fields["message"] as? String else {
+                client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse)); return
+            }
+            payload = PresentationFixture.post("postedreply", "sam", text, 5, in: channel, root: fields["root_id"] as? String ?? "")
+        case "/api/v4/posts/supportroot/thread", "/api/v4/posts/releasecheck/thread":
+            let root = url.deletingLastPathComponent().lastPathComponent
+            payload = PresentationFixture.page([PresentationFixture.post(root, "sam", root, 1, in: "software")])
+        case "/api/v4/channels/software/posts":
+            payload = PresentationFixture.page([PresentationFixture.post("supportroot", "sam", "Software support", 1, in: "software")])
+        case "/api/v4/channels/direct/posts":
+            payload = PresentationFixture.page([PresentationFixture.post("privatehello", "lina", "Hello", 2, in: "direct")])
+        case "/api/v4/channels/dm/posts":
+            payload = PresentationFixture.page([PresentationFixture.post("dmhello", "alex", "Hello", 1, in: "dm")])
+        case "/api/v4/channels/software/stats": payload = ["member_count": 4]
+        case "/api/v4/files/search": payload = ["order": [], "file_infos": [:]] as [String: Any]
+        case "/api/v4/channels/tracking/stats": payload = ["member_count": 86]
+        case "/api/v4/users/sam/preferences": payload = []
+        default:
+            XCTFail("Unexpected presentation request \(request.httpMethod ?? "") \(url.path)")
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable)); return
+        }
+        do {
+            let bytes = try JSONSerialization.data(withJSONObject: payload)
+            let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: bytes)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+}

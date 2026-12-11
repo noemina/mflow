@@ -97,6 +97,163 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertTrue(store.canLoadOlder)
     }
 
+    @MainActor
+    func testOfflineReplySurvivesRelaunchAndDeliversOnce() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root.appending(path: "workspace"))
+        func newStore() -> ChatStore {
+            ChatStore(disk: disk, attachments: AttachmentStore(cacheRoot: root.appending(path: "cache"),
+                                                               supportRoot: root.appending(path: "attachments")))
+        }
+        let me = ["id": "me", "username": "sam"]
+        let received = post("confirmed", by: "me", text: "Queued reply", time: 3)
+        let connection = try client(steps: [
+            Step("GET", "users/me", me),
+            Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("POST", "posts", [:], networkError: .notConnectedToInternet),
+            Step("GET", "users/me/channels", [group("c1", time: 2)]),
+            Step("POST", "posts", received, status: 201)
+        ])
+        let first = newStore()
+        try await first.connect(connection)
+        await first.reloadChannels()
+        first.draft = "Still editing"
+        _ = try await first.submit(text: "Queued reply", channelID: "c1", rootID: "thread", key: nil, id: "stable")
+        let saved = try XCTUnwrap(disk.load("me"))
+        XCTAssertEqual(saved.drafts["c1"]?.text, "Still editing")
+        XCTAssertEqual(saved.outbox.first?.rootID, "thread")
+        XCTAssertEqual(saved.outbox.first?.id, "stable")
+        let relaunched = newStore()
+        relaunched.apply(saved, client: connection)
+        XCTAssertTrue(relaunched.isOffline)
+        XCTAssertEqual(relaunched.queuedCount, 1)
+        await relaunched.reloadChannels()
+        XCTAssertFalse(relaunched.isOffline)
+        await relaunched.retryQueued("stable")
+        XCTAssertEqual(relaunched.queuedCount, 0)
+        try relaunched.saveNow()
+        XCTAssertEqual(try disk.load("me")?.outbox.count, 0)
+        XCTAssertEqual(relaunched.cachedPosts(in: "c1").map(\.id), ["confirmed"])
+        XCTAssertThrowsError(try disk.load("../other"))
+        try disk.remove("me")
+        XCTAssertNil(try disk.load("me"))
+    }
+
+    @MainActor
+    func testWebSocketPostEditDeleteAndTypingUpdateWithoutPolling() async throws {
+        let store = ChatStore()
+        let peer = ["id": "peer", "username": "alex"]
+        let connection = try client(steps: [
+            Step("GET", "users/me", ["id": "me", "username": "sam"]),
+            Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("GET", "channels/c1/posts", page([post("prior", by: "peer", text: "First", time: 1)])),
+            Step("POST", "users/ids", [peer])
+        ])
+        try await store.connect(connection)
+        await store.refresh()
+        func event(_ name: String, _ values: [String: String]) throws -> MMLiveEvent {
+            let packet: [String: Any] = ["event": name, "data": values, "broadcast": ["channel_id": "c1"]]
+            return try JSONDecoder().decode(MMLiveEvent.self, from: JSONSerialization.data(withJSONObject: packet))
+        }
+        func deliver(_ type: String, _ message: String) throws {
+            let json = try JSONSerialization.data(withJSONObject: post("live", by: "peer", text: message, time: 2))
+            store.receive(try event(type, ["post": String(decoding: json, as: UTF8.self)]))
+        }
+        try deliver("posted", "From another client")
+        XCTAssertEqual(store.posts.last?.message, "From another client")
+        try deliver("post_edited", "Edited live")
+        XCTAssertEqual(store.posts.map(\.message), ["First", "Edited live"])
+        store.receive(try event("typing", ["user_id": "peer"]))
+        XCTAssertEqual(store.typingUsers(in: "c1"), ["alex"])
+        XCTAssertEqual(store.typingUsers(in: "another"), [])
+        try deliver("post_deleted", "Edited live")
+        XCTAssertEqual(store.posts.map(\.id), ["prior"])
+        XCTAssertEqual(store.revision(in: "c1"), 3)
+    }
+
+    @MainActor
+    func testExpiryPreservesUnsentWorkForSameAccountAndSignOutDiscardsIt() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root.appending(path: "workspaces"))
+        let store = ChatStore(disk: disk, attachments: AttachmentStore(cacheRoot: root.appending(path: "cache"), supportRoot: root.appending(path: "files")),
+                              keychain: SessionKeychain(service: "com.paulgessinger.MFlow.tests." + UUID().uuidString))
+        let me = ["id": "sam", "username": "sam"]
+        let connection = try client(steps: [
+            Step("GET", "users/me", me),
+            Step("GET", "users/sam/channels", [group("c1", time: 1)]),
+            Step("GET", "channels/c1/posts", ["message": "Expired"], status: 401),
+            Step("GET", "users/me", me),
+            Step("POST", "users/logout", [:])
+        ])
+        try await store.connect(connection)
+        await store.reloadChannels()
+        store.setDraftText("Channel draft", in: "c1")
+        store.setDraftText("Thread draft", in: "c1:root")
+        XCTAssertEqual(store.unsentSummary, "2 drafts")
+        await store.reloadPosts()
+        XCTAssertNil(store.user)
+        XCTAssertEqual(try disk.load("sam")?.drafts.count, 2)
+        XCTAssertNil(try disk.load("anotheruser"))
+        try await store.connect(connection)
+        XCTAssertEqual(store.draftText(in: "c1:root"), "Thread draft")
+        await store.signOut()
+        XCTAssertNil(try disk.load("sam"))
+        XCTAssertNil(store.unsentSummary)
+    }
+
+    @MainActor
+    func testSignedHostReadsUpdatesAndClearsItsKeychainEntry() async throws {
+        let keychain = SessionKeychain(service: "com.paulgessinger.MFlow.tests." + UUID().uuidString)
+        addTeardownBlock { try await keychain.clear() }
+        let initial = try await keychain.read()
+        XCTAssertNil(initial)
+        try await keychain.save(.init(account: "fixture", token: "first"))
+        try await keychain.save(.init(account: "fixture", token: "updated"))
+        let stored = try await keychain.read()
+        XCTAssertEqual(stored?.token, "updated")
+        try await keychain.clear()
+        let cleared = try await keychain.read()
+        XCTAssertNil(cleared)
+    }
+
+    func testTransferDestinationAcceptsChannelSlugsAndExplicitIDs() {
+        let target = TransferDestination(id: "c1", name: "Tracking Performance", team: "CERN", latestThread: nil,
+                                         latestThreadTitle: nil, slug: "tracking-performance")
+        XCTAssertTrue(target.matches("#tracking-performance"))
+        XCTAssertTrue(target.matches("tracking performance"))
+        XCTAssertTrue(target.matches("c1"))
+        XCTAssertFalse(target.matches("c10"))
+    }
+
+    func testShareGroupRetainsOriginalFilenameAndReturnsDeliveryReceipt() throws {
+        // A unique sibling keeps these test jobs outside the running app’s intake directory.
+        let scratch = try TransferMailbox.root.deletingLastPathComponent().appending(path: "MFlowTest-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let source = scratch.appending(path: "Z+jets.txt")
+        let bytes = Data("Fixture payload".utf8)
+        try bytes.write(to: source)
+        let channel = TransferDestination(id: "c1", name: "Tracking", team: "CERN", latestThread: "root", latestThreadTitle: "Fit")
+        let directory = TransferDirectory(accountID: "fixture", unread: 1, destinations: [channel])
+        let id = try TransferMailbox.submit(files: [source], directory: directory, channel: channel, thread: "root", message: "Plot", in: scratch)
+        let folder = try TransferMailbox.jobFolder(id, in: scratch)
+        let request = folder.appending(path: "request.json")
+        let job = try JSONDecoder().decode(TransferJob.self, from: Data(contentsOf: request))
+        XCTAssertEqual(job.accountID, "fixture")
+        XCTAssertEqual(job.thread, "root")
+        let files = try TransferMailbox.attachments(for: job, in: scratch)
+        let staged = try XCTUnwrap(files.first)
+        XCTAssertEqual(staged.lastPathComponent, "Z+jets.txt")
+        XCTAssertEqual(try Data(contentsOf: staged), bytes)
+        try TransferMailbox.finish(job, receipt: .init(success: true, message: "Queued for delivery"), in: scratch)
+        let receipt = try JSONDecoder().decode(TransferReceipt.self, from: Data(contentsOf: folder.appending(path: "result.json")))
+        XCTAssertTrue(receipt.success)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+    }
+
     private func group(_ id: String, time: Int) -> [String: Any] {
         ["id": id, "team_id": "", "name": id, "display_name": id, "type": "G", "last_post_at": time]
     }
@@ -116,8 +273,10 @@ private struct Step: Sendable {
     let path: String
     let body: Data
     let status: Int
+    let networkError: URLError.Code?
 
-    init(_ method: String, _ path: String, _ json: Any, status: Int = 200) throws {
+    init(_ method: String, _ path: String, _ json: Any, status: Int = 200, networkError: URLError.Code? = nil) throws {
+        self.networkError = networkError
         self.method = method
         self.path = "/api/v4/" + path
         self.body = try JSONSerialization.data(withJSONObject: json)
@@ -144,6 +303,7 @@ private final class ChatFixture: URLProtocol {
         }
         XCTAssertEqual(request.httpMethod, step.method)
         XCTAssertEqual(url.path, step.path)
+        if let error = step.networkError { client?.urlProtocol(self, didFailWithError: URLError(error)); return }
         let response = HTTPURLResponse(url: url, statusCode: step.status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: step.body)

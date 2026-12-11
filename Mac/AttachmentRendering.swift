@@ -1,0 +1,104 @@
+import AppKit
+import ImageIO
+import MFlowCore
+import PDFKit
+import UniformTypeIdentifiers
+
+struct AttachmentInfo: Codable, Hashable, Sendable {
+    var pageCount: Int?
+    var width: Double?
+    var height: Double?
+    var isImage = false
+    var isLocked = false
+    var textPages: [String] = []
+    var isPlot: Bool { isImage || pageCount == 1 }
+    var aspect: Double { max(1, width ?? 4) / max(1, height ?? 3) }
+    var text: String { textPages.joined(separator: "\n") }
+}
+
+actor AttachmentRenderer {
+    static let shared = AttachmentRenderer()
+    private let rasters = NSCache<NSString, CGImage>()
+
+    init() { rasters.totalCostLimit = 96 * 1024 * 1024 }
+
+    func inspect(_ url: URL, pdf: Bool) -> AttachmentInfo {
+        if pdf {
+            guard let document = PDFDocument(url: url) else { return AttachmentInfo() }
+            guard !document.isLocked else { return AttachmentInfo(isLocked: true) }
+            guard let page = document.page(at: 0)?.pageRef else { return AttachmentInfo() }
+            let size = Self.displaySize(of: page)
+            return AttachmentInfo(pageCount: document.pageCount, width: size.width, height: size.height)
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Double,
+              let height = properties[kCGImagePropertyPixelHeight] as? Double else { return AttachmentInfo() }
+        let swap = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+        return AttachmentInfo(width: swap ? height : width, height: swap ? width : height, isImage: true)
+    }
+
+    static func extractText(_ url: URL) async -> [String] {
+        await Task.detached(priority: .utility) {
+            guard let document = PDFDocument(url: url), !document.isLocked else { return [] }
+            return (0..<document.pageCount).map { document.page(at: $0)?.string ?? "" }
+        }.value
+    }
+
+    private static func displaySize(of page: CGPDFPage) -> CGSize {
+        let box = page.getBoxRect(.cropBox).intersection(page.getBoxRect(.mediaBox))
+        let swap = abs(page.rotationAngle) % 180 == 90
+        return swap ? CGSize(width: box.height, height: box.width) : box.size
+    }
+
+    /// Width is expressed in backing pixels; cap the longest side for unusually tall plots.
+    func image(_ url: URL, pdf: Bool, page index: Int = 0, pixelWidth: Int) -> CGImage? {
+        let width = min(4096, max(16, ((pixelWidth + 15) / 16) * 16))
+        let key = "\(url.path)|\(index)|\(width)" as NSString
+        if let hit = rasters.object(forKey: key) { return hit }
+        let image: CGImage?
+        if pdf {
+            guard let doc = PDFDocument(url: url), !doc.isLocked, let page = doc.page(at: index)?.pageRef else { return nil }
+            let natural = Self.displaySize(of: page)
+            guard natural.width.isFinite, natural.height.isFinite, natural.width > 0, natural.height > 0 else { return nil }
+            let factor = min(Double(width) / natural.width, 4096 / natural.height)
+            let w = max(1, Int((natural.width * factor).rounded()))
+            let h = max(1, Int((natural.height * factor).rounded()))
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+            let rect = CGRect(x: 0, y: 0, width: w, height: h)
+            ctx.setFillColor(gray: 1, alpha: 1)
+            ctx.fill(rect)
+            ctx.setAllowsAntialiasing(true)
+            ctx.interpolationQuality = .high
+            // CGPDFPage's fitting transform does not magnify small page boxes.
+            // Rotate and translate in page points, then scale points to backing pixels.
+            ctx.scaleBy(x: CGFloat(w) / natural.width, y: CGFloat(h) / natural.height)
+            ctx.concatenate(page.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: natural),
+                                                     rotate: 0, preserveAspectRatio: true))
+            ctx.clip(to: page.getBoxRect(.cropBox))
+            ctx.drawPDFPage(page)
+            image = ctx.makeImage()
+        } else {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let info = inspect(url, pdf: false)
+            let longest = min(4096.0, ceil(Double(width) * max(1, 1 / info.aspect)))
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                              kCGImageSourceCreateThumbnailWithTransform: true,
+                                              kCGImageSourceShouldCacheImmediately: true,
+                                              kCGImageSourceThumbnailMaxPixelSize: Int(longest)]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+        if let image { rasters.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
+        return image
+    }
+
+    func png(_ url: URL, pdf: Bool, pixelWidth: Int = 2048) -> Data? {
+        guard let cg = image(url, pdf: pdf, pixelWidth: pixelWidth) else { return nil }
+        let bytes = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cg, nil)
+        return CGImageDestinationFinalize(dest) ? (bytes as Data) : nil
+    }
+}

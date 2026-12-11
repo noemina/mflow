@@ -19,7 +19,7 @@ public final class MattermostClient: Sendable {
 
     private let api: URL
     private let token: String
-    private let session: URLSession
+    let session: URLSession
 
     public convenience init(server: URL, token: String) throws {
         try self.init(server: server, token: token, configuration: .ephemeral)
@@ -141,15 +141,21 @@ public final class MattermostClient: Sendable {
         return MMPostPage(posts: posts, hasOlder: hasOlder)
     }
 
-    public func send(_ message: String, in channelID: String, pendingPostID: String? = nil) async throws -> MMPost {
-        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    public func send(_ message: String, in channelID: String, pendingPostID: String? = nil,
+                     rootID: String? = nil, fileIDs: [String] = []) async throws -> MMPost {
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !fileIDs.isEmpty else {
             throw MattermostError.emptyMessage
         }
-        let fields = [
-            "channel_id": channelID,
-            "message": message,
-            "pending_post_id": pendingPostID ?? UUID().uuidString
-        ]
+        struct Payload: Encodable {
+            let channel_id: String
+            let message: String
+            let pending_post_id: String
+            let root_id: String?
+            let file_ids: [String]?
+        }
+        let fields = Payload(channel_id: channelID, message: message,
+                             pending_post_id: pendingPostID ?? UUID().uuidString, root_id: rootID,
+                             file_ids: fileIDs.isEmpty ? nil : fileIDs)
         let data = try await request(["posts"], method: "POST", body: JSONEncoder().encode(fields))
         return try decode(MMPost.self, from: data)
     }
@@ -158,12 +164,12 @@ public final class MattermostClient: Sendable {
         _ = try await request(["users", "logout"], method: "POST")
     }
 
-    private func get<T: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> T {
+    func get<T: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> T {
         let data = try await request(path, query: query)
         return try decode(T.self, from: data)
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         do {
@@ -173,33 +179,59 @@ public final class MattermostClient: Sendable {
         }
     }
 
-    private func request(
-        _ path: [String], query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil
-    ) async throws -> Data {
+    func authenticatedRequest(_ path: [String], query: [URLQueryItem] = [],
+                              method: String = "GET") throws -> URLRequest {
         var url = api
-        for part in path {
-            guard !part.isEmpty, part.utf8.allSatisfy({
-                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
-            }) else { throw MattermostError.invalidIdentifier }
+        for (index, part) in path.enumerated() {
+            let alphanumeric = !part.isEmpty && part.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+            }
+            let isRoute = (index == path.count - 1 && (
+                (part == "notify_props" && path.contains("members")) ||
+                (part == "set_unread" && path.contains("posts")) ||
+                (part == "channel_members" && path.first == "users")
+            )) || (part == "set_unread" && index == 6 && path.count == 8 && path[4] == "threads")
+            let isReaction = index == 5 && path.count == 6 && path[0] == "users"
+                && path[2] == "posts" && path[4] == "reactions" && !part.isEmpty
+                && part.utf8.allSatisfy { byte in
+                    (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                    || [43, 45, 95].contains(byte)
+                }
+            guard alphanumeric || isRoute || isReaction else { throw MattermostError.invalidIdentifier }
             url.append(component: part, directoryHint: .notDirectory)
         }
-        if !query.isEmpty { url.append(queryItems: query) }
-
+        if !query.isEmpty {
+            guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw MattermostError.invalidServer }
+            components.queryItems = query
+            // Go's query parser decodes literal plus signs as spaces (e.g. a filename "Z+jets.pdf").
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            guard let encoded = components.url else { throw MattermostError.invalidServer }
+            url = encoded
+        }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    func validate(_ response: URLResponse, data: Data? = nil) throws {
+        guard let http = response as? HTTPURLResponse else { throw MattermostError.invalidResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            struct ErrorResponse: Decodable { let message: String }
+            let error = data.flatMap { try? JSONDecoder().decode(ErrorResponse.self, from: $0) }
+            throw MattermostError.http(status: http.statusCode, message: error?.message)
+        }
+    }
+
+    func request(_ path: [String], query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil) async throws -> Data {
+        var request = try authenticatedRequest(path, query: query, method: method)
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw MattermostError.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            struct ErrorResponse: Decodable { let message: String }
-            let error = try? JSONDecoder().decode(ErrorResponse.self, from: data)
-            throw MattermostError.http(status: http.statusCode, message: error?.message)
-        }
+        try validate(response, data: data)
         return data
     }
 }

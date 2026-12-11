@@ -1,31 +1,104 @@
 import AppKit
+import CoreSpotlight
 import SwiftUI
 
 @main
 @MainActor
 struct MFlowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var store = ChatStore()
+    @State private var store = ChatStore(disk: WorkspaceDisk())
+    @State private var integration = WorkspaceIntegration.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        Window("MFlow", id: "inbox") {
-            Group {
-                if store.user == nil {
-                    SignInView(store: store)
-                } else {
-                    ConversationView(store: store)
+        workspaceWindows
+            .commands {
+                CommandGroup(after: .newItem) {
+                    Button("New Direct Message") {
+                        openWindow(id: "inbox")
+                        NotificationCenter.default.post(name: .mflowCompose, object: nil)
+                    }.keyboardShortcut("n")
+                    Button("New Conversation Window…") {
+                        openWindow(id: "conversation")
+                    }
+                    .keyboardShortcut("n", modifiers: [.command, .option])
+                    .disabled(store.user == nil)
                 }
             }
-            .frame(minWidth: 660, minHeight: 440)
-            .task(id: store.user?.id) { await store.watchChannels() }
-            .task(id: store.selectedID) { await store.watchConversation() }
+        Settings { InboxSettingsView(store: store.inbox) }
+    }
+
+    @SceneBuilder private var workspaceWindows: some Scene {
+        Window("MFlow", id: "inbox") {
+            WorkspaceRoot(store: store, integration: integration)
+                .modifier(WorkspaceStartup(store: store, integration: integration))
+                .onOpenURL { integration.handle($0) }
+                .onContinueUserActivity("com.apple.corespotlightitem") { activity in
+                    if let key = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String, let url = URL(string: key) {
+                        integration.handle(url)
+                    }
+                }
         }
-        .defaultSize(width: 960, height: 640)
+        .defaultSize(width: 1240, height: 790)
+        .defaultLaunchBehavior(.presented)
+        WindowGroup("Conversation", id: "conversation", for: JumpRoute.self) { route in
+            Group {
+                if store.user != nil {
+                    WorkspaceSecondaryView(store: store, route: route.wrappedValue ?? .inbox, windowRoute: route)
+                        .attachmentPreview(store.attachments)
+                } else { SignInView(store: store) }
+            }
+            .frame(minWidth: 440, minHeight: 420)
+            .modifier(WorkspaceStartup(store: store, integration: integration))
+        }
+        .defaultSize(width: 880, height: 690)
+        .defaultLaunchBehavior(.suppressed)
     }
 }
 
+private struct WorkspaceStartup: ViewModifier {
+    let store: ChatStore
+    let integration: WorkspaceIntegration
+    @Environment(\.openWindow) private var openWindow
+
+    func body(content: Content) -> some View {
+        content.onAppear {
+            guard NSClassFromString("XCTestCase") == nil, !ProcessInfo.processInfo.environment.keys.contains("XCTestConfigurationFilePath") else { return }
+            integration.openInbox = { openWindow(id: "inbox") }
+            integration.start(store: store)
+            Task { await store.start() }
+        }
+    }
+}
+
+private struct WorkspaceRoot: View {
+    let store: ChatStore
+    @Bindable var integration: WorkspaceIntegration
+
+    var body: some View {
+        Group {
+            if store.user == nil { SignInView(store: store) }
+            else { ConversationView(store: store, requestedRoute: $integration.pendingRoute) }
+        }
+        .frame(minWidth: 720, minHeight: 480)
+        .attachmentPreview(store.attachments)
+        .task(id: store.selectedID) { if store.selectedID != nil { await store.reloadPosts() } }
+        .sheet(isPresented: Binding(get: { integration.showShare && store.user != nil },
+                                    set: { integration.showShare = $0 })) {
+            DockShareSheet(store: store, integration: integration)
+        }
+    }
+}
+
+@MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationWillTerminate(_ notification: Notification) { try? WorkspaceIntegration.shared.store?.saveNow() }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let files = urls.filter(\.isFileURL)
+        if !files.isEmpty { WorkspaceIntegration.shared.presentShare(files) }
+        for url in urls where !url.isFileURL { WorkspaceIntegration.shared.handle(url) }
+    }
 }
 
 private struct SignInView: View {

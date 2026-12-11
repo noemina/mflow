@@ -1,6 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 install_dir := "/Applications"
+cli_dir := env("HOME") / ".local/bin"
 
 generate:
     xcodegen generate
@@ -23,6 +24,17 @@ install: release
     mkdir -p {{quote(install_dir / "MFlow.app")}}
     /usr/bin/rsync --archive --extended-attributes --checksum --delete-after DerivedData/Build/Products/Release/MFlow.app/ {{quote(install_dir / "MFlow.app")}}/
     @echo Installed {{quote(install_dir / "MFlow.app")}}
+
+# Link the helper from an installed copy of MFlow into your local bin directory.
+install-cli:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    helper={{quote(install_dir / "MFlow.app/Contents/Helpers/mflow")}}
+    destination={{quote(cli_dir / "mflow")}}
+    [[ -x "$helper" ]] || { echo "Run just install first." >&2; exit 1; }
+    mkdir -p {{quote(cli_dir)}}
+    if [[ -L "$destination" && "$(readlink "$destination")" == "$helper" ]]; then exit 0; fi
+    ln -s "$helper" "$destination"
 
 test: generate
     swift test
