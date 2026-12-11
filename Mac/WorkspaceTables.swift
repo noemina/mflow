@@ -19,6 +19,7 @@ private struct InboxState: Codable {
     let keptUnread: Set<String>?
     let collapsed: Bool
     let hasLoadedMemberships: Bool
+    var localThreadReads: [String: [String: Date]]?
 }
 
 extension WorkspaceDatabase {
@@ -188,7 +189,8 @@ extension WorkspaceDatabase {
             return
         }
         let state = InboxState(userID: snapshot.userID, snoozed: snapshot.snoozed, keptUnread: snapshot.keptUnread,
-                               collapsed: snapshot.collapsed, hasLoadedMemberships: snapshot.hasLoadedMemberships)
+                               collapsed: snapshot.collapsed, hasLoadedMemberships: snapshot.hasLoadedMemberships,
+                               localThreadReads: snapshot.localThreadReads)
         try saveSingleton(state, in: "inbox_state")
         try replaceKeyed(.memberships, with: snapshot.memberships)
         try replaceOrdered(.inboxItems, with: snapshot.items)
@@ -204,6 +206,7 @@ extension WorkspaceDatabase {
                                  items: ordered(.inboxItems, as: InboxItem.self), threads: keyed(.threads, as: MMFollowedThread.self),
                                  threadTeams: keyed(.threadTeams, as: String.self), authors: keyed(.inboxAuthors, as: MMUser.self),
                                  skim: ordered(.inboxSkim, as: MMChannel.self), snoozed: state.snoozed,
-                                 keptUnread: state.keptUnread, collapsed: state.collapsed, hasLoadedMemberships: state.hasLoadedMemberships)
+                                 keptUnread: state.keptUnread, collapsed: state.collapsed, hasLoadedMemberships: state.hasLoadedMemberships,
+                                 localThreadReads: state.localThreadReads)
     }
 }

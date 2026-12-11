@@ -54,12 +54,19 @@ public final class MattermostClient: Sendable {
     public func channels(for userID: String) async throws -> [MMChannel] {
         let channels: [MMChannel] = try await get(["users", userID, "channels"])
         let partnerIDs = channels.compactMap { $0.directPartnerID(for: userID) }
+        let groupIDs = channels.filter { $0.type == "G" }.map(\.id)
         async let fetchPartners = optionalNames { try await self.users(ids: partnerIDs) }
+        async let fetchGroups = optionalNames {
+            guard !groupIDs.isEmpty else { return [String: [MMUser]]() }
+            let data = try await self.request(["users", "group_channels"], method: "POST",
+                                              body: JSONEncoder().encode(groupIDs))
+            return try self.decode([String: [MMUser]].self, from: data)
+        }
         async let fetchTeams = optionalNames {
             guard channels.contains(where: { !$0.teamID.isEmpty }) else { return [String: Team]() }
             return try await self.teams(for: userID)
         }
-        let (partners, teams) = try await (fetchPartners, fetchTeams)
+        let (partners, groups, teams) = try await (fetchPartners, fetchGroups, fetchTeams)
         return channels.map { channel in
             var channel = channel
             let team = teams[channel.teamID]
@@ -67,6 +74,9 @@ public final class MattermostClient: Sendable {
             channel.teamSlug = team?.name
             if let partnerID = channel.directPartnerID(for: userID) {
                 channel.displayName = partners[partnerID]?.displayName ?? "Member \(partnerID.prefix(8))"
+            } else if let members = groups[channel.id], !members.isEmpty {
+                channel.displayName = members.map(\.displayName)
+                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending }.joined(separator: ", ")
             } else if channel.displayName.isEmpty {
                 channel.displayName = channel.name
             }
@@ -194,7 +204,8 @@ public final class MattermostClient: Sendable {
                 (part == "notify_props" && path.contains("members")) ||
                 (part == "set_unread" && path.contains("posts")) ||
                 (part == "channel_members" && path.first == "users")
-            )) || (part == "set_unread" && index == 6 && path.count == 8 && path[4] == "threads")
+            )) || (part == "group_channels" && path == ["users", "group_channels"])
+                || (part == "set_unread" && index == 6 && path.count == 8 && path[4] == "threads")
             let isReaction = index == 5 && path.count == 6 && path[0] == "users"
                 && path[2] == "posts" && path[4] == "reactions" && !part.isEmpty
                 && part.utf8.allSatisfy { byte in

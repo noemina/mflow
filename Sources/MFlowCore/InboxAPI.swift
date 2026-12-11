@@ -120,6 +120,22 @@ extension MattermostClient {
         return try decode(MMUser.self, from: data)
     }
 
+    /// A bounded window at the read marker, including top-level posts for the collapsed timeline.
+    public func unreadTimeline(userID: String, channelID: String) async throws -> [MMPost] {
+        let page: InboxPostPage = try await get(["users", userID, "channels", channelID, "posts", "unread"], query: [
+            .init(name: "limit_before", value: "1"), .init(name: "limit_after", value: String(Self.pageSize)),
+            .init(name: "collapsedThreads", value: "true"), .init(name: "skipFetchThreads", value: "true")
+        ])
+        return page.ordered.filter { $0.channelID == channelID }
+    }
+
+    public func latestTimelinePost(channelID: String) async throws -> MMPost? {
+        let page: InboxPostPage = try await get(["channels", channelID, "posts"], query: [
+            .init(name: "per_page", value: "1"), .init(name: "collapsedThreads", value: "true")
+        ])
+        return page.ordered.last { $0.channelID == channelID && $0.rootID.isEmpty }
+    }
+
     public func unreadPosts(userID: String, channelID: String, since lastViewed: Date, collapsed: Bool) async throws -> [MMPost] {
         let size = 100
         let shared = [URLQueryItem(name: "skipFetchThreads", value: "true"),
@@ -227,7 +243,7 @@ extension MattermostClient {
         _ = try await request(["users", userID, "teams", teamID, "threads", rootID, "read", timestamp], method: "PUT")
     }
 
-    public func prepareTeamRead(_ teamID: String, userID: String) async throws -> MMTeamReadPlan {
+    public func prepareTeamRead(_ teamID: String, userID: String, channelIDs allowed: Set<String>? = nil) async throws -> MMTeamReadPlan {
         let path = ["users", userID, "teams", teamID, "channels"]
         async let joined: [MMChannel] = get(path)
         async let memberships: [MMMembership] = get(path + ["members"])
@@ -235,7 +251,7 @@ extension MattermostClient {
         let (channels, members, threads) = try await (joined, memberships, followed)
 
         // Mattermost includes shared direct and group conversations in team queries.
-        let owned = channels.filter { $0.teamID == teamID && ($0.type == "O" || $0.type == "P") }
+        let owned = channels.filter { $0.teamID == teamID && ($0.type == "O" || $0.type == "P") && allowed?.contains($0.id) != false }
         let channelIDs = Set(owned.map(\.id))
         let byChannel = Dictionary(members.map { ($0.channelID, $0) }, uniquingKeysWith: { first, _ in first })
         let unread = owned.filter { channel in

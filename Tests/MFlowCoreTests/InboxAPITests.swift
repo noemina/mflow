@@ -25,6 +25,10 @@ final class InboxAPITests: XCTestCase {
         XCTAssertEqual(members.count, 201)
         let posts = try await client.unreadPosts(userID: "user", channelID: "channel", since: Date(timeIntervalSince1970: 2), collapsed: false)
         XCTAssertEqual(posts.map(\.id), ["p3", "p4", "p5"])
+        let context = try await client.unreadTimeline(userID: "user", channelID: "channel")
+        XCTAssertEqual(context.map(\.id), ["p2", "p3", "p4"])
+        let latest = try await client.latestTimelinePost(channelID: "channel")
+        XCTAssertEqual(latest?.id, "p5")
         let thread = try await client.thread("root")
         XCTAssertEqual(thread.count, 102)
         XCTAssertEqual(thread.first?.id, "root")
@@ -81,12 +85,16 @@ private final class InboxAPIFixture: URLProtocol {
             json = numbers.map { ["channel_id": "c" + String($0), "last_viewed_at": 1000, "msg_count": 0,
                                     "mention_count": 0, "notify_props": [:]] as [String: Any] }
         case "/api/v4/users/user/channels/channel/posts/unread":
-            XCTAssertEqual(query["collapsedThreads"], "false")
-            XCTAssertEqual(query["limit_after"], "100")
+            XCTAssertEqual(query["limit_after"], query["collapsedThreads"] == "true" ? String(MattermostClient.pageSize) : "100")
             json = page([post("p2", time: 2), post("p3", time: 3), post("p4", time: 4)], next: "p5")
         case "/api/v4/channels/channel/posts":
-            XCTAssertEqual(query["after"], "p4")
-            json = page([post("p4", time: 4), post("p5", time: 5)])
+            if query["per_page"] == "1" {
+                XCTAssertEqual(query["collapsedThreads"], "true")
+                json = page([post("p5", time: 5)])
+            } else {
+                XCTAssertEqual(query["after"], "p4")
+                json = page([post("p4", time: 4), post("p5", time: 5)])
+            }
         case "/api/v4/posts/root/thread":
             XCTAssertEqual(query["direction"], "down")
             if let anchor = query["fromPost"] {

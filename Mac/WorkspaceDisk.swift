@@ -1,5 +1,6 @@
 import Foundation
 import MFlowCore
+import os
 import Security
 
 struct MessageDraft: Codable, Sendable {
@@ -30,6 +31,7 @@ struct QueuedMessage: Identifiable, Codable, Sendable {
     var uploadedIDs: [String]
     var failure: String?
     var remoteFileIDs: [String] = []
+    var unreadInboxItemID: String?
 }
 
 struct WorkspaceSnapshot: Codable, Sendable {
@@ -122,6 +124,12 @@ final class WorkspaceDisk: @unchecked Sendable {
     private let queue = DispatchQueue(label: "MFlow.workspace", qos: .utility)
     private let root: URL
     private var connection: (account: String, database: WorkspaceDatabase)?
+    private struct DecodedTimeline: Sendable {
+        let account: String
+        let channel: String
+        let posts: [MMPost]
+    }
+    private let recentTimelines = OSAllocatedUnfairLock(initialState: [DecodedTimeline]())
 
     init(root: URL = URL.applicationSupportDirectory.appending(path: "MFlow/Workspaces")) { self.root = root }
 
@@ -179,10 +187,40 @@ final class WorkspaceDisk: @unchecked Sendable {
         }
     }
 
+    /// Navigation can reuse a recently decoded transcript even while another channel is saving.
+    func warmHistory(_ account: String, channelID: String) -> [MMPost]? {
+        recentTimelines.withLock { pages in
+            pages.last { $0.account == account && $0.channel == channelID }?.posts
+        }
+    }
+
+    private func remember(_ posts: [MMPost], account: String, channel: String) {
+        recentTimelines.withLock { pages in
+            pages.removeAll { $0.account == account && $0.channel == channel }
+            if pages.count == 6 { pages.removeFirst() }
+            pages.append(DecodedTimeline(account: account, channel: channel, posts: posts))
+        }
+    }
+
+    private func readHistory(_ account: String, channelID: String) throws -> [MMPost] {
+        if let posts = warmHistory(account, channelID: channelID) { return posts }
+        guard FileManager.default.fileExists(atPath: try file(account).path) else { return [] }
+        let db = try database(account)
+        let posts = try db.query("SELECT payload FROM posts WHERE channel = ? AND in_timeline = 1 ORDER BY created, id", [.text(channelID)]) {
+            try $0.decode(MMPost.self, 0)
+        }
+        remember(posts, account: account, channel: channelID)
+        return posts
+    }
+
     func history(_ account: String, channelID: String) throws -> [MMPost] {
-        try withExistingDatabase(account, default: []) { db in
-            try db.query("SELECT payload FROM posts WHERE channel = ? AND in_timeline = 1 ORDER BY created, id", [.text(channelID)]) {
-                try $0.decode(MMPost.self, 0)
+        try queue.sync { try readHistory(account, channelID: channelID) }
+    }
+
+    func loadHistory(_ account: String, channelID: String) async throws -> [MMPost] {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async(qos: .userInitiated) {
+                continuation.resume(with: Result { try self.readHistory(account, channelID: channelID) })
             }
         }
     }
@@ -204,6 +242,7 @@ final class WorkspaceDisk: @unchecked Sendable {
     func saveThread(_ posts: [MMPost], account: String, channelID: String, rootID: String) throws {
         try withDatabase(account) { db in
             try db.transaction { try db.saveThread(posts, channel: channelID, root: rootID) }
+            recentTimelines.withLock { $0.removeAll { $0.account == account && $0.channel == channelID } }
         }
     }
 
@@ -214,11 +253,15 @@ final class WorkspaceDisk: @unchecked Sendable {
                                           [.text(post.id), .text(post.channelID)]) { $0.integer(0) }
                 if !cached.isEmpty { try db.putPost(post, inTimeline: false) }
             }
+            recentTimelines.withLock { $0.removeAll { $0.account == account && $0.channel == post.channelID } }
         }
     }
 
     func deletePost(_ id: String, account: String) throws {
-        try withExistingDatabase(account, default: ()) { db in try db.execute("DELETE FROM posts WHERE id = ?", [.text(id)]) }
+        try withExistingDatabase(account, default: ()) { db in
+            try db.execute("DELETE FROM posts WHERE id = ?", [.text(id)])
+            recentTimelines.withLock { $0.removeAll { $0.account == account && $0.posts.contains { $0.id == id } } }
+        }
     }
 
     func recentThreads(_ account: String, channelID: String? = nil) throws -> [String: [TransferThread]] {
@@ -284,6 +327,7 @@ final class WorkspaceDisk: @unchecked Sendable {
                     detachedFileIDs: Set(snapshot.outbox.flatMap { $0.files.map { $0.id.uuidString } }))
                 try db.write(snapshot, changes: changes)
             }
+            recentTimelines.withLock { $0.removeAll { $0.account == snapshot.user.id } }
         }
     }
 
@@ -292,8 +336,25 @@ final class WorkspaceDisk: @unchecked Sendable {
     }
 
     private func write(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) throws {
-        let db = try database(snapshot.user.id)
-        try db.transaction { try db.write(snapshot, changes: changes) }
+        let account = snapshot.user.id
+        let db = try database(account)
+        // Sparse thread rows share the 400-post budget. Reuse the decoded models
+        // for only the timeline IDs the database kept, in their committed order.
+        let timelines = try db.transaction {
+            try db.write(snapshot, changes: changes)
+            return try changes.historyChannels.map { channel in
+                let byID = Dictionary((snapshot.history[channel] ?? []).suffix(400).map { ($0.id, $0) },
+                                      uniquingKeysWith: { _, newer in newer })
+                let ids = try db.query("SELECT id FROM posts WHERE channel = ? AND in_timeline = 1 ORDER BY created, id",
+                                       [.text(channel)]) { $0.text(0) }
+                return DecodedTimeline(account: account, channel: channel, posts: ids.compactMap { byID[$0] })
+            }
+        }
+        for timeline in timelines { remember(timeline.posts, account: account, channel: timeline.channel) }
+        if changes.channels {
+            let allowed = Set(snapshot.channels.map(\.id))
+            recentTimelines.withLock { $0.removeAll { $0.account == account && !allowed.contains($0.channel) } }
+        }
     }
 
     @MainActor func saveInBackground(_ snapshot: WorkspaceSnapshot, changes: WorkspaceChanges) async throws {
@@ -306,6 +367,7 @@ final class WorkspaceDisk: @unchecked Sendable {
         try queue.sync {
             let url = try file(account)
             if connection?.account == account { connection = nil }
+            recentTimelines.withLock { $0.removeAll { $0.account == account } }
             let paths = [url.path, url.path + "-wal", url.path + "-shm", url.path + "-journal",
                          url.deletingPathExtension().appendingPathExtension("json").path]
             for path in paths where FileManager.default.fileExists(atPath: path) {

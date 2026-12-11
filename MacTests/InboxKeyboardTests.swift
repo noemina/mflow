@@ -62,6 +62,73 @@ final class InboxKeyboardTests: XCTestCase {
     }
 
     @MainActor
+    func testConfirmedReplyAppearsBesideIncomingMessagesInSelectedInboxPane() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let me = try decoder.decode(MMUser.self, from: Data(#"{"id":"self","username":"sam"}"#.utf8))
+        let channel = try decoder.decode(MMChannel.self, from: Data(
+            #"{"id":"following","team_id":"team","name":"following","display_name":"Following","type":"O","last_post_at":9000,"total_msg_count":14}"#.utf8))
+        let store = ChatStore()
+        store.apply(WorkspaceSnapshot(user: me, channels: [channel]), client: client)
+        await store.inbox.refresh(client: client, user: me, channels: [channel])
+        store.inbox.sendReply = { text, channel, root, key, item in
+            try await store.post(text: text, channelID: channel, rootID: root, stagingKey: key, unreadInboxItemID: item)
+        }
+        defer { store.inbox.sendReply = nil }
+        let original = try XCTUnwrap(store.inbox.items.first)
+        let unread = store.inbox.totalUnread
+        let incoming = try XCTUnwrap(original.posts.first?.message)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: InboxView(store: store, open: { _ in })
+            .environment(\.accessibilityEnabled, true)))
+        window.setContentSize(.init(width: 960, height: 680))
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        func descendants(_ view: NSView) -> [NSView] {
+            guard !view.isHidden else { return [] }
+            return [view] + view.subviews.flatMap(descendants)
+        }
+        func paneShows(_ text: String) -> Bool {
+            content.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            return descendants(content).contains { view in
+                // The left list can show the incoming message even if the selected pane lost it.
+                guard view.convert(view.bounds, to: content).midX > content.bounds.width * 0.38 else { return false }
+                let value = view.accessibilityValue()
+                return value as? String == text || (value as? NSAttributedString)?.string == text || view.accessibilityLabel() == text
+            }
+        }
+        let ready = ContinuousClock.now + .seconds(3)
+        while !paneShows(incoming), ContinuousClock.now < ready { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(paneShows(incoming))
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? InboxReplyField.Field }.first)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("Received", replacementRange: editor.selectedRange())
+        press("\r", 36, in: window)
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !store.draftText(in: channel.id).isEmpty || !paneShows("Received") {
+            if ContinuousClock.now >= deadline { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(store.draftText(in: channel.id).isEmpty)
+        XCTAssertTrue(paneShows("Received"))
+        XCTAssertTrue(paneShows(incoming))
+        let selected = try XCTUnwrap(store.inbox.items.first { $0.id == original.id })
+        XCTAssertEqual(selected.sentReplies?.map(\.id), ["sent"])
+        XCTAssertEqual(selected.posts, original.posts)
+        XCTAssertEqual(store.inbox.totalUnread, unread)
+        XCTAssertNil(store.inbox.errorMessage)
+    }
+
+    @MainActor
     func testInboxReceivesTriageKeysAndHonorsTextEntry() async throws {
         _ = NSApplication.shared
         let store = ChatStore()
@@ -77,8 +144,9 @@ final class InboxKeyboardTests: XCTestCase {
         }
         store.inbox.restore(snapshot)
         var sent: (String, String)?
-        store.inbox.sendReply = { text, channel, root, key in
+        store.inbox.sendReply = { text, channel, root, key, unreadItem in
             XCTAssertEqual(key, channel)
+            XCTAssertNil(unreadItem)
             sent = (text, channel)
             return MMPost(pendingID: "queued", channelID: channel, userID: "me", message: text, rootID: root, createdAt: .now)
         }
@@ -112,6 +180,21 @@ final class InboxKeyboardTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(60))
         press("\u{f703}", 124)
         XCTAssertEqual(opened, .message(channelID: "alpha", postID: "alpha"))
+        // Clicking a field makes it first responder before the delegate reports
+        // textDidBeginEditing. The first typed triage key must reach that editor.
+        func replyField(in view: NSView) -> InboxReplyField.Field? {
+            if let field = view as? InboxReplyField.Field, !field.isHiddenOrHasHiddenAncestor { return field }
+            return view.subviews.lazy.compactMap { replyField(in: $0) }.first
+        }
+        let field = try XCTUnwrap(replyField(in: try XCTUnwrap(window.contentView)))
+        XCTAssertTrue(window.makeFirstResponder(field))
+        press("k", 40)
+        press("j", 38)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(store.draftText(in: "alpha"), "kj")
+        store.setDraftText("", in: "alpha")
+        press("\u{1b}", 53)
+        try await Task.sleep(for: .milliseconds(60))
         press("r", 15)
         try await Task.sleep(for: .milliseconds(90))
         press("j", 38)

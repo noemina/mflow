@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Observation
+import os
 import ScreenCaptureKit
 import SwiftUI
 import XCTest
@@ -40,6 +41,43 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(Set(store.inbox.snapshot.threads.keys), ["old", "handbook", "directroot"])
         XCTAssertEqual(store.inbox.snapshot.threadTeams, ["old": "adown", "handbook": "physics", "directroot": "physics"])
         XCTAssertEqual(store.inbox.snapshot.threads["directroot"]?.unreadReplies, 0)
+    }
+
+    func testUpInEmptyComposerEditsLatestOwnMessageInItsConversation() async throws {
+        let store = ChatStore()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        let fixture = try PresentationFixture.snapshot()
+        store.apply(fixture, client: client)
+        var posts = try XCTUnwrap(fixture.history["tracking"])
+        let laterReply: MMPost = try PresentationFixture.decode(PresentationFixture.post(
+            "myreply", fixture.user.id, "Reply elsewhere", 30, root: "handbook"))
+        posts.append(laterReply)
+        let composer = ChannelComposer(store: store, key: "tracking", channelID: "tracking", rootID: nil,
+                                       placeholder: "Message", text: .constant(""), isSending: false,
+                                       send: {}, latestPosts: posts)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: composer))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 540, height: 90))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        let ready = ContinuousClock.now + .seconds(3)
+        while !(window.firstResponder is NSTextView), ContinuousClock.now < ready {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let up = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                windowNumber: window.windowNumber, context: nil,
+                                                characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}",
+                                                isARepeat: false, keyCode: 126))
+        window.sendEvent(up)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(window.attachedSheet?.firstResponder is NSTextView), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let editor = try XCTUnwrap(window.attachedSheet?.firstResponder as? NSTextView)
+        XCTAssertEqual(editor.string, posts.first { $0.id == "ready" }?.message)
+        XCTAssertEqual(store.draftText(in: "tracking"), "")
     }
 
     func testSignedInWorkspacePresentation() async throws {
@@ -166,6 +204,10 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(store.jumpPostID, "supportroot")
         let channelLabel = "Message # software-support"
         let replyLabel = "Reply in thread…"
+        try await waitFor { (main.firstResponder as? NSTextView)?.accessibilityLabel() == replyLabel }
+        XCTAssertEqual((main.firstResponder as? NSTextView)?.accessibilityLabel(), replyLabel)
+        XCTAssertEqual((channel.firstResponder as? NSTextView)?.accessibilityLabel(), channelLabel)
+        XCTAssertEqual((dm.firstResponder as? NSTextView)?.accessibilityLabel(), "Message Alex Chen")
         XCTAssertEqual(Set(composers(in: main).compactMap { $0.accessibilityLabel() }), [channelLabel, replyLabel])
         XCTAssertEqual(composers(in: channel).map { $0.accessibilityLabel() }, [channelLabel])
         XCTAssertEqual(composers(in: dm).map { $0.accessibilityLabel() }, ["Message Alex Chen"])
@@ -230,6 +272,117 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(scene.route, firstDirectMessage)
     }
 
+    func testOpeningLongChannelUsesReadBoundaryOrLatest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let disk = WorkspaceDisk(root: directory.appending(path: "workspace"))
+        defer {
+            try? disk.remove("sam")
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let store = ChatStore(disk: disk,
+                              attachments: AttachmentStore(cacheRoot: directory.appending(path: "cache"),
+                                                           supportRoot: directory.appending(path: "support")))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        var snapshot = try PresentationFixture.snapshot()
+        let channel = try XCTUnwrap(snapshot.channels.first { $0.id == "dm" })
+        snapshot.history[channel.id] = try PresentationFixture.decode((0..<80).map { i in
+            PresentationFixture.post("message-\(i)", i.isMultiple(of: 2) ? "sam" : "alex", "Message \(i)", i, in: channel.id)
+        })
+        func transcript(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, (scroll.documentView?.frame.height ?? 0) > 1000 { return scroll }
+            return view.subviews.lazy.compactMap { transcript($0) }.first
+        }
+        func messageView(_ text: String, in view: NSView) -> NSView? {
+            let value = view.accessibilityValue()
+            if (value as? String) == text || (value as? NSAttributedString)?.string == text || view.accessibilityLabel() == text { return view }
+            return view.subviews.lazy.compactMap { messageView(text, in: $0) }.first
+        }
+        for minute in [32, 77, 0] {
+            let timestamp = minute == 0 ? 0 : PresentationFixture.base + minute * 60_000
+            snapshot.inbox?.memberships[channel.id]?.lastViewedAt = Date(timeIntervalSince1970: Double(timestamp) / 1000)
+            store.apply(snapshot, client: client)
+            store.select(channel.id)
+            let controller = NSHostingController(rootView: ChannelScreen(store: store, channel: channel, independent: false, showFiles: {})
+                .environment(\.accessibilityEnabled, true))
+            let window = NSWindow(contentViewController: controller)
+            window.isReleasedWhenClosed = false
+            window.setContentSize(.init(width: 700, height: 440))
+            window.makeKeyAndOrderFront(nil)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(400))
+            controller.view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            let scroll = try XCTUnwrap(transcript(controller.view))
+            let document = try XCTUnwrap(scroll.documentView)
+            let visible = scroll.documentVisibleRect
+            let fraction = visible.minY / (document.frame.height - visible.height)
+            if minute == 32 { XCTAssertTrue((0.3...0.6).contains(fraction), "Expected the unread boundary, got \(fraction)") }
+            else { XCTAssertGreaterThan(fraction, 0.95) }
+            let index = minute == 0 ? 79 : minute + 1
+            let row = try XCTUnwrap(messageView("Message \(index)", in: document))
+            let frame = document.convert(row.bounds, from: row)
+            XCTAssertTrue(visible.intersects(frame), "Expected message \(index) on screen")
+            if minute == 32 {
+                XCTAssertLessThan(frame.minY - visible.minY, 100, "The first unread row should start just below the marker at the top")
+            }
+        }
+    }
+
+    func testMountedWindowsKeepLocalPostsWhenAnOlderRefreshFinishes() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HeldTranscriptProtocol.self, PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        let store = ChatStore()
+        store.apply(try PresentationFixture.snapshot(), client: client)
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        let width = min(640, screen.width / 2 - 12)
+        func host(_ route: JumpRoute, x: CGFloat) -> NSWindow {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: WorkspaceSecondaryView(store: store, route: route)
+                .environment(\.accessibilityEnabled, true)))
+            window.isReleasedWhenClosed = false
+            window.setContentSize(NSSize(width: width, height: min(600, screen.height - 100)))
+            window.setFrameTopLeftPoint(NSPoint(x: x, y: screen.maxY - 20))
+            window.makeKeyAndOrderFront(nil)
+            return window
+        }
+        HeldTranscriptProtocol.hold()
+        let channel = host(.channel("software"), x: screen.minX + 4)
+        let thread = host(.thread(channelID: "software", rootID: "supportroot"), x: screen.maxX - width - 4)
+        defer { HeldTranscriptProtocol.finish(); channel.close(); thread.close() }
+        func visibleText(in window: NSWindow) -> Set<String> {
+            guard let content = window.contentView else { return [] }
+            content.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            func strings(_ view: NSView) -> [String] {
+                guard !view.isHidden else { return [] }
+                let value = view.accessibilityValue()
+                let text = (value as? String) ?? (value as? NSAttributedString)?.string
+                return [text, view.accessibilityLabel()].compactMap { $0 } + view.subviews.flatMap(strings)
+            }
+            return Set(strings(content))
+        }
+        func waitFor(line: UInt = #line, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            XCTAssertTrue(condition(), "Channel: \(visibleText(in: channel)); thread: \(visibleText(in: thread))", line: line)
+        }
+        try await waitFor { HeldTranscriptProtocol.state.withLock { $0.count == 2 } }
+        let message = "New channel message"
+        let reply = "New thread reply"
+        _ = try await store.post(text: message, channelID: "software")
+        _ = try await store.post(text: reply, channelID: "software", rootID: "supportroot")
+        try await waitFor { visibleText(in: channel).contains(message) && visibleText(in: thread).contains(reply) }
+
+        // Both GETs return a root captured before either send. No websocket is connected.
+        HeldTranscriptProtocol.finish()
+        try await waitFor { visibleText(in: channel).contains("Fetched root") && visibleText(in: thread).contains("Fetched root") }
+        XCTAssertTrue(visibleText(in: channel).contains(message))
+        XCTAssertTrue(visibleText(in: thread).contains(reply))
+        XCTAssertFalse(visibleText(in: thread).contains(message))
+    }
+
     func testInlineMathMixedWithMarkdown() throws {
         let source = #"**Energy** $E=mc^2$, \(\frac{a}{b}\), and $`\alpha_i`$."#
         let (markdown, formulas) = MessageInline.prepare(source, marker: "◊")
@@ -241,6 +394,61 @@ final class WorkspacePresentationTests: XCTestCase {
         let typeset = try XCTUnwrap(ImageRenderer(content: MessageInline.text(#"$\frac{1}{2}$"#)).nsImage)
         let raw = try XCTUnwrap(ImageRenderer(content: Text(verbatim: #"$\frac{1}{2}$"#)).nsImage)
         XCTAssertLessThan(typeset.size.width, raw.size.width)
+    }
+
+    func testWrappedMessageLinkCursorCoversOnlyLinkedGlyphs() async throws {
+        let ranges = OSAllocatedUnfairLock(initialState: [CGRect]())
+        let font = NSFont.monospacedSystemFont(ofSize: 16, weight: .regular)
+        let advance = ("A" as NSString).size(withAttributes: [.font: font]).width
+        let view = MessageText(source: "ABC [defg hijk lmno pqrs](https://example.org) END")
+            .textSelection(.enabled).font(Font(font))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: ceil(12 * advance), alignment: .leading)
+            .onPreferenceChange(MessageLinkRects.self) { rects in ranges.withLock { $0 = rects } }
+        let controller = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setContentSize(.init(width: 200, height: 100))
+        controller.view.layoutSubtreeIfNeeded()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ranges.withLock({ $0.isEmpty }), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let rects = ranges.withLock { $0 }
+        let lines = Set(rects.map { Int($0.midY.rounded()) }).sorted()
+        XCTAssertEqual(lines.count, 3)
+        guard lines.count == 3 else { return }
+        func link(atColumn column: CGFloat, onLine line: Int) -> Bool {
+            rects.contains { $0.contains(CGPoint(x: (column + 0.5) * advance, y: CGFloat(lines[line]))) }
+        }
+        // "ABC defg", "hijk lmno", "pqrs END" with a link that spans all three lines.
+        XCTAssertFalse(link(atColumn: 1, onLine: 0))
+        XCTAssertTrue(link(atColumn: 5, onLine: 0))
+        XCTAssertTrue(link(atColumn: 1, onLine: 1))
+        XCTAssertTrue(link(atColumn: 7, onLine: 1))
+        XCTAssertTrue(link(atColumn: 2, onLine: 2))
+        XCTAssertFalse(link(atColumn: 6, onLine: 2))
+    }
+
+    func testCustomEmojiRendersInsideProseAndStaysLiteralInCode() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: configuration)
+        let emoji = EmojiStore()
+        emoji.configure(client: client)
+        let name = "git-pull-request-open"
+        let deadline = ContinuousClock.now + .seconds(3)
+        while emoji.image(named: name) == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(emoji.catalog?[name], "custom")
+        XCTAssertNotNil(emoji.image(named: name))
+
+        let token = ":\(name):"
+        func width(_ source: String, emoji: EmojiStore?) throws -> CGFloat {
+            try XCTUnwrap(ImageRenderer(content: MessageInline.text(source, emoji: emoji)).nsImage).size.width
+        }
+        XCTAssertLessThan(try width("Opened \(token)", emoji: emoji), try width("Opened \(token)", emoji: nil))
+        XCTAssertEqual(try width("`\(token)`", emoji: emoji), try width("`\(token)`", emoji: nil))
+        emoji.configure(client: nil)
+        XCTAssertNil(emoji.image(named: name))
     }
 
     func testJumpOperatorsAndMarkdownBlocks() {
@@ -470,6 +678,44 @@ private enum PresentationFixture {
     }
 }
 
+private final class HeldTranscriptProtocol: URLProtocol {
+    static let state = OSAllocatedUnfairLock(initialState: (gate: Optional<DispatchGroup>.none, count: 0))
+    private var responseWork: DispatchWorkItem?
+    override class func canInit(with request: URLRequest) -> Bool {
+        ["/api/v4/channels/software/posts", "/api/v4/posts/supportroot/thread"].contains(request.url?.path)
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let root = PresentationFixture.post("supportroot", "sam", "Fetched root", 1, in: "software")
+        let data = try! JSONSerialization.data(withJSONObject: PresentationFixture.page([root]))
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let work = DispatchWorkItem {
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: data)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        responseWork = work
+        let gate = Self.state.withLock { $0.count += 1; return $0.gate }
+        if let gate { gate.notify(queue: .global(), work: work) }
+        else { work.perform() }
+    }
+    override func stopLoading() { responseWork?.cancel(); responseWork = nil }
+
+    static func hold() {
+        let group = DispatchGroup()
+        group.enter()
+        state.withLock { $0 = (group, 0) }
+    }
+    static func finish() {
+        let group = state.withLock { state in
+            let group = state.gate
+            state.gate = nil
+            return group
+        }
+        group?.leave()
+    }
+}
+
 private final class PresentationProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -481,6 +727,23 @@ private final class PresentationProtocol: URLProtocol {
         let payload: Any
         var status = 200
         switch url.path {
+        case "/api/v4/emoji":
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertTrue(query.contains(URLQueryItem(name: "per_page", value: "200")))
+            if query.contains(URLQueryItem(name: "page", value: "0")) {
+                payload = (0..<200).map { ["id": "e\($0)", "name": "emoji-\($0)"] }
+            } else {
+                XCTAssertTrue(query.contains(URLQueryItem(name: "page", value: "1")))
+                payload = [["id": "custom", "name": "git-pull-request-open"]]
+            }
+        case "/api/v4/emoji/custom/image":
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "image/*")
+            let pixel = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")!
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: pixel)
+            client?.urlProtocolDidFinishLoading(self)
+            return
         case "/api/v4/users/sam/teams/physics/threads/handbook":
             payload = PresentationFixture.followed("handbook", in: "tracking")
         case "/api/v4/users/sam/teams/physics/threads/supportroot",
@@ -508,7 +771,8 @@ private final class PresentationProtocol: URLProtocol {
                   let channel = fields["channel_id"] as? String, let text = fields["message"] as? String else {
                 client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse)); return
             }
-            payload = PresentationFixture.post("postedreply", "sam", text, 5, in: channel, root: fields["root_id"] as? String ?? "")
+            let root = fields["root_id"] as? String ?? ""
+            payload = PresentationFixture.post(root.isEmpty ? "postedchannel" : "postedreply", "sam", text, 5, in: channel, root: root)
         case "/api/v4/posts/supportroot/thread", "/api/v4/posts/releasecheck/thread":
             let root = url.deletingLastPathComponent().lastPathComponent
             payload = PresentationFixture.page([PresentationFixture.post(root, "sam", root, 1, in: "software")])

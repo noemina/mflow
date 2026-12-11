@@ -16,6 +16,66 @@ enum JumpRoute: Codable, Hashable {
 
 enum OpenLocation { case current, window, beside }
 
+struct WorkspacePlace: Equatable {
+    var route: JumpRoute
+    var filesChannelID: String?
+    var inspectedThread: String?
+}
+
+struct NavigationHistory {
+    private var places: [WorkspacePlace] = []
+    private var index = -1
+    var canGoBack: Bool { index > 0 }
+    var canGoForward: Bool { index + 1 < places.count }
+
+    mutating func visit(_ place: WorkspacePlace) {
+        guard index < 0 || places[index] != place else { return }
+        places.removeSubrange((index + 1)..<places.count)
+        places.append(place)
+        index += 1
+    }
+
+    mutating func back() -> WorkspacePlace? {
+        guard canGoBack else { return nil }
+        index -= 1
+        return places[index]
+    }
+
+    mutating func forward() -> WorkspacePlace? {
+        guard canGoForward else { return nil }
+        index += 1
+        return places[index]
+    }
+}
+
+private struct HistoryToolbar: ViewModifier {
+    let place: WorkspacePlace
+    let restore: (WorkspacePlace) -> Void
+    @State private var history = NavigationHistory()
+
+    func body(content: Content) -> some View {
+        content.onChange(of: place, initial: true) { _, place in history.visit(place) }
+            .toolbar {
+                ToolbarItemGroup(placement: .navigation) {
+                    Button("Back", systemImage: "chevron.backward") {
+                        if let previous = history.back() { restore(previous) }
+                    }
+                    .keyboardShortcut("[").disabled(!history.canGoBack).help("Go back (⌘[)")
+                    Button("Forward", systemImage: "chevron.forward") {
+                        if let next = history.forward() { restore(next) }
+                    }
+                    .keyboardShortcut("]").disabled(!history.canGoForward).help("Go forward (⌘])")
+                }
+            }
+    }
+}
+
+extension View {
+    func navigationHistory(at place: WorkspacePlace, restore: @escaping (WorkspacePlace) -> Void) -> some View {
+        modifier(HistoryToolbar(place: place, restore: restore))
+    }
+}
+
 struct OpenConversationWindowButton: View {
     let route: JumpRoute
     var afterOpen: (() -> Void)? = nil
@@ -32,6 +92,21 @@ struct OpenConversationWindowButton: View {
             afterOpen?()
         }
         .help(Text(title))
+    }
+}
+
+struct MarkMessageUnreadButton: View {
+    let store: ChatStore
+    let channel: MMChannel
+    var post: MMPost?
+
+    var body: some View {
+        Button(post == nil ? "Mark Conversation as Unread" : "Mark Unread from Here", systemImage: "envelope.badge") {
+            Task {
+                do { try await store.inbox.markUnread(in: channel, from: post) }
+                catch { if !(error is CancellationError) { store.showError(error) } }
+            }
+        }.disabled(store.isOffline || (post != nil && post?.id == post?.pendingPostID))
     }
 }
 
@@ -73,8 +148,8 @@ struct ConversationView: View {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                         Text(verbatim: message).textSelection(.enabled)
                         Spacer()
-                        if let team = store.retryTeamRead {
-                            Button("Retry") { store.requestTeamRead(team) }
+                        if let scope = store.retryTeamRead {
+                            Button("Retry") { store.requestRead(scope) }
                                 .disabled(store.isOffline || store.markingTeamRead)
                         }
                         Button("Dismiss", systemImage: "xmark", action: store.dismissError).labelStyle(.iconOnly)
@@ -99,6 +174,11 @@ struct ConversationView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .navigationHistory(at: currentPlace) { place in
+            open(place.route, .current)
+            scopedFiles = place.filesChannelID
+            inspectedThread = place.inspectedThread
+        }
         .resetAttachmentFocus(onChangeOf: store.navigation)
         .disabled(palette)
         .overlay {
@@ -113,8 +193,8 @@ struct ConversationView: View {
             Text("Signing out removes " + (store.unsentSummary ?? "your unsent work") + " from this Mac.")
         }
         .sheet(isPresented: $composing) { NewDirectMessage(store: store) { id in open(.channel(id), .current) } }
-        .sheet(item: Binding(get: { store.teamReadRequest }, set: { store.teamReadRequest = $0 })) { team in
-            TeamReadConfirmation(store: store, team: team)
+        .sheet(item: Binding(get: { store.teamReadRequest }, set: { store.teamReadRequest = $0 })) { scope in
+            ReadConfirmation(store: store, scope: scope)
         }
         .sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.url) }
         .onReceive(NotificationCenter.default.publisher(for: .mflowShowJumpPalette)) { _ in palette.toggle() }
@@ -138,9 +218,18 @@ struct ConversationView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let teams = store.workspaceTeams
+        let currentTeam = teams.first { $0.id == teamID }
+        let teamBadges = currentTeam == nil ? Dictionary(uniqueKeysWithValues: teams.map { ($0.id, $0) }) : [:]
+        let scoped = currentTeam.map { team in store.channels.filter { $0.isDM || $0.teamID == team.id } } ?? store.channels
+        let direct = scoped.filter(\.isDM).sorted { $0.lastPostAt > $1.lastPostAt }
+        let channels = Dictionary(grouping: scoped.filter { !$0.isDM }, by: { store.inbox.level(for: $0) })
+        let followed = channels[.everything, default: []].sorted(by: channelOrder)
+        let remaining = (channels[.mentions, default: []] + channels[.quiet, default: []]).sorted(by: channelOrder)
+            + channels[.muted, default: []].sorted(by: channelOrder)
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                teamButton
+                teamButton(currentTeam, teams: teams)
                 Button("New direct message", systemImage: "square.and.pencil") { composing = true }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
                     .help("New direct message")
@@ -169,10 +258,10 @@ struct ConversationView: View {
                     }
                 }
                 if !followed.isEmpty {
-                    Section("Following") { ForEach(followed) { channelRow($0) } }
+                    Section("Following") { ForEach(followed) { channelRow($0, teamBadge: teamBadges[$0.teamID]) } }
                 }
                 if !direct.isEmpty {
-                    let shown = visibleDirect
+                    let shown = visibleDirect(direct)
                     Section("Direct messages") {
                         ForEach(shown) { channelRow($0) }
                         if shown.count < direct.count || showAllDirect {
@@ -181,11 +270,25 @@ struct ConversationView: View {
                     }
                 }
                 if !remaining.isEmpty {
-                    let quiet = quietChannels
-                    Section("Channels") {
-                        ForEach(remaining.filter { channel in showQuiet || !quiet.contains { $0.id == channel.id } }) { channelRow($0) }
+                    let quiet = Set(remaining.filter(isQuiet).map(\.id))
+                    Section {
+                        ForEach(remaining.filter { showQuiet || !quiet.contains($0.id) }) { channel in
+                            channelRow(channel, teamBadge: teamBadges[channel.teamID])
+                        }
                         if !quiet.isEmpty {
                             disclosure(showQuiet ? "Hide quiet channels" : "^[\(quiet.count) quiet channel](inflect: true)", open: showQuiet) { showQuiet.toggle() }
+                        }
+                    } header: {
+                        HStack {
+                            Text("Channels")
+                            Spacer()
+                            Menu {
+                                Button("Mark All as Read…", systemImage: "envelope.open") {
+                                    store.requestRead(WorkspaceReadScope(channels: remaining, team: currentTeam))
+                                }.disabled(store.isOffline || store.markingTeamRead)
+                            } label: { Label("Channel actions", systemImage: "ellipsis") }
+                            .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden)
+                            .fixedSize().help("Channel actions")
                         }
                     }
                 }
@@ -219,11 +322,8 @@ struct ConversationView: View {
         else { Task { await store.signOut() } }
     }
 
-    /// The team the sidebar is scoped to, or nil for all teams (also when a remembered team is gone).
-    private var team: WorkspaceTeam? { store.workspaceTeams.first { $0.id == teamID } }
-    private var teamButton: some View {
-        let current = team
-        let newsElsewhere = current != nil && store.workspaceTeams.contains { $0.id != current?.id && store.activity(inTeam: $0.id).hasNews }
+    private func teamButton(_ current: WorkspaceTeam?, teams: [WorkspaceTeam]) -> some View {
+        let newsElsewhere = current != nil && teams.contains { $0.id != current?.id && store.activity(inTeam: $0.id).hasNews }
         return Button { switching = true } label: {
             HStack(spacing: 8) {
                 if let current { TeamIcon(team: current, size: 24) }
@@ -254,40 +354,21 @@ struct ConversationView: View {
         if store.queuedCount > 0 { return "\(store.isOffline ? "Offline" : "Syncing") · \(store.queuedCount) queued" }
         return store.isConnected ? "Live" : (store.isOffline ? "Offline" : "Connecting…")
     }
-    /// Channels of the selected team. Direct messages belong to no team and are always listed.
-    private var scoped: [MMChannel] {
-        guard let team else { return store.channels }
-        return store.channels.filter { $0.isDM || $0.teamID == team.id }
-    }
-    private var followed: [MMChannel] {
-        scoped.filter { !$0.isDM && store.inbox.level(for: $0) == .everything }.sorted(by: channelOrder)
-    }
-    private var direct: [MMChannel] {
-        scoped.filter(\.isDM).sorted { $0.lastPostAt > $1.lastPostAt }
-    }
     /// The most recent conversations, plus any that are unread or open.
-    private var visibleDirect: [MMChannel] {
+    private func visibleDirect(_ direct: [MMChannel]) -> [MMChannel] {
         if showAllDirect { return direct }
         return direct.enumerated().filter { index, channel in
             index < 6 || store.inbox.unread(in: channel) > 0 || store.navigation == .channel(channel.id)
         }.map(\.element)
     }
-    private var remaining: [MMChannel] {
-        scoped.filter { !$0.isDM && store.inbox.level(for: $0) != .everything }.sorted { a, b in
-            let mutedA = store.inbox.level(for: a) == .muted
-            let mutedB = store.inbox.level(for: b) == .muted
-            return mutedA == mutedB ? channelOrder(a, b) : !mutedA
-        }
-    }
     /// Channels with nothing new, folded away unless one of them is open.
-    private var quietChannels: [MMChannel] {
-        remaining.filter { channel in
-            if store.navigation == .channel(channel.id) { return false }
-            let level = store.inbox.level(for: channel)
-            if level == .muted { return true }
-            if store.inbox.mentions(in: channel) > 0 { return false }
-            return level == .quiet || store.inbox.unread(in: channel) == 0
-        }
+    private func isQuiet(_ channel: MMChannel) -> Bool {
+        if store.navigation == .channel(channel.id) { return false }
+        if store.inbox.snapshot.keptUnread?.contains(channel.id) == true { return false }
+        let level = store.inbox.level(for: channel)
+        if level == .muted { return true }
+        if store.inbox.mentions(in: channel) > 0 { return false }
+        return level == .quiet || store.inbox.unread(in: channel) == 0
     }
     private func disclosure(_ title: LocalizedStringKey, open: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -305,25 +386,32 @@ struct ConversationView: View {
         HStack { Label(title, systemImage: symbol); Spacer(); if count > 0 { Text(count.formatted()).monospacedDigit().font(.caption.weight(.semibold)) } }
             .tag(route)
     }
-    private func channelRow(_ channel: MMChannel) -> some View {
+    private func channelRow(_ channel: MMChannel, teamBadge: WorkspaceTeam? = nil) -> some View {
         let level = store.inbox.level(for: channel)
         let unread = store.inbox.unread(in: channel)
         let mentions = store.inbox.mentions(in: channel)
         let counted = channel.isDM || level == .everything
         let muted = !channel.isDM && level == .muted
-        let duplicate = !channel.isDM && scoped.contains { $0.id != channel.id && $0.workspaceTitle == channel.workspaceTitle }
+        let keptUnread = store.inbox.snapshot.keptUnread?.contains(channel.id) == true
         return HStack(spacing: 7) {
             if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: store.user.flatMap { channel.directPartnerID(for: $0.id) }) }
             else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
-            VStack(alignment: .leading, spacing: 0) {
-                Text(verbatim: channel.workspaceTitle).lineLimit(1).fontWeight(unread > 0 && !muted && level != .quiet ? .semibold : .regular)
-                if duplicate { Text(verbatim: channel.teamDisplayName ?? channel.teamID).font(.caption2).foregroundStyle(.secondary) }
-            }
+            Text(verbatim: channel.workspaceTitle).lineLimit(1).fontWeight(keptUnread || (unread > 0 && !muted && level != .quiet) ? .semibold : .regular)
             Spacer(minLength: 0)
             if counted && unread > 0 { Text(unread.formatted()).font(.caption.weight(.semibold)).monospacedDigit() }
             else if !muted && mentions > 0 { Text(mentions.formatted()).font(.caption2.bold()).foregroundStyle(.white).padding(.horizontal, 5).padding(.vertical, 2).background(.orange, in: Capsule()) }
+            else if keptUnread { Circle().fill(Color.accentColor).frame(width: 7, height: 7).accessibilityLabel("Marked unread") }
+            if let teamBadge { TeamIcon(team: teamBadge, size: 19).help(Text(verbatim: teamBadge.name)) }
         }.tag(WorkspaceDestination.channel(channel.id)).opacity(muted ? 0.50 : 1)
+            .accessibilityHint(Text(verbatim: teamBadge?.name ?? ""))
             .contextMenu {
+                MarkMessageUnreadButton(store: store, channel: channel)
+                if unread > 0 {
+                    Button("Mark Conversation as Read", systemImage: "envelope.open") {
+                        Task { await store.inbox.markRead(channel: channel, through: channel.lastPostAt) }
+                    }.disabled(store.isOffline)
+                }
+                Divider()
                 OpenConversationWindowButton(route: .channel(channel.id))
                 Button("Open Beside") { open(.channel(channel.id), .beside) }
             }
@@ -347,7 +435,7 @@ struct ConversationView: View {
             if let channel = store.channels.first(where: { $0.id == id }) {
                 ChannelScreen(store: store, channel: channel, independent: false, targetPostID: store.jumpPostID,
                               inspectedThread: $inspectedThread, showFiles: { scopedFiles = id; store.navigate(.files) })
-                    .id(channel.id)
+                    .id(store.jumpPostID.map { JumpRoute.message(channelID: id, postID: $0) } ?? .channel(id))
                     .task(id: fileToPreview?.id) {
                         guard let request = fileToPreview, case let .file(channelID, _, fileID) = request.route,
                               channelID == channel.id else { return }
@@ -365,6 +453,19 @@ struct ConversationView: View {
     }
 
     private func openThread(_ post: MMPost) { open(.thread(containing: post), .current) }
+
+    private var currentPlace: WorkspacePlace {
+        switch store.navigation {
+        case .inbox: WorkspacePlace(route: .inbox)
+        case .threads: WorkspacePlace(route: .threads)
+        case .drafts: WorkspacePlace(route: .drafts)
+        case .saved: WorkspacePlace(route: .saved)
+        case .files: WorkspacePlace(route: .files, filesChannelID: scopedFiles)
+        case let .channel(id):
+            WorkspacePlace(route: store.jumpPostID.map { .message(channelID: id, postID: $0) } ?? .channel(id),
+                           inspectedThread: inspectedThread)
+        }
+    }
 
     private func open(_ route: JumpRoute, _ location: OpenLocation) {
         palette = false
@@ -395,23 +496,26 @@ struct ConversationView: View {
     }
 }
 
-private struct TeamReadConfirmation: View {
+private struct ReadConfirmation: View {
     let store: ChatStore
-    let team: WorkspaceTeam
+    let scope: WorkspaceReadScope
     @Environment(\.dismiss) private var dismiss
-    @State private var preview: (plan: MMTeamReadPlan, client: MattermostClient)?
+    @State private var preview: (plans: [MMTeamReadPlan], client: MattermostClient)?
     @State private var failure: String?
     @State private var attempt = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Mark \(team.name) as read?").font(.headline)
+            Text("Mark \(scope.name) as read?").font(.headline)
             if let preview {
-                let plan = preview.plan
-                if plan.isEmpty { Text("This team is already caught up.") }
+                let channelCount = preview.plans.reduce(0) { $0 + $1.channelCount }
+                let threadCount = preview.plans.reduce(0) { $0 + $1.threadCount }
+                if channelCount == 0 && threadCount == 0 { Text("You’re already caught up.") }
                 else {
-                    Text("^[\(plan.channelCount) unread channel](inflect: true) and ^[\(plan.threadCount) unread followed thread](inflect: true).")
-                    Text("This marks the whole team as read on your devices, including muted channels and items you kept unread. Direct and group messages keep their own read state.")
+                    Text("^[\(channelCount) unread channel](inflect: true) and ^[\(threadCount) unread followed thread](inflect: true).")
+                    Text(scope.channelIDs == nil
+                         ? "This marks the whole team as read on your devices, including muted channels and items you kept unread. Direct and group messages keep their own read state."
+                         : "This applies to the Channels section and followed threads in those channels, including quiet and muted channels.")
                         .foregroundStyle(.secondary)
                 }
             } else if let failure {
@@ -420,12 +524,12 @@ private struct TeamReadConfirmation: View {
             } else { ProgressView("Checking unread activity…").controlSize(.small) }
             HStack {
                 Spacer()
-                Button(preview?.plan.isEmpty == true ? "Done" : "Cancel") { dismiss() }
+                Button(preview?.plans.allSatisfy(\.isEmpty) == true ? "Done" : "Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                if let preview, !preview.plan.isEmpty {
+                if let preview, !preview.plans.allSatisfy(\.isEmpty) {
                     Button("Mark as Read") {
                         dismiss()
-                        Task { await store.markTeamRead(preview.plan, team: team, using: preview.client) }
+                        Task { await store.markRead(preview.plans, scope: scope, using: preview.client) }
                     }
                     .keyboardShortcut(.defaultAction)
                     .disabled(store.isOffline || store.client !== preview.client)
@@ -436,9 +540,13 @@ private struct TeamReadConfirmation: View {
         .task(id: attempt) {
             guard let client = store.client, let user = store.user else { dismiss(); return }
             do {
-                let plan = try await client.prepareTeamRead(team.id, userID: user.id)
+                var plans: [MMTeamReadPlan] = []
+                for teamID in scope.teamIDs.sorted() {
+                    try Task.checkCancellation()
+                    plans.append(try await client.prepareTeamRead(teamID, userID: user.id, channelIDs: scope.channelIDs))
+                }
                 guard !Task.isCancelled, store.client === client else { return }
-                preview = (plan, client)
+                preview = (plans, client)
             } catch {
                 if !Task.isCancelled, store.client === client { failure = error.localizedDescription }
             }

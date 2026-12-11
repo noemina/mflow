@@ -68,6 +68,7 @@ struct MFlowApp: App {
                     WorkspaceSecondaryView(store: store, route: route.wrappedValue ?? .inbox, windowRoute: route)
                         .attachmentPreview(store.attachments)
                         .environment(store.avatars)
+                        .environment(store.emoji)
                 } else { SignInView(store: store) }
             }
             .frame(minWidth: 440, minHeight: 420)
@@ -129,7 +130,8 @@ private struct WorkspaceRoot: View {
         .frame(minWidth: 720, minHeight: 480)
         .attachmentPreview(store.attachments)
         .environment(store.avatars)
-        .task(id: store.selectedID) { if store.selectedID != nil { await store.reloadPosts() } }
+        .environment(store.emoji)
+        .task(id: store.selectionVersion) { if store.selectedID != nil { await store.reloadPosts() } }
         .sheet(isPresented: Binding(get: { integration.showShare && store.user != nil },
                                     set: { integration.showShare = $0 })) {
             DockShareSheet(store: store, integration: integration)

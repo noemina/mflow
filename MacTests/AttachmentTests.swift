@@ -3,6 +3,7 @@ import AppKit
 import PDFKit
 import Quartz
 import QuickLookThumbnailing
+import SwiftUI
 import XCTest
 @testable import MFlow
 
@@ -232,6 +233,72 @@ final class AttachmentTests: XCTestCase {
         first.resetFocus()
         XCTAssertNil(first.previewRequest)
         XCTAssertEqual(second.previewRequest?.file.id, other.id)
+    }
+
+    @MainActor
+    func testClickInlinePlotAfterComposerAutofocusAndPreviewWithSpace() async throws {
+        let dir = try tempDirectory()
+        let store = ChatStore()
+        let attachments = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        attachments.configure(client: nil, accountID: "user")
+        let file = MMFile(id: "plot", name: "plot.pdf", size: 1000, mimeType: "application/pdf", fileExtension: "pdf")
+        let source = dir.appending(component: file.name)
+        try Self.pdf(at: source)
+        try await attachments.importLocal(source, as: file)
+        let state = AttachmentWindowState()
+        let owner = UUID()
+        let content = VStack(spacing: 0) {
+            AttachmentCard(file: file, context: [file], store: attachments)
+                .frame(width: 240, height: 150)
+            ChannelComposer(store: store, key: "channel", channelID: "channel", rootID: nil,
+                            placeholder: "Message", text: .constant(""), isSending: false, send: {})
+        }.environment(\.attachmentWindow, state).environment(\.attachmentSpaceOwner, owner)
+        let controller = NSHostingController(rootView: content)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 235),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let container = try XCTUnwrap(window.contentView)
+        controller.view.frame = container.bounds
+        container.addSubview(controller.view)
+        let responder = AttachmentPanelResponder(store: attachments, state: state)
+        container.addSubview(responder)
+        window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func waitFor(_ condition: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            return condition()
+        }
+        let initiallyEditing = try await waitFor { window.firstResponder is NSTextView }
+        XCTAssertTrue(initiallyEditing)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        func clickPlot() throws {
+            let point = NSPoint(x: controller.view.bounds.midX, y: controller.view.bounds.height - 65)
+            for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+        try clickPlot()
+        try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.15))
+        let selected = try await waitFor { state.selectedID == file.id && window.firstResponder !== editor }
+        XCTAssertTrue(selected, "Clicking an inline plot must transfer focus from the composer to the plot")
+        let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        window.sendEvent(space)
+        XCTAssertEqual(state.previewRequest?.file.id, file.id)
+        state.hover(file, among: [file], inside: true)
+        try clickPlot()
+        try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.15))
+        let deselected = try await waitFor { state.selectedID == nil }
+        XCTAssertTrue(deselected)
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        window.sendEvent(space)
+        XCTAssertEqual(editor.string, " ")
     }
 
     func testSystemQuickLookGeneratesPDFAttachmentPreview() async throws {

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MFlowCore
 import Observation
@@ -7,12 +8,34 @@ struct WorkspaceTeam: Identifiable, Equatable {
     let name: String
 }
 
+struct WorkspaceReadScope: Identifiable {
+    let id = UUID()
+    let name: String
+    let teamIDs: Set<String>
+    let channelIDs: Set<String>?
+
+    init(team: WorkspaceTeam) {
+        name = team.name
+        teamIDs = [team.id]
+        channelIDs = nil
+    }
+
+    init(channels: [MMChannel], team: WorkspaceTeam?) {
+        let included = channels.filter { !$0.isDM && !$0.teamID.isEmpty && (team == nil || $0.teamID == team?.id) }
+        name = team.map { "channels in \($0.name)" } ?? "channels in all teams"
+        teamIDs = Set(included.map(\.teamID))
+        channelIDs = Set(included.map(\.id))
+    }
+}
+
 @MainActor
 @Observable
 final class ChatStore {
     let inbox = InboxStore()
     let attachments: AttachmentStore
     let avatars = AvatarStore()
+    let sentPosts = PassthroughSubject<MMPost, Never>()
+    let emoji = EmojiStore()
     var navigation = WorkspaceDestination.inbox
     private(set) var jumpPostID: String?
     private(set) var isViewingHistory = false
@@ -25,9 +48,9 @@ final class ChatStore {
     private var confirmedMemberships = false
     private var teamReadTask: Task<Void, Error>?
     var markingTeamRead: Bool { teamReadTask != nil }
-    var teamReadRequest: WorkspaceTeam?
+    var teamReadRequest: WorkspaceReadScope?
     var teamReadStatus: String?
-    private(set) var retryTeamRead: WorkspaceTeam?
+    private(set) var retryTeamRead: WorkspaceReadScope?
     var workspaceTeams: [WorkspaceTeam] {
         let owned = channels.filter { !$0.teamID.isEmpty && !$0.isDM }
         let teams = Dictionary(owned.map { ($0.teamID, $0) }, uniquingKeysWith: { first, _ in first })
@@ -72,6 +95,7 @@ final class ChatStore {
     private(set) var recentThreads: [String: [TransferThread]] = [:]
     @ObservationIgnored private var changes = WorkspaceChanges()
     private var activeDeliveries = Set<String>()
+    func isDelivering(_ id: String) -> Bool { activeDeliveries.contains(id) }
     private let keychain: SessionKeychain
     private let disk: WorkspaceDisk?
     private var started = false
@@ -128,7 +152,7 @@ final class ChatStore {
     var draftSyncError: String?
     private var sending: Set<String> = []
     private(set) var client: MattermostClient?
-    private var selectionVersion = 0
+    private(set) var selectionVersion = 0
     private var fetchingRecent = false
     @ObservationIgnored private var latestRequests: [String: Task<MMPostPage, Error>] = [:]
     private(set) var hasLoadedTimeline = false
@@ -220,6 +244,7 @@ final class ChatStore {
         var eraseError: Error?
         client = nil
         avatars.configure(client: nil)
+        emoji.configure(client: nil)
         if let oldAccount, let disk {
             do {
                 if keepWork, let user {
@@ -272,6 +297,7 @@ final class ChatStore {
         guard channels.contains(where: { $0.id == channelID }) else { return }
         navigation = .channel(channelID)
         if selectedID != channelID || isViewingHistory { changeSelection(to: channelID) }
+        else { jumpPostID = nil }
     }
 
     private func changeSelection(to channelID: String?) {
@@ -279,7 +305,7 @@ final class ChatStore {
         selectedID = channelID
         jumpPostID = nil
         isViewingHistory = false
-        posts = channelID.map { cachedPosts(in: $0) } ?? []
+        posts = channelID.flatMap { warmTimeline(in: $0) } ?? []
         fetchingRecent = false
         hasLoadedTimeline = false
         isLoadingPosts = channelID != nil && posts.isEmpty
@@ -306,6 +332,15 @@ final class ChatStore {
         isViewingHistory = true
         Task {
             do {
+                let cached = await loadCachedTimeline(in: channelID)
+                guard version == selectionVersion, jumpPostID == postID, self.client === client else { return }
+                if cached.contains(where: { $0.id == postID }) {
+                    posts = cached
+                    isViewingHistory = false
+                    isLoadingPosts = false
+                    await reloadPosts()
+                    return
+                }
                 let context = try await client.context(around: postID, in: channelID)
                 guard version == selectionVersion, jumpPostID == postID else { return }
                 posts = context
@@ -322,6 +357,20 @@ final class ChatStore {
         await reloadPosts()
     }
 
+    func showUnreadContext(_ context: [MMPost], in channelID: String) {
+        guard selectedID == channelID, jumpPostID == nil, !context.isEmpty else { return }
+        isViewingHistory = true
+        posts = context
+        canLoadOlder = true
+        attachments.ingest(context)
+    }
+
+    func appendHistory(_ newer: [MMPost], after postID: String, in channelID: String) {
+        guard isViewingHistory, selectedID == channelID, posts.last?.id == postID else { return }
+        posts = merged(posts, newer)
+        attachments.ingest(newer)
+    }
+
     func refresh() async {
         dismissError()
         await reloadChannels()
@@ -333,23 +382,31 @@ final class ChatStore {
     }
 
     func requestTeamRead(_ team: WorkspaceTeam) {
-        guard !isOffline, !markingTeamRead, workspaceTeams.contains(where: { $0.id == team.id }) else { return }
-        teamReadRequest = team
+        requestRead(WorkspaceReadScope(team: team))
+    }
+
+    func requestRead(_ scope: WorkspaceReadScope) {
+        guard !isOffline, !markingTeamRead, !scope.teamIDs.isEmpty,
+              scope.teamIDs.isSubset(of: workspaceTeams.map(\.id)) else { return }
+        teamReadRequest = scope
         WorkspaceIntegration.shared.showWorkspace()
     }
 
-    func markTeamRead(_ plan: MMTeamReadPlan, team: WorkspaceTeam, using client: MattermostClient) async {
-        guard !markingTeamRead, !isOffline, self.client === client, user?.id == plan.userID,
-              team.id == plan.teamID, workspaceTeams.contains(where: { $0.id == team.id }) else { return }
+    func markRead(_ plans: [MMTeamReadPlan], scope: WorkspaceReadScope, using client: MattermostClient) async {
+        guard !markingTeamRead, !isOffline, self.client === client, !plans.isEmpty,
+              plans.allSatisfy({ $0.userID == user?.id }), Set(plans.map(\.teamID)) == scope.teamIDs,
+              scope.teamIDs.isSubset(of: workspaceTeams.map(\.id)) else { return }
         dismissError()
-        teamReadStatus = "Marking \(team.name) as read…"
+        teamReadStatus = "Marking \(scope.name) as read…"
         let collapsed = inbox.snapshot.collapsed
-        let task = Task { try await client.markTeamRead(plan, collapsed: collapsed) }
+        let task = Task {
+            for plan in plans { try await client.markTeamRead(plan, collapsed: collapsed) }
+        }
         teamReadTask = task
         defer { if self.client === client { teamReadTask = nil } }
         let result = await task.result
         guard self.client === client, !task.isCancelled else { return }
-        if case .success = result { inbox.discardReadUndo(forTeamID: team.id) }
+        if case .success = result { inbox.discardReadUndo(in: scope) }
         // A failed batch may already have updated some channels on the server.
         await reloadChannels()
         guard self.client === client else { return }
@@ -357,10 +414,10 @@ final class ChatStore {
         guard self.client === client else { return }
         if case let .failure(error) = result {
             teamReadStatus = nil
-            await report(error, from: client, context: "Couldn’t finish marking \(team.name) as read.")
-            if self.client === client { retryTeamRead = team }
+            await report(error, from: client, context: "Couldn’t finish marking \(scope.name) as read.")
+            if self.client === client { retryTeamRead = scope }
         } else {
-            teamReadStatus = "\(team.name) marked as read"
+            teamReadStatus = "Marked \(scope.name) as read"
         }
     }
 
@@ -412,18 +469,24 @@ final class ChatStore {
     // All windows share the latest-page request and a single contiguous cached timeline.
     func latestPage(in id: String, using client: MattermostClient) async throws -> MMPostPage {
         if let request = latestRequests[id] { return try await request.value }
-        let boundary = timelineBoundary(for: cachedPosts(in: id), in: id)
         let request = Task { () throws -> MMPostPage in
             defer { if self.client === client { latestRequests[id] = nil } }
-            let page = try await client.postPage(in: id)
+            let initial = await loadCachedTimeline(in: id)
             try Task.checkCancellation()
             guard self.client === client, channels.contains(where: { $0.id == id }) else { throw CancellationError() }
-            let cached = cachedPosts(in: id)
+            let boundary = timelineBoundary(for: initial, in: id)
+            let page = try await client.postPage(in: id)
+            let cached = await loadCachedTimeline(in: id)
+            try Task.checkCancellation()
+            guard self.client === client, channels.contains(where: { $0.id == id }) else { throw CancellationError() }
             let updated = reconcile(page, with: cached, boundary: boundary)
             let overlaps = boundary.overlaps(page)
-            latestFetchedIDs[id] = page.posts.last?.id
             let hasOlder = page.hasOlder && (!overlaps || (historyHasOlder[id] ?? true))
-            retainPosts(updated, in: id, hasOlder: hasOlder)
+            let latestID = page.posts.last?.id
+            if updated != cached || historyHasOlder[id] != hasOlder || latestFetchedIDs[id] != latestID {
+                latestFetchedIDs[id] = latestID
+                retainPosts(updated, in: id, hasOlder: hasOlder)
+            }
             return page
         }
         latestRequests[id] = request
@@ -467,18 +530,27 @@ final class ChatStore {
     func reloadPosts() async {
         guard let client, let id = selectedID, !isViewingHistory, !fetchingRecent else { return }
         let version = selectionVersion
-        let boundary = timelineBoundary(for: posts, in: id)
         fetchingRecent = true
         defer {
             if selectionVersion == version { fetchingRecent = false; isLoadingPosts = false }
         }
         do {
+            if posts.isEmpty {
+                let cached = await loadCachedTimeline(in: id)
+                guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
+                if !cached.isEmpty {
+                    posts = posts.isEmpty ? cached : merged(cached, posts)
+                    isLoadingPosts = false
+                }
+            }
+            let boundary = timelineBoundary(for: posts, in: id)
             let page = try await latestPage(in: id, using: client)
             guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
             let recent = page.posts
             if !page.hasOlder || !boundary.overlaps(page) { canLoadOlder = page.hasOlder }
             hasLoadedTimeline = true
-            posts = reconcile(page, with: posts, boundary: boundary)
+            let refreshed = reconcile(page, with: posts, boundary: boundary)
+            if posts != refreshed { posts = refreshed }
             isLoadingPosts = false
             await loadAuthors(of: recent, client: client)
         } catch { if selectionVersion == version { await report(error, from: client) } }
@@ -516,12 +588,15 @@ final class ChatStore {
         }
     }
 
-    func post(text: String, channelID: String, rootID: String? = nil, stagingKey: String? = nil) async throws -> MMPost {
+    func post(text: String, channelID: String, rootID: String? = nil, stagingKey: String? = nil,
+              unreadInboxItemID: String? = nil) async throws -> MMPost {
         let id = stagingKey.flatMap { drafts[$0] }.flatMap { $0.text == text ? $0.pendingID : nil } ?? UUID().uuidString
-        return try await submit(text: text, channelID: channelID, rootID: rootID, key: stagingKey, id: id)
+        return try await submit(text: text, channelID: channelID, rootID: rootID, key: stagingKey, id: id,
+                                unreadInboxItemID: unreadInboxItemID)
     }
 
-    func submit(text: String, channelID: String, rootID: String?, key: String?, id: String) async throws -> MMPost {
+    func submit(text: String, channelID: String, rootID: String?, key: String?, id: String,
+                unreadInboxItemID: String? = nil) async throws -> MMPost {
         guard let client, let user else { throw MattermostError.invalidToken }
         if let key, draftRequiresMattermost(in: key) {
             throw TransferFailure("Open this draft in Mattermost to send it with its original message options.")
@@ -542,7 +617,8 @@ final class ChatStore {
         if disk == nil {
             let uploaded = try await attachments.uploadStaged(files, in: channelID)
             guard self.client === client else { throw CancellationError() }
-            let post = try await client.send(text, in: channelID, pendingPostID: id, rootID: rootID, fileIDs: remoteFiles + uploaded)
+            let post = try await deliverPost(text, in: channelID, pendingID: id, rootID: rootID,
+                                             fileIDs: remoteFiles + uploaded, unreadItem: unreadInboxItemID, client: client)
             guard self.client === client else { throw CancellationError() }
             if let key {
                 if let submitted { clearSubmittedDraft(in: key, pendingID: submitted.pendingID) }
@@ -554,6 +630,7 @@ final class ChatStore {
 
         var entry = QueuedMessage(id: id, channelID: channelID, rootID: rootID, text: text, files: files, uploadedIDs: [])
         entry.remoteFileIDs = remoteFiles
+        entry.unreadInboxItemID = unreadInboxItemID
         try enqueue(entry, replacing: submitted, key: key)
 
         let pending = MMPost(pendingID: id, channelID: channelID, userID: user.id, message: text, rootID: rootID, createdAt: .now)
@@ -562,6 +639,18 @@ final class ChatStore {
         catch let error as URLError where Self.couldNotConnect(error) && self.client === client {
             isOffline = true
             return pending
+        }
+    }
+
+    private func deliverPost(_ text: String, in channelID: String, pendingID: String, rootID: String?,
+                             fileIDs: [String], unreadItem: String?, client: MattermostClient) async throws -> MMPost {
+        if unreadItem != nil, !inbox.hasSession(client), let user {
+            // A restored outbox may start draining before the first Inbox refresh.
+            await inbox.refresh(client: client, user: user, channels: channels)
+        }
+        guard self.client === client else { throw CancellationError() }
+        return try await inbox.sendPreservingUnread(itemID: unreadItem, rootID: rootID) {
+            try await client.send(text, in: channelID, pendingPostID: pendingID, rootID: rootID, fileIDs: fileIDs)
         }
     }
 
@@ -590,7 +679,8 @@ final class ChatStore {
     private func didSend(_ post: MMPost) {
         if selectedID == post.channelID && !isViewingHistory { posts = merged(posts, [post]) }
         retainPosts(merged(cachedPosts(in: post.channelID), [post]), in: post.channelID)
-        if started { channelRevisions[post.channelID, default: 0] += 1; contentRevision += 1 }
+        sentPosts.send(post)
+        contentRevision += 1
     }
 
     func resolveAuthors(_ page: [MMPost]) async {
@@ -607,17 +697,46 @@ final class ChatStore {
     }
 
     func cachedPosts(in channelID: String) -> [MMPost] {
-        if let page = history[channelID] { return page }
-        guard let disk, let user, channels.contains(where: { $0.id == channelID }) else { return [] }
+        guard channels.contains(where: { $0.id == channelID }) else { return [] }
+        if let page = warmTimeline(in: channelID) { return page }
+        guard let disk, let user else { return [] }
         do { return try disk.history(user.id, channelID: channelID) }
         catch { showError(error); return [] }
     }
 
-    func cachedThread(_ rootID: String, in channel: String) -> [MMPost] {
-        let recent = cachedPosts(in: channel).filter { $0.id == rootID || $0.rootID == rootID }
-        guard let disk, let user, channels.contains(where: { $0.id == channel }) else { return recent }
-        do { return merged(try disk.thread(user.id, channelID: channel, rootID: rootID), recent) }
-        catch { showError(error); return recent }
+    private func warmTimeline(in channelID: String) -> [MMPost]? {
+        if let page = history[channelID] { return page }
+        guard let disk, let user else { return nil }
+        return disk.warmHistory(user.id, channelID: channelID)
+    }
+
+    func loadCachedTimeline(in channelID: String) async -> [MMPost] {
+        guard channels.contains(where: { $0.id == channelID }) else { return [] }
+        if let page = warmTimeline(in: channelID) { return page }
+        guard let disk, let user, let client else { return [] }
+        do {
+            let page = try await disk.loadHistory(user.id, channelID: channelID)
+            guard self.client === client, !Task.isCancelled, channels.contains(where: { $0.id == channelID }) else { return [] }
+            return warmTimeline(in: channelID) ?? page
+        } catch {
+            if self.client === client, !Task.isCancelled { showError(error) }
+            return []
+        }
+    }
+
+    func cachedThread(_ rootID: String, in channel: String) async -> [MMPost] {
+        guard channels.contains(where: { $0.id == channel }) else { return [] }
+        var saved: [MMPost] = []
+        if let disk, let user, let client {
+            do {
+                saved = try await Task.detached(priority: .userInitiated) {
+                    try disk.thread(user.id, channelID: channel, rootID: rootID)
+                }.value
+            } catch { if self.client === client, !Task.isCancelled { showError(error) } }
+            guard self.client === client, !Task.isCancelled, channels.contains(where: { $0.id == channel }) else { return [] }
+        }
+        let recent = (warmTimeline(in: channel) ?? []).filter { $0.id == rootID || $0.rootID == rootID }
+        return merged(saved, recent)
     }
 
     func retainThread(_ page: [MMPost], rootID: String, in channel: String) throws {
@@ -684,7 +803,7 @@ final class ChatStore {
         }
     }
 
-    private func merged(_ existing: [MMPost], _ incoming: [MMPost]) -> [MMPost] {
+    func merged(_ existing: [MMPost], _ incoming: [MMPost]) -> [MMPost] {
         var byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
         for post in incoming { byID[post.id] = post }
         return byID.values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
@@ -711,9 +830,10 @@ extension ChatStore {
     func start() async {
         guard !started else { return }
         started = true
-        inbox.sendReply = { [weak self] text, channel, root, key in
+        inbox.sendReply = { [weak self] text, channel, root, key, unreadItem in
             guard let self else { throw CancellationError() }
-            return try await self.post(text: text, channelID: channel, rootID: root, stagingKey: key)
+            return try await self.post(text: text, channelID: channel, rootID: root, stagingKey: key,
+                                       unreadInboxItemID: unreadItem)
         }
         inbox.onChange = { [weak self] in
             guard let self, client != nil, user != nil else { return }
@@ -752,6 +872,7 @@ extension ChatStore {
         user = me
         attachments.configure(client: client, accountID: me.id)
         avatars.configure(client: client)
+        emoji.configure(client: client)
     }
 
     func apply(_ state: WorkspaceSnapshot, client: MattermostClient) {
@@ -903,8 +1024,51 @@ extension ChatStore {
         }
     }
 
+    func editMessage(_ text: String, postID: String) async throws {
+        guard let client else { throw MattermostError.invalidToken }
+        let updated = try await client.editMessage(text, postID: postID)
+        guard self.client === client else { throw CancellationError() }
+        applyPostEvent(updated, event: "post_edited")
+        contentRevision += 1
+    }
+
+    private func applyPostEvent(_ post: MMPost, event: String) {
+        channelRevisions[post.channelID, default: 0] += 1
+        let removed = event == "post_deleted"
+        if removed || event == "post_edited" { inbox.updateSentReply(post, removed: removed) }
+        if removed {
+            if started { WorkspaceIntegration.shared.removeIndex(for: post) }
+            attachments.removeAttachments(forPostID: post.id)
+            recentEvents.removeValue(forKey: post.id)
+            if let disk, let user {
+                do { try disk.deletePost(post.id, account: user.id) }
+                catch { showError(error) }
+            }
+        }
+        let isNew = event == "posted"
+        func applyingEvent(to previous: [MMPost]) -> [MMPost] {
+            if removed { return previous.filter { $0.id != post.id } }
+            if isNew || previous.contains(where: { $0.id == post.id }) { return merged(previous, [post]) }
+            return previous
+        }
+        if selectedID == post.channelID && (!isViewingHistory || !isNew) { posts = applyingEvent(to: posts) }
+        let prior = cachedPosts(in: post.channelID)
+        if isNew || prior.contains(where: { $0.id == post.id }) {
+            retainPosts(applyingEvent(to: prior), in: post.channelID)
+        } else if let disk, let user {
+            do {
+                if !removed { try disk.updateCachedPost(post, account: user.id) }
+                recentThreads[post.channelID] = try disk.recentThreads(user.id, channelID: post.channelID)[post.channelID]
+            } catch { showError(error) }
+        }
+        if event == "posted" && post.userID != user?.id { recentEvents[post.id] = post }
+        Task { await resolveAuthors([post]) }
+    }
+
     func receive(_ event: MMLiveEvent) {
         switch event.event {
+        case "emoji_added", "emoji_deleted":
+            emoji.reset()
         case "typing":
             guard let channel = event.channelID, let author = event.userID, author != user?.id else { return }
             let key = channel + "/" + author
@@ -916,35 +1080,7 @@ extension ChatStore {
             }
         case "posted", "post_edited", "post_deleted":
             if let post = event.post, channels.contains(where: { $0.id == post.channelID }) {
-                channelRevisions[post.channelID, default: 0] += 1
-                let removed = event.event == "post_deleted"
-                if removed {
-                    if started { WorkspaceIntegration.shared.removeIndex(for: post) }
-                    attachments.removeAttachments(forPostID: post.id)
-                    recentEvents.removeValue(forKey: post.id)
-                    if let disk, let user {
-                        do { try disk.deletePost(post.id, account: user.id) }
-                        catch { showError(error) }
-                    }
-                }
-                let isNew = event.event == "posted"
-                func applyingEvent(to previous: [MMPost]) -> [MMPost] {
-                    if removed { return previous.filter { $0.id != post.id } }
-                    if isNew || previous.contains(where: { $0.id == post.id }) { return merged(previous, [post]) }
-                    return previous
-                }
-                if selectedID == post.channelID && (!isViewingHistory || !isNew) { posts = applyingEvent(to: posts) }
-                let prior = cachedPosts(in: post.channelID)
-                if isNew || prior.contains(where: { $0.id == post.id }) {
-                    retainPosts(applyingEvent(to: prior), in: post.channelID)
-                } else if let disk, let user {
-                    do {
-                        if !removed { try disk.updateCachedPost(post, account: user.id) }
-                        recentThreads[post.channelID] = try disk.recentThreads(user.id, channelID: post.channelID)[post.channelID]
-                    } catch { showError(error) }
-                }
-                if event.event == "posted" && post.userID != user?.id { recentEvents[post.id] = post }
-                Task { await resolveAuthors([post]) }
+                applyPostEvent(post, event: event.event ?? "")
             }
             contentRevision += 1
             scheduleReconcile()
@@ -1068,8 +1204,8 @@ extension ChatStore {
                 try update { $0.uploadedIDs = ids }
             }
             try update { $0.failure = "Delivery is unconfirmed. Check the conversation before retrying." }
-            let post = try await client.send(entry.text, in: entry.channelID, pendingPostID: entry.id,
-                                             rootID: entry.rootID, fileIDs: entry.remoteFileIDs + ids)
+            let post = try await deliverPost(entry.text, in: entry.channelID, pendingID: entry.id, rootID: entry.rootID,
+                                             fileIDs: entry.remoteFileIDs + ids, unreadItem: entry.unreadInboxItemID, client: client)
             guard self.client === client, let i = queuedMessages.firstIndex(where: { $0.id == entry.id }) else {
                 throw CancellationError()
             }

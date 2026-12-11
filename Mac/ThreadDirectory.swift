@@ -88,7 +88,7 @@ struct InboxThreadsView: View {
         List(threads) { thread in
             Button { openThread(thread.post) } label: {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack { MessageInline.text(thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
+                    HStack { MessageText(source: thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
                         Spacer(); if thread.unreadReplies > 0 { Text("\(thread.unreadReplies)").bold().foregroundStyle(Color.accentColor) } }
                     Text(thread.lastReplyAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                 }.padding(.vertical, 5).contentShape(Rectangle())

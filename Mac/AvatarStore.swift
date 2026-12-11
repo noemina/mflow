@@ -8,8 +8,9 @@ import SwiftUI
 final class AvatarStore {
     private(set) var images: [String: NSImage] = [:]
     @ObservationIgnored private var requested: Set<String> = []
+    @ObservationIgnored private var retryAfter: [String: Date] = [:]
     @ObservationIgnored private var client: MattermostClient?
-    /// People the workspace already knows, so most pictures need no extra lookup.
+    /// Known upload timestamps let us reuse a versioned disk cache across sessions.
     @ObservationIgnored var knownUser: (String) -> MMUser? = { _ in nil }
     @ObservationIgnored private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
         .appending(path: "MFlow/avatars", directoryHint: .isDirectory)
@@ -18,21 +19,25 @@ final class AvatarStore {
         guard self.client !== client else { return }
         self.client = client
         requested = []
+        retryAfter = [:]
         images = [:]
     }
 
     func userImage(_ id: String) -> NSImage? {
-        let key = "u-" + id
+        let version = knownUser(id)?.pictureVersion ?? 0
+        let key = "u-\(id)-\(version)"
         if let image = images[key] { return image }
-        guard !id.isEmpty, let client, requested.insert(key).inserted else { return nil }
-        let known = knownUser(id)
+        guard !id.isEmpty, let client, (retryAfter[key] ?? .distantPast) <= .now,
+              requested.insert(key).inserted else { return nil }
         Task {
-            var user = known
-            if user == nil { user = try? await client.users(ids: [id])[id] }
-            guard let user, user.hasProfilePicture else { return }
-            let file = directory?.appending(path: "\(key)-\(user.pictureVersion)")
+            defer { if self.client === client { requested.remove(key) } }
+            let file = version > 0 ? directory?.appending(component: key) : nil
             if let file, let cached = NSImage(contentsOf: file) { store(cached, key, client); return }
-            guard let data = try? await client.profileImage(userID: id), let image = NSImage(data: data) else { return }
+            guard let data = try? await client.profileImage(userID: id), let image = NSImage(data: data) else {
+                if self.client === client { retryAfter[key] = .now.addingTimeInterval(15) }
+                return
+            }
+            guard self.client === client else { return }
             store(image, key, client)
             if let file, let directory {
                 try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

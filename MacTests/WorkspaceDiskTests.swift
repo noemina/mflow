@@ -29,13 +29,15 @@ final class WorkspaceDiskTests: XCTestCase {
         let disk = WorkspaceDisk(root: root)
         XCTAssertNil(try disk.load("me"))
 
-        let snapshot = try WorkspaceSnapshot(user: user("me"), channels: [channel("a"), channel("b")],
+        var snapshot = try WorkspaceSnapshot(user: user("me"), channels: [channel("a"), channel("b")],
                                             history: ["a": (1...401).map { post($0, in: "a") },
                                                       "b": [post(500, in: "b", message: "Root title"),
                                                             post(501, in: "b", root: "p500", message: "A reply")]])
+        snapshot.inbox = InboxSnapshot(userID: "me", localThreadReads: ["b": ["p500": Date(timeIntervalSince1970: 501)]])
         try disk.save(snapshot)
         let reload = WorkspaceDisk(root: root)
         let saved = try XCTUnwrap(reload.load("me"))
+        XCTAssertEqual(saved.inbox?.localThreadReads, snapshot.inbox?.localThreadReads)
         XCTAssertTrue(saved.history.isEmpty)
         XCTAssertEqual(saved.historyHasOlder, ["a": true, "b": false])
         let posts = try reload.history("me", channelID: "a")

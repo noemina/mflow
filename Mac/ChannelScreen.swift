@@ -25,7 +25,6 @@ struct ChannelScreen: View {
     @State private var searchFailure: String?
     @State private var savedIDs: Set<String> = []
     @State private var editPost: MMPost?
-    @State private var editText = ""
     @State private var deletePost: MMPost?
     @State private var pins: [MMPost] = []
     @State private var memberCount: Int?
@@ -38,6 +37,10 @@ struct ChannelScreen: View {
     @State private var bottomVisible = false
     @State private var loadedIndependentTimeline = false
     @State private var firstUnreadBoundary: Date?
+    @State private var positioned = false
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
+    @State private var reachedHistoryEnd = false
+    @State private var loadingNewer = false
     @State private var nearBottom = true
     @State private var showNew = false
 
@@ -45,6 +48,14 @@ struct ChannelScreen: View {
     private var draftKey: String { channel.id }
     private var title: String { (channel.isDM ? "" : "# ") + channel.workspaceTitle }
     private var reloadID: String { "\(store.revision(in: channel.id))-\(revision)" }
+    private var viewingHistory: Bool { independent ? independentAnchor != nil : store.isViewingHistory }
+    private var hasLatestPosts: Bool { !viewingHistory && (independent ? loadedIndependentTimeline : store.hasLoadedTimeline) }
+    private var readBoundary: Date? { firstUnreadBoundary ?? store.inbox.memberships[channel.id]?.lastViewedAt }
+    private var readyToPosition: Bool {
+        let loaded = independent ? loadedIndependentTimeline : store.hasLoadedTimeline
+        return (loaded || viewingHistory) &&
+            (readBoundary != nil || store.inbox.snapshot.hasLoadedMemberships || store.isOffline || store.inbox.lastRefreshFailed)
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -61,7 +72,7 @@ struct ChannelScreen: View {
         }
 
         .onChange(of: store.inbox.memberships[channel.id]?.lastViewedAt, initial: true) { _, date in
-            if firstUnreadBoundary == nil { firstUnreadBoundary = date }
+            if firstUnreadBoundary == nil || store.inbox.snapshot.keptUnread?.contains(channel.id) == true { firstUnreadBoundary = date }
         }
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
@@ -72,6 +83,14 @@ struct ChannelScreen: View {
             ToolbarItem { Button("Search", systemImage: "magnifyingglass") { search.toggle() }.keyboardShortcut("f").help("Search in conversation") }
             ToolbarItem { Button("Pinned Messages", systemImage: showPins ? "pin.fill" : "pin") { thread.wrappedValue = nil; showPins.toggle() }.help("Pinned messages") }
             ToolbarItem { Button("Files", systemImage: "paperclip", action: showFiles).help("Files in this conversation") }
+            ToolbarItem {
+                Menu("Read Status", systemImage: "envelope") {
+                    MarkMessageUnreadButton(store: store, channel: channel)
+                    Button("Mark Conversation as Read", systemImage: "envelope.open") {
+                        Task { await store.inbox.markRead(channel: channel, through: channel.lastPostAt) }
+                    }.disabled(store.isOffline)
+                }.help("Change conversation read status")
+            }
             if !independent || embedded {
                 ToolbarItem { OpenConversationWindowButton(route: .channel(channel.id)).labelStyle(.iconOnly) }
             }
@@ -79,33 +98,22 @@ struct ChannelScreen: View {
         .task(id: reloadID) {
             if independent { await refreshIndependent() }
         }
+        .onReceive(store.sentPosts) { post in
+            guard independent, independentAnchor == nil, post.channelID == channel.id else { return }
+            localPosts = store.merged(localPosts, [post])
+        }
         .task { await loadSavedIDs() }
         .task {
             if !channel.isDM { memberCount = try? await store.client?.memberCount(in: channel.id) }
         }
         .task(id: targetPostID) {
             if let targetPostID {
+                positioned = true
                 if independent { await navigateToPost(targetPostID) } else { selectedAnchor = targetPostID }
             }
         }
         .onChange(of: thread.wrappedValue) { _, root in if root != nil { showPins = false } }
-        .sheet(item: $editPost) { post in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Edit message").font(.headline)
-                TextEditor(text: $editText).frame(minHeight: 110).font(.body)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-                HStack { Spacer(); Button("Cancel") { editPost = nil }
-                    Button("Save") {
-                        mutate {
-                            guard let client = store.client else { return }
-                            try await client.editMessage(editText, postID: post.id)
-                            editPost = nil
-                        }
-                    }.keyboardShortcut(.defaultAction)
-                        .disabled(editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && post.files.isEmpty)
-                }
-            }.padding(18).frame(width: 420)
-        }
+        .sheet(item: $editPost) { EditMessageSheet(store: store, post: $0) }
         .confirmationDialog("Delete this message?", isPresented: Binding(get: { deletePost != nil }, set: { if !$0 { deletePost = nil } }),
                             presenting: deletePost) { post in
             Button("Delete", role: .destructive) { mutate { try await store.client?.deleteMessage(post.id) } }
@@ -128,6 +136,7 @@ struct ChannelScreen: View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
         let allPosts = posts
         let timelinePosts = ThreadSummary.roots(in: allPosts)
+        let firstUnreadID = UnreadMessagesDivider.firstUnread(in: timelinePosts, after: readBoundary)?.id
         let threads = ThreadSummary.summaries(in: allPosts) { store.inbox.snapshot.threads[$0]?.unreadReplies ?? 0 }
         if timelinePosts.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
             ProgressView("Loading messages…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -150,39 +159,53 @@ struct ChannelScreen: View {
                         ForEach(Array(timelinePosts.enumerated()), id: \.element.id) { index, post in
                             let prior = index > 0 ? timelinePosts[index - 1] : nil
                             let day = prior.map { !Calendar.current.isDate($0.createdAt, inSameDayAs: post.createdAt) } ?? true
-                            let lastViewed = firstUnreadBoundary
-                            let unread = lastViewed.map { boundary in
-                                boundary.timeIntervalSince1970 > 0 && post.createdAt > boundary && (prior?.createdAt ?? .distantPast) <= boundary
-                            } ?? false
+                            let unread = post.id == firstUnreadID
                             let grouped = !day && !unread && prior?.userID == post.userID &&
                                 post.createdAt.timeIntervalSince(prior?.createdAt ?? .distantPast) < 300
                             VStack(alignment: .leading, spacing: 0) {
+                                if unread { UnreadMessagesDivider() }
                                 if day { dayPill(post.createdAt) }
-                                if unread { newDivider }
                                 ChannelMessageRow(post: post, channel: channel, context: allPosts, store: store, grouped: grouped,
                                                   saved: savedIDs.contains(post.id), thread: threads[post.id],
                                                   threadOpen: thread.wrappedValue == post.id, openThread: { showPins = false; thread.wrappedValue = post.rootID.isEmpty ? post.id : post.rootID },
                                                   react: { name, add in react(name, add: add, post: post) },
                                                   save: { toggleSave(post) }, pin: { togglePin(post) },
-                                                  edit: { editText = post.message; editPost = post },
+                                                  edit: { editPost = post },
                                                   delete: { deletePost = post })
                             }.id(post.id)
                         }
                         Color.clear.frame(height: 8).id("timeline-bottom")
                             .onScrollVisibilityChange { bottomVisible = $0 }
-                    }.padding(.horizontal, 8)
+                        if viewingHistory && !reachedHistoryEnd {
+                            Button("Load newer messages") { Task { await loadNewer() } }
+                                .buttonStyle(.borderless).disabled(loadingNewer).padding(.bottom, 8)
+                        }
+                    }.scrollTargetLayout().padding(.horizontal, 8)
+                        .overlay(alignment: .bottom) {
+                            ConversationBottomProximity { near in nearBottom = near; if near { showNew = false } }
+                        }
                 }
-                .onScrollGeometryChange(for: Bool.self, of: { geometry in
-                    geometry.contentSize.height - geometry.visibleRect.maxY < 85
-                }) { _, atBottom in nearBottom = atBottom; if atBottom { showNew = false } }
+                .scrollPosition($scrollPosition)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .onChange(of: firstUnreadID, initial: true) { _, id in
+                    // A cached transcript can open at the marker while its latest page is in flight.
+                    guard !readyToPosition, !positioned, targetPostID == nil else { return }
+                    if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
+                    else { scrollPosition.scrollTo(edge: .bottom) }
+                }
+                .onScrollPhaseChange { _, phase in if phase == .interacting { positioned = true } }
+                .task(id: readyToPosition) {
+                    guard readyToPosition, !positioned, targetPostID == nil else { return }
+                    await positionOnOpen()
+                }
                 .onChange(of: posts.last?.id, initial: true) { old, new in
                     guard new != nil else { return }
                     if let anchor = selectedAnchor, let row = timelineRow(for: anchor) {
                         reader.scrollTo(row, anchor: .center)
                         selectedAnchor = nil
-                    } else if old == nil || old == new || nearBottom {
+                    } else if old != new, positioned, !viewingHistory, nearBottom {
                         reader.scrollTo("timeline-bottom", anchor: .bottom)
-                    } else { showNew = true }
+                    } else if old != new, positioned, !viewingHistory { showNew = true }
                 }
                 .onChange(of: selectedAnchor) { _, id in
                     if let id, let row = timelineRow(for: id) {
@@ -202,8 +225,11 @@ struct ChannelScreen: View {
                 HStack { Image(systemName: "clock.arrow.circlepath"); Text("Message history"); Spacer()
                     Button("Back to latest") {
                         Task {
+                            positioned = true
+                            reachedHistoryEnd = false
                             if independent { independentAnchor = nil; await refreshIndependent() }
                             else { await store.returnToLatest() }
+                            selectedAnchor = ThreadSummary.roots(in: posts).last?.id
                         }
                     }
                 }.padding(.horizontal).padding(.vertical, 5).background(.bar)
@@ -225,7 +251,9 @@ struct ChannelScreen: View {
                     }
                     ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
                                     placeholder: "Message \(title)", text: composerText,
-                                    isSending: sending || store.isSubmittingDraft(draftKey), send: submit)
+                                    isSending: sending || store.isSubmittingDraft(draftKey), send: submit,
+                                    autofocus: thread.wrappedValue == nil && !showPins,
+                                    latestPosts: hasLatestPosts ? posts : [])
                 }
                 .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
             }
@@ -239,13 +267,13 @@ struct ChannelScreen: View {
         }
     }
     private var visibleLatestPost: MMPost? {
-        let live = independent ? loadedIndependentTimeline && independentAnchor == nil : store.hasLoadedTimeline && !store.isViewingHistory
-        guard windowState == .key, enabled, bottomVisible, live, !store.isOffline else { return nil }
+        guard positioned, windowState == .key, enabled, bottomVisible, hasLatestPosts, !store.isOffline else { return nil }
         return posts.last
     }
     @ViewBuilder private var inspectorContent: some View {
         if let threadID = thread.wrappedValue {
-            ChannelThread(store: store, channel: channel, rootID: threadID, close: { thread.wrappedValue = nil })
+            ChannelThread(store: store, channel: channel, rootID: threadID, close: { thread.wrappedValue = nil },
+                          targetReplyID: targetPostID != threadID ? targetPostID : nil)
                 .id(threadID)
         } else if showPins {
             VStack(alignment: .leading) {
@@ -272,14 +300,6 @@ struct ChannelScreen: View {
             .background(.regularMaterial, in: Capsule()).overlay { Capsule().strokeBorder(.quaternary) }
             .frame(maxWidth: .infinity).padding(.vertical, 8)
             .accessibilityAddTraits(.isHeader)
-    }
-    private var newDivider: some View {
-        HStack(spacing: 8) {
-            Rectangle().fill(Color.accentColor.opacity(0.45)).frame(height: 1)
-            Text("New").font(.caption.bold()).foregroundStyle(Color.accentColor)
-        }
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .accessibilityElement(children: .ignore).accessibilityLabel("New since you were last here")
     }
     /// The timeline row that stands for a post. A reply is represented by its thread's first message, and its thread opens.
     private func timelineRow(for id: String) -> String? {
@@ -327,7 +347,60 @@ struct ChannelScreen: View {
         if !Task.isCancelled { searching = false }
     }
 
+    private func positionOnOpen() async {
+        let rows = ThreadSummary.roots(in: posts)
+        var anchor = UnreadMessagesDivider.firstUnread(in: rows, after: readBoundary)
+        var fetchedContext: [MMPost] = []
+        if let boundary = readBoundary, boundary.timeIntervalSince1970 > 0 {
+            let hasOlder = independent ? localCanPage : store.canLoadOlder
+            if hasOlder, let first = rows.first, first.createdAt > boundary,
+               !store.isOffline, let client = store.client, let userID = store.user?.id {
+                do {
+                    let context = try await client.unreadTimeline(userID: userID, channelID: channel.id)
+                    try Task.checkCancellation()
+                    guard !positioned, targetPostID == nil, selectedAnchor == nil, store.client === client else { return }
+                    if let firstUnread = context.first(where: { $0.rootID.isEmpty && $0.createdAt > boundary }) {
+                        if !rows.contains(where: { $0.id == firstUnread.id }) {
+                            if independent {
+                                independentAnchor = firstUnread.id
+                                localPosts = context
+                                localCanPage = true
+                            } else { store.showUnreadContext(context, in: channel.id) }
+                            fetchedContext = context
+                        }
+                        anchor = firstUnread
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                }
+            }
+        }
+        guard !Task.isCancelled, !positioned, targetPostID == nil else { return }
+        positioned = true
+        // Top alignment naturally stops at the bottom edge for a short unread tail.
+        if let anchor { scrollPosition.scrollTo(id: anchor.id, anchor: .top) }
+        else { scrollPosition.scrollTo(edge: .bottom) }
+        if !fetchedContext.isEmpty { await store.resolveAuthors(fetchedContext) }
+    }
+
+    private func loadNewer() async {
+        guard let client = store.client, let last = posts.last, !loadingNewer else { return }
+        loadingNewer = true
+        defer { loadingNewer = false }
+        do {
+            let page = try await client.timeline(after: last.id, in: channel.id)
+            guard !Task.isCancelled, store.client === client, viewingHistory, posts.last?.id == last.id else { return }
+            if independent {
+                let known = Set(localPosts.map(\.id))
+                localPosts += page.filter { !known.contains($0.id) }
+            } else { store.appendHistory(page, after: last.id, in: channel.id) }
+            reachedHistoryEnd = page.count < MattermostClient.pageSize || posts.last?.id == last.id
+            await store.resolveAuthors(page)
+        } catch { if !Task.isCancelled { presentationError = error.localizedDescription } }
+    }
+
     private func navigateToPost(_ id: String) async {
+        reachedHistoryEnd = false
         if posts.contains(where: { $0.id == id }) { selectedAnchor = id; return }
         if !independent { store.jump(channelID: channel.id, postID: id); return }
         independentAnchor = id
@@ -337,20 +410,29 @@ struct ChannelScreen: View {
     private func refreshIndependent() async {
         guard let client = store.client else { return }
         if localPosts.isEmpty {
-            localPosts = store.cachedPosts(in: channel.id)
-            localCanPage = store.cachedHasOlder(in: channel.id) ?? false
             loading = true
+            let cached = await store.loadCachedTimeline(in: channel.id)
+            guard !Task.isCancelled, store.client === client else { return }
+            localPosts = localPosts.isEmpty ? cached : store.merged(cached, localPosts)
+            localCanPage = store.cachedHasOlder(in: channel.id) ?? false
         }
         defer { if !Task.isCancelled { loading = false } }
         do {
             if let anchor = independentAnchor {
                 let page = try await client.context(around: anchor, in: channel.id)
                 try Task.checkCancellation()
-                localPosts = page; localCanPage = true
+                guard independentAnchor == anchor else { return }
+                // Keep pages loaded on either side when an event refreshes this historical window.
+                if localPosts.contains(where: { $0.id == anchor }), let first = page.first, let last = page.last {
+                    let outside = localPosts.filter { ($0.createdAt, $0.id) < (first.createdAt, first.id) ||
+                        ($0.createdAt, $0.id) > (last.createdAt, last.id) }
+                    localPosts = store.merged(outside, page)
+                } else { localPosts = page; localCanPage = true }
             } else {
                 let boundary = store.timelineBoundary(for: localPosts, in: channel.id)
                 let page = try await store.latestPage(in: channel.id, using: client)
                 try Task.checkCancellation()
+                guard independentAnchor == nil else { return }
                 localPosts = store.reconcile(page, with: localPosts, boundary: boundary)
                 loadedIndependentTimeline = true
                 if !page.hasOlder || !boundary.overlaps(page) { localCanPage = page.hasOlder }
@@ -379,7 +461,6 @@ struct ChannelScreen: View {
         sending = true; defer { sending = false }
         do {
             _ = try await store.post(text: text, channelID: channel.id, stagingKey: draftKey)
-            await refreshIndependent()
         } catch { presentationError = error.localizedDescription }
     }
     private func refreshPins() async {

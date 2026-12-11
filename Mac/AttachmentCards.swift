@@ -166,14 +166,31 @@ struct AttachmentCard: View {
                 emphasizeSelection && state?.selectedID == file.id ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.separator),
                 lineWidth: emphasizeSelection && state?.selectedID == file.id ? 1.6 : 0.7)
         }
-        .contentShape(Rectangle())
-        .focusable().focused($keyboardFocus)
+        .contentShape(.rect(cornerRadius: 11))
+        .focusable().focusEffectDisabled().focused($keyboardFocus)
         .onChange(of: keyboardFocus) { if keyboardFocus { state?.select(file, among: context, owner: spaceOwner) } }
+        .onChange(of: state?.selectedID) { if state?.selectedID != file.id { keyboardFocus = false } }
+        .onKeyPress(.space, phases: .down) { press in
+            guard press.modifiers.isEmpty, keyboardFocus else { return .ignored }
+            store.quickLook(file, among: context, in: state)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            guard state?.selectedID == file.id else { return .ignored }
+            state?.deselect()
+            keyboardFocus = false
+            return .handled
+        }
         .onTapGesture(count: 2) { store.open(file) }
         .onTapGesture {
-            keyboardFocus = true
-            state?.select(file, among: context, owner: spaceOwner)
-            if NSEvent.modifierFlags.contains(.option), plot { store.pin(file) }
+            if NSEvent.modifierFlags.contains(.option), plot { store.pin(file); return }
+            if state?.selectionAtMouseDown == file.id {
+                state?.deselect()
+                keyboardFocus = false
+            } else {
+                keyboardFocus = true
+                state?.select(file, among: context, owner: spaceOwner)
+            }
         }
         .onHover { hovering in
             state?.hover(file, among: context, inside: hovering)

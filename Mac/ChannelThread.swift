@@ -7,6 +7,7 @@ struct ChannelThread: View {
     let rootID: String
     var close: (() -> Void)? = nil
     var embedded = false
+    var targetReplyID: String?
     @Environment(\.controlActiveState) private var windowState
     @Environment(\.isEnabled) private var enabled
     @State private var bottomVisible = false
@@ -17,6 +18,10 @@ struct ChannelThread: View {
     @State private var sending = false
     @State private var loading = true
     @State private var loadedLatest = false
+    @State private var positioned = false
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
+    @State private var checkedMembership = false
+    @State private var openingReadBoundary: Date?
     @State private var followTeam: String?
     @State private var followError: String?
     @State private var updatingFollow = false
@@ -41,7 +46,10 @@ struct ChannelThread: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let boundary = checkedMembership ? openingReadBoundary : store.inbox.threadReadDate(rootID, in: channel.id)
+        let firstUnreadID = UnreadMessagesDivider.firstUnread(in: posts, after: boundary, excluding: rootID)?.id
+        let readyToPosition = checkedMembership && (loadedLatest || store.isOffline || (!loading && errorText != nil))
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Thread").font(.headline)
@@ -70,40 +78,52 @@ struct ChannelThread: View {
                 }.foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 6)
             }
             if let errorText { Text(errorText).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 6) }
-            if loading && posts.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).safeAreaInset(edge: .bottom, spacing: 0) { composer } }
+            if loading && posts.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
                             ForEach(posts) { post in
-                                HStack(alignment: .top, spacing: 7) {
-                                    let name = store.users[post.userID]?.displayName ?? "Member"
-                                    WorkspaceAvatar(name: name, id: post.userID, size: 26, user: post.userID)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack { Text(verbatim: name).fontWeight(.semibold); Text(post.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary) }
-                                        if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
-                                        if !post.fileIDs.isEmpty || !post.files.isEmpty { PostAttachments(post: post, context: posts, store: store.attachments) }
+                                VStack(alignment: .leading, spacing: 8) {
+                                    if post.id == firstUnreadID { UnreadMessagesDivider() }
+                                    message(post)
+                                    if post.id == rootID {
+                                        HStack(spacing: 8) {
+                                            Text("^[\(max(0, posts.count - 1)) reply](inflect: true)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                            Rectangle().fill(.quaternary).frame(height: 1)
+                                        }
                                     }
-                                }.contextMenu { CopyMessageLink(channel: channel, postID: post.id) }
-                                .id(post.id)
-                                if post.id == rootID {
-                                    HStack(spacing: 8) {
-                                        Text("^[\(max(0, posts.count - 1)) reply](inflect: true)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                        Rectangle().fill(.quaternary).frame(height: 1)
-                                    }
-                                }
+                                }.id(post.id)
                             }
                             Color.clear.frame(height: 2).id("thread-bottom")
                                 .onScrollVisibilityChange { bottomVisible = $0 }
-                        }.padding(14)
+                        }.scrollTargetLayout().padding(14)
+                            .overlay(alignment: .bottom) {
+                                ConversationBottomProximity { near in
+                                    nearBottom = near
+                                    if near { showNewReplies = false }
+                                }
+                            }
                     }
-                    .safeAreaInset(edge: .bottom, spacing: 0) { composer }
-                    .onScrollGeometryChange(for: Bool.self, of: { geometry in
-                        geometry.contentSize.height - geometry.visibleRect.maxY < 85
-                    }) { _, atBottom in
-                        nearBottom = atBottom
-                        if atBottom { showNewReplies = false }
+                    .scrollPosition($scrollPosition)
+                    .defaultScrollAnchor(.bottom, for: .initialOffset)
+                    .onChange(of: posts.first { $0.id == targetReplyID }?.id, initial: true) { _, id in
+                        guard let id else { return }
+                        positioned = true
+                        scrollPosition.scrollTo(id: id, anchor: .center)
                     }
+                    .onChange(of: firstUnreadID, initial: true) { _, id in
+                        guard !readyToPosition, !positioned, targetReplyID == nil else { return }
+                        if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
+                        else { scrollPosition.scrollTo(edge: .bottom) }
+                    }
+                    .onChange(of: readyToPosition, initial: true) { _, ready in
+                        guard ready, !positioned, !posts.isEmpty, !posts.contains(where: { $0.id == targetReplyID }) else { return }
+                        positioned = true
+                        if let firstUnreadID { scrollPosition.scrollTo(id: firstUnreadID, anchor: .top) }
+                        else { scrollPosition.scrollTo(edge: .bottom) }
+                    }
+                    .onScrollPhaseChange { _, phase in if phase == .interacting { positioned = true } }
                     .onChange(of: scrollToReplyID) { _, _ in
                         proxy.scrollTo("thread-bottom", anchor: .bottom)
                     }
@@ -115,13 +135,20 @@ struct ChannelThread: View {
                     }
                 }
             }
-        }.onAppear { store.openedThread(rootID, in: channel.id) }
+        }
+            .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+            .onAppear { store.openedThread(rootID, in: channel.id) }
+            .onReceive(store.sentPosts) { post in
+                guard post.channelID == channel.id, post.rootID == rootID else { return }
+                display(store.merged(posts, [post]))
+            }
             .task(id: store.revision(in: channel.id)) { await refresh() }
             .task(id: visibleLatestReply?.id) {
                 guard let latest = visibleLatestReply else { return }
                 do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
                 guard visibleLatestReply?.id == latest.id else { return }
-                await store.inbox.viewedLatest(channel: channel, rootID: rootID, through: latest.createdAt)
+                store.inbox.rememberThreadRead(rootID, in: channel.id, through: latest.createdAt)
+                if isFollowing { await store.inbox.viewedLatest(channel: channel, rootID: rootID, through: latest.createdAt) }
             }
             .task(id: FollowRequest(root: rootID, user: store.user?.id, inboxUser: store.inbox.snapshot.userID,
                                     offline: store.isOffline, revision: store.threadFollowRevision)) {
@@ -129,15 +156,29 @@ struct ChannelThread: View {
             }
             .attachmentDropTarget(store: store.attachments, key: key)
     }
+    private func message(_ post: MMPost) -> some View {
+        let name = store.users[post.userID]?.displayName ?? "Member"
+        return HStack(alignment: .top, spacing: 7) {
+            WorkspaceAvatar(name: name, id: post.userID, size: 26, user: post.userID)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack { Text(verbatim: name).fontWeight(.semibold); Text(post.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary) }
+                if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
+                if !post.fileIDs.isEmpty || !post.files.isEmpty { PostAttachments(post: post, context: posts, store: store.attachments) }
+            }
+        }.contextMenu {
+            MarkMessageUnreadButton(store: store, channel: channel, post: post)
+            CopyMessageLink(channel: channel, postID: post.id)
+        }
+    }
     private var composer: some View {
         ChannelComposer(store: store, key: key, channelID: channel.id, rootID: rootID, placeholder: "Reply in thread…",
                         text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
-                        isSending: sending || store.isSubmittingDraft(key), send: submit)
+                        isSending: sending || store.isSubmittingDraft(key), send: submit,
+                        latestPosts: loadedLatest ? posts : [])
             .padding(.horizontal, 10).padding(.bottom, 10).padding(.top, 6)
     }
     private var visibleLatestReply: MMPost? {
-        guard windowState == .key, enabled, bottomVisible, loadedLatest, !store.isOffline, errorText == nil,
-              followTeam != nil, isFollowing else { return nil }
+        guard positioned, windowState == .key, enabled, bottomVisible, loadedLatest, !store.isOffline, errorText == nil else { return nil }
         return posts.last
     }
     private struct FollowRequest: Equatable {
@@ -155,24 +196,26 @@ struct ChannelThread: View {
         followError = nil
         do { followTeam = try await store.refreshThreadMembership(rootID, in: channel) }
         catch { if !Task.isCancelled { followError = error.localizedDescription } }
+        if !Task.isCancelled, !checkedMembership {
+            openingReadBoundary = store.inbox.threadReadDate(rootID, in: channel.id)
+            checkedMembership = true
+        }
     }
     private func refresh() async {
         guard let client = store.client else { return }
         if posts.isEmpty {
-            posts = store.cachedThread(rootID, in: channel.id)
+            let cached = await store.cachedThread(rootID, in: channel.id)
+            guard !Task.isCancelled, store.client === client else { return }
+            posts = posts.isEmpty ? cached : store.merged(cached, posts)
         }
         do {
+            let known = Set(posts.map(\.id))
             let fetched = try await client.thread(rootID)
             try Task.checkCancellation()
             guard store.client === client else { return }
-            let refreshed = fetched.filter { $0.channelID == channel.id }
-            if let prior = posts.last, let latest = refreshed.last,
-               (prior.createdAt, prior.id) < (latest.createdAt, latest.id) {
-                // Use the scroll position before the appended replies change the content height.
-                if nearBottom || bottomVisible { scrollToReplyID = latest.id }
-                else { showNewReplies = true }
-            }
-            posts = refreshed
+            let concurrent = posts.filter { !known.contains($0.id) }
+            let refreshed = store.merged(concurrent, fetched.filter { $0.channelID == channel.id })
+            display(refreshed)
             try store.retainThread(refreshed, rootID: rootID, in: channel.id)
             loadedLatest = true
             await store.resolveAuthors(posts)
@@ -180,13 +223,20 @@ struct ChannelThread: View {
         } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
         if !Task.isCancelled { loading = false }
     }
+    private func display(_ refreshed: [MMPost]) {
+        if positioned, let prior = posts.last, let latest = refreshed.last,
+           (prior.createdAt, prior.id) < (latest.createdAt, latest.id) {
+            if nearBottom || bottomVisible { scrollToReplyID = latest.id }
+            else { showNewReplies = true }
+        }
+        posts = refreshed
+    }
     private func submit() async {
         guard !sending else { return }
         let text = store.draftText(in: key); sending = true
         defer { sending = false }
         do {
             _ = try await store.post(text: text, channelID: channel.id, rootID: rootID, stagingKey: key)
-            await refresh()
         } catch { errorText = error.localizedDescription }
     }
     private func toggleFollow() async {

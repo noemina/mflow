@@ -25,6 +25,19 @@ final class TeamReadTests: XCTestCase {
         XCTAssertEqual(state?.threadReads.sorted(), ["alpha/read/1700000000123", "beta/read/1700000000456"])
     }
 
+    func testSectionReadIsLimitedToSelectedChannelsAndTheirThreads() async throws {
+        let host = "section.invalid"
+        defer { TeamReadTransport.sessions.withLock { $0[host] = nil } }
+        let client = try makeClient(host: host)
+        let plan = try await client.prepareTeamRead("team", userID: "reader", channelIDs: ["quiet", "direct", "foreign"])
+        XCTAssertEqual(plan.channelCount, 1)
+        XCTAssertEqual(plan.threadCount, 1)
+        try await client.markTeamRead(plan, collapsed: false)
+        let state = TeamReadTransport.sessions.withLock { $0[host] }
+        XCTAssertEqual(state?.channelViews, ["quiet"])
+        XCTAssertEqual(state?.threadReads, ["beta/read/1700000000456"])
+    }
+
     func testRetryAfterPartialFailureReadsOnlyRemainingWork() async throws {
         let host = "retry.invalid"
         TeamReadTransport.sessions.withLock { $0[host] = .init(failOnceOnBeta: true) }

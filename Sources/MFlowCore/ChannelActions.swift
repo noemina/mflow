@@ -10,7 +10,7 @@ private struct ChannelPostList: Decodable {
 }
 
 extension MattermostClient {
-    /// The picture a person uploaded. Ask only when `MMUser.hasProfilePicture`; otherwise the server draws initials.
+    /// The server's current image for a person, including externally managed pictures.
     public func profileImage(userID: String) async throws -> Data {
         try await image(["users", userID, "image"])
     }
@@ -22,6 +22,25 @@ extension MattermostClient {
             if case .http(status: 404, message: _) = error { return nil }
             throw error
         }
+    }
+
+    public func customEmoji() async throws -> [MMEmoji] {
+        var catalog: [MMEmoji] = []
+        var page = 0
+        while true {
+            let next: [MMEmoji] = try await get(["emoji"], query: [
+                URLQueryItem(name: "page", value: String(page)),
+                URLQueryItem(name: "per_page", value: "200"),
+                URLQueryItem(name: "sort", value: "name")
+            ])
+            catalog.append(contentsOf: next)
+            if next.count < 200 { return catalog }
+            page += 1
+        }
+    }
+
+    public func emojiImage(id: String) async throws -> Data {
+        try await image(["emoji", id, "image"])
     }
 
     private func image(_ path: [String]) async throws -> Data {
@@ -48,6 +67,14 @@ extension MattermostClient {
         return Dictionary(posts.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest }).values.sorted {
             ($0.createdAt, $0.id) < ($1.createdAt, $1.id)
         }
+    }
+
+    public func timeline(after postID: String, in channelID: String) async throws -> [MMPost] {
+        let page: ChannelPostList = try await get(["channels", channelID, "posts"], query: [
+            .init(name: "after", value: postID), .init(name: "per_page", value: String(Self.pageSize)),
+            .init(name: "collapsedThreads", value: "true"), .init(name: "skipFetchThreads", value: "true")
+        ])
+        return page.ordered.filter { $0.channelID == channelID }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
     }
 
     public func searchMessages(_ terms: String, teamID: String? = nil, page: Int = 0) async throws -> [MMPost] {

@@ -31,11 +31,22 @@ final class AttachmentWindowState {
     var hoveredID: String?
     var selectedFiles: [MMFile] = []
     var hoveredFiles: [MMFile] = []
+    @ObservationIgnored private(set) var selectionAtMouseDown: String?
     private(set) var spaceOwner: UUID?
     var previewRequest: AttachmentStore.PreviewRequest?
 
     func select(_ file: MMFile, among files: [MMFile], owner: UUID? = nil) {
         spaceOwner = owner; selectedID = file.id; selectedFiles = files
+    }
+    func deselect() {
+        selectedID = nil
+        selectedFiles = []
+    }
+    func mouseDown() {
+        // A focusable card can gain keyboard focus between mouse-down and
+        // recognition of its single-click gesture.
+        selectionAtMouseDown = selectedID
+        if hoveredID == nil { deselect() }
     }
     func claimSpace(for owner: UUID) {
         if spaceOwner != owner { resetFocus(); spaceOwner = owner }

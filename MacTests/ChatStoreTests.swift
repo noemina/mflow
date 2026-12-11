@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import os
 import XCTest
@@ -37,7 +38,15 @@ final class ChatStoreTests: XCTestCase {
                                                WorkspaceTeam(id: "b", name: "Physics (cms)")])
         let team = try XCTUnwrap(store.workspaceTeams.first)
         store.requestTeamRead(team)
-        XCTAssertEqual(store.teamReadRequest, team)
+        XCTAssertEqual(store.teamReadRequest?.teamIDs, [team.id])
+        XCTAssertNil(store.teamReadRequest?.channelIDs)
+
+        store.requestRead(WorkspaceReadScope(channels: channels, team: team))
+        XCTAssertEqual(store.teamReadRequest?.teamIDs, ["a"])
+        XCTAssertEqual(store.teamReadRequest?.channelIDs, ["one", "three"])
+        store.requestRead(WorkspaceReadScope(channels: channels, team: nil))
+        XCTAssertEqual(store.teamReadRequest?.teamIDs, ["a", "b"])
+        XCTAssertEqual(store.teamReadRequest?.channelIDs, ["one", "two", "three"])
         XCTAssertEqual(store.navigation, .channel("two"))
         XCTAssertFalse(store.markingTeamRead)
     }
@@ -50,10 +59,14 @@ final class ChatStoreTests: XCTestCase {
         let initial = post("p1", by: "peer", text: "First message", time: 1)
         let mine = post("p2", by: "me", text: "My reply", time: 2)
         let reply = post("p3", by: "peer", text: "Received", time: 3)
+        var deliveries: [MMPost] = []
+        let observer = store.sentPosts.sink { deliveries.append($0) }
+        defer { observer.cancel() }
 
         let client = try client(steps: [
             Step("GET", "users/me", me),
             Step("GET", "users/me/channels", [group("c1", time: 2), group("c2", time: 1)]),
+            Step("POST", "users/group_channels", [:]),
             Step("GET", "channels/c1/posts", page([initial])),
             Step("POST", "users/ids", [peer]),
             Step("POST", "posts", ["message": "Unavailable"], status: 503),
@@ -76,10 +89,12 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(store.draft, "My reply")
         await store.send()
         XCTAssertNotNil(store.errorMessage)
+        XCTAssertTrue(deliveries.isEmpty)
         XCTAssertEqual(store.draft, "My reply")
         await store.send()
         XCTAssertEqual(store.draft, "")
         XCTAssertEqual(store.posts.map(\.id), ["p2"])
+        XCTAssertEqual(deliveries, store.posts, "Other windows receive the confirmed post without a socket echo.")
 
         await store.reloadPosts()
         XCTAssertEqual(store.posts.map(\.id), ["p1", "p2", "p3"])
@@ -89,6 +104,22 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertTrue(store.channels.isEmpty)
         XCTAssertTrue(store.posts.isEmpty)
         XCTAssertNotNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testOwnAvatarLoadsWithoutAPictureTimestamp() async throws {
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="))
+        let connection = try client(steps: [
+            Step("GET", "users/me", ["id": "me", "username": "sam"]),
+            Step("GET", "users/me/image", data: png)
+        ])
+        let store = ChatStore()
+        try await store.connect(connection)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while store.avatars.userImage("me") == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(store.avatars.userImage("me"))
     }
 
     @MainActor
@@ -102,6 +133,7 @@ final class ChatStoreTests: XCTestCase {
         let client = try client(steps: [
             Step("GET", "users/me", ["id": "me", "username": "sam"]),
             Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("POST", "users/group_channels", [:]),
             Step("GET", "channels/c1/posts", page([third, second], previous: "p1")),
             Step("GET", "channels/c1/posts", page([first])),
             Step("GET", "channels/c1/posts", page([edited, second], previous: "p1")),
@@ -135,8 +167,10 @@ final class ChatStoreTests: XCTestCase {
         let connection = try client(steps: [
             Step("GET", "users/me", me),
             Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("POST", "users/group_channels", [:]),
             Step("POST", "posts", [:], networkError: .notConnectedToInternet),
             Step("GET", "users/me/channels", [group("c1", time: 2)]),
+            Step("POST", "users/group_channels", [:]),
             Step("POST", "posts", received, status: 201)
         ])
         let first = newStore()
@@ -173,6 +207,7 @@ final class ChatStoreTests: XCTestCase {
         let connection = try client(steps: [
             Step("GET", "users/me", ["id": "me", "username": "sam"]),
             Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("POST", "users/group_channels", [:]),
             Step("POST", "posts", [:], networkError: .networkConnectionLost)
         ])
         try await store.connect(connection)
@@ -189,6 +224,38 @@ final class ChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testColdConversationSelectionDefersDiskReadsAndWarmRevisitsShowPostsImmediately() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        let decoder = JSONDecoder()
+        let me = try decoder.decode(MMUser.self, from: Data(#"{"id":"me","username":"sam"}"#.utf8))
+        let channels = try ["c1", "c2"].map {
+            try decoder.decode(MMChannel.self, from: JSONSerialization.data(withJSONObject: group($0, time: 1)))
+        }
+        let message = MMPost(pendingID: "p2", channelID: "c2", userID: "me", message: "Cached conversation",
+                             rootID: nil, createdAt: Date(timeIntervalSince1970: 1))
+        try disk.save(WorkspaceSnapshot(user: me, channels: channels, history: ["c2": [message]]))
+        let store = ChatStore(disk: disk)
+        let connection = try client(steps: [Step("GET", "channels/c2/posts", [:], networkError: .notConnectedToInternet)])
+        store.apply(try XCTUnwrap(disk.load("me")), client: connection)
+
+        store.select("c1")
+        store.select("c2")
+        XCTAssertNil(disk.warmHistory("me", channelID: "c1"))
+        XCTAssertNil(disk.warmHistory("me", channelID: "c2"))
+        await store.reloadPosts()
+        XCTAssertEqual(store.posts, [message])
+        XCTAssertNil(disk.warmHistory("me", channelID: "c1"))
+
+        store.select("c1")
+        XCTAssertTrue(store.posts.isEmpty)
+        store.select("c2")
+        XCTAssertEqual(store.posts, [message])
+        XCTAssertFalse(store.isLoadingPosts)
+    }
+
+    @MainActor
     func testReconnectedLivePostDoesNotBridgeGapInCachedTimeline() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -198,6 +265,7 @@ final class ChatStoreTests: XCTestCase {
         let connection = try client(steps: [
             Step("GET", "users/me", ["id": "me", "username": "sam"]),
             Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("POST", "users/group_channels", [:]),
             Step("GET", "channels/c1/posts", page([post("p1", by: "me", text: "Old", time: 1)])),
             Step("GET", "channels/c1/posts", page([live, post("p4", by: "me", text: "New", time: 4)], previous: "p3"))
         ])
@@ -225,6 +293,7 @@ final class ChatStoreTests: XCTestCase {
         let connection = try client(steps: [
             Step("GET", "users/me", ["id": "me", "username": "sam"]),
             Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("POST", "users/group_channels", [:]),
             Step("GET", "channels/c1/posts", page([post("prior", by: "peer", text: "First", time: 1)])),
             Step("POST", "users/ids", [peer])
         ])
@@ -261,6 +330,7 @@ final class ChatStoreTests: XCTestCase {
         let connection = try client(steps: [
             Step("GET", "users/me", me),
             Step("GET", "users/sam/channels", [group("c1", time: 1)]),
+            Step("POST", "users/group_channels", [:]),
             Step("GET", "channels/c1/posts", ["message": "Expired"], status: 401),
             Step("GET", "users/me", me),
             Step("POST", "users/logout", [:])
@@ -354,10 +424,14 @@ private struct Step: Sendable {
     let networkError: URLError.Code?
 
     init(_ method: String, _ path: String, _ json: Any, status: Int = 200, networkError: URLError.Code? = nil) throws {
+        self.init(method, path, data: try JSONSerialization.data(withJSONObject: json), status: status, networkError: networkError)
+    }
+
+    init(_ method: String, _ path: String, data: Data, status: Int = 200, networkError: URLError.Code? = nil) {
         self.networkError = networkError
         self.method = method
         self.path = "/api/v4/" + path
-        self.body = try JSONSerialization.data(withJSONObject: json)
+        self.body = data
         self.status = status
     }
 }

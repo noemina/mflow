@@ -2,6 +2,41 @@ import AppKit
 import MFlowCore
 import SwiftUI
 
+/// Tracks the last 85 points of the transcript without observing every scroll offset.
+struct ConversationBottomProximity: View {
+    let changed: (Bool) -> Void
+
+    var body: some View {
+        Color.clear.frame(height: 85).allowsHitTesting(false).accessibilityHidden(true)
+            .onScrollVisibilityChange(threshold: 0.01, changed)
+    }
+}
+
+struct UnreadMessagesDivider: View {
+    static func firstUnread(in posts: [MMPost], after boundary: Date?, excluding rootID: String? = nil) -> MMPost? {
+        guard let boundary, boundary.timeIntervalSince1970 > 0 else { return nil }
+        return posts.first { $0.id != rootID && $0.createdAt > boundary }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            line
+            Text("New messages")
+                .font(.caption.weight(.semibold)).fixedSize()
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.13), in: Capsule())
+            line
+        }
+        .foregroundStyle(Color.accentColor)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .accessibilityElement(children: .ignore).accessibilityLabel("Unread messages start here")
+    }
+
+    private var line: some View {
+        Capsule().fill(Color.accentColor.opacity(0.8)).frame(height: 1.5)
+    }
+}
+
 struct CompactPost: View {
     let post: MMPost
     let store: ChatStore
@@ -12,8 +47,10 @@ struct CompactPost: View {
                 Text(verbatim: store.users[post.userID]?.displayName ?? "Member").fontWeight(.semibold)
                 Text(post.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
             }
-            (post.message.isEmpty ? Text(verbatim: post.files.first?.name ?? "Attachment") : MessageInline.text(post.message))
-                .lineLimit(3).multilineTextAlignment(.leading)
+            Group {
+                if post.message.isEmpty { Text(verbatim: post.files.first?.name ?? "Attachment") }
+                else { MessageText(source: post.message) }
+            }.lineLimit(3).multilineTextAlignment(.leading)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
     }
 }
@@ -33,6 +70,7 @@ struct ChannelMessageRow: View {
     var pin: () -> Void
     var edit: () -> Void
     var delete: () -> Void
+    @Environment(EmojiStore.self) private var emoji: EmojiStore?
     @State private var hovered = false
     @State private var emojiPicker = false
 
@@ -66,27 +104,31 @@ struct ChannelMessageRow: View {
         .padding(.vertical, grouped ? 3 : 7).padding(.horizontal, 10)
         .background(threadOpen ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.primary.opacity(hovered ? 0.035 : 0)),
                     in: RoundedRectangle(cornerRadius: 12))
-        .contentShape(Rectangle()).onHover { hovered = $0 }
+        .frame(minHeight: 28)
         .overlay(alignment: .topTrailing) {
-            if hovered || emojiPicker {
-                HStack(spacing: 6) {
-                    Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
-                    Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
-                    Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark", action: save)
-                        .help(saved ? "Remove from Saved" : "Save message")
-                    Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
-                        .menuStyle(.borderlessButton).fixedSize().help("More actions")
-                }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
-                    .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-                    .offset(x: -10, y: -12)
-                    .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
-                        emojiPicker = false
-                        let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }
-                        react(name, !selected)
-                    } }
-            }
+            HStack(spacing: 6) {
+                Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
+                Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
+                Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark", action: save)
+                    .help(saved ? "Remove from Saved" : "Save message")
+                Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
+                    .menuStyle(.borderlessButton).fixedSize().help("More actions")
+            }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, 5)
+                .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
+                .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+                .padding(.trailing, 8)
+                .opacity(hovered || emojiPicker ? 1 : 0)
+                .disabled(!hovered && !emojiPicker)
+                .allowsHitTesting(hovered || emojiPicker)
+                .accessibilityHidden(!hovered && !emojiPicker)
+                .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
+                    emojiPicker = false
+                    let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }
+                    react(name, !selected)
+                } }
         }
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
         .contextMenu { messageActions }
     }
     private var author: String { store.users[post.userID]?.displayName ?? (post.userID.isEmpty ? "System" : "Member " + String(post.userID.prefix(6))) }
@@ -96,7 +138,13 @@ struct ChannelMessageRow: View {
             let reactions = groups[name] ?? []
             let selected = reactions.contains { $0.userID == store.user?.id }
             Button { react(name, !selected) } label: {
-                Text("\(EmojiChooser.symbol(for: name)) \(reactions.count)").font(.caption.weight(.medium)).padding(.horizontal, 7).padding(.vertical, 3)
+                HStack(spacing: 3) {
+                    if let symbol = EmojiChooser.unicode(for: name) { Text(verbatim: symbol) }
+                    else if let glyph = emoji?.glyph(named: name, size: 14) { glyph }
+                    else { Text(verbatim: ":\(name):") }
+                    Text(reactions.count, format: .number)
+                }.font(.caption.weight(.medium)).padding(.horizontal, 7).padding(.vertical, 3)
+                    .accessibilityLabel(":\(name):, \(reactions.count) reactions")
             }.buttonStyle(.plain).background(selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12), in: Capsule())
                 .help(":\(name): · " + reactions.map { store.users[$0.userID]?.displayName ?? "Member" }.joined(separator: ", "))
         }
@@ -104,7 +152,8 @@ struct ChannelMessageRow: View {
     @ViewBuilder private var messageActions: some View {
         Button("Reply in Thread", systemImage: "bubble.left.and.bubble.right", action: openThread)
         OpenConversationWindowButton(route: .thread(containing: post))
-        Button("Add Reaction", systemImage: "face.smiling") { hovered = true; emojiPicker = true }
+        Button("Add Reaction", systemImage: "face.smiling") { emojiPicker = true }
+        MarkMessageUnreadButton(store: store, channel: channel, post: post)
         Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark", action: save)
         Button(post.isPinned ? "Unpin" : "Pin to Conversation", systemImage: "pin", action: pin)
         CopyMessageLink(channel: channel, postID: post.id)
@@ -166,7 +215,7 @@ struct ThreadChip: View {
                 if let latest = summary.latest {
                     let name = store.users[latest.userID]?.displayName.split(separator: " ").first.map(String.init) ?? "Member"
                     let line = latest.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? (latest.files.first?.name ?? "Attachment")
-                    Text(verbatim: name + ": " + line).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    MessageText(source: line, prefix: name + ": ").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     Text(latest.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary).layoutPriority(1)
                 }
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
@@ -221,7 +270,7 @@ struct ChannelMarkdown: View {
         }
     }
     private func inline(_ text: String) -> some View {
-        MessageInline.text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        MessageText(source: text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
     }
     enum Block: Equatable { case paragraph(String), heading(Int, String), quote(String), code(String), rule }
     static func blocks(_ text: String) -> [Block] {
@@ -266,31 +315,5 @@ struct ChannelMarkdown: View {
         }
         flush()
         return result
-    }
-}
-
-private struct EmojiChooser: View {
-    let select: (String) -> Void
-    @State private var name = ""
-    static let common = [("thumbsup", "👍"), ("heart", "❤️"), ("eyes", "👀"), ("tada", "🎉"), ("rocket", "🚀"),
-                         ("white_check_mark", "✅"), ("thinking", "🤔"), ("wave", "👋"), ("laughing", "😆"), ("clap", "👏"),
-                         ("fire", "🔥"), ("pray", "🙏"), ("star", "⭐"), ("smile", "😄"), ("thumbsdown", "👎")]
-    static func symbol(for name: String) -> String {
-        if name == "+1" { return "👍" }
-        if name == "-1" { return "👎" }
-        return common.first { $0.0 == name }?.1 ?? ":\(name):"
-    }
-    var body: some View {
-        VStack(alignment: .leading) {
-            TextField("Emoji name", text: $name).onSubmit {
-                let trimmed = name.trimmingCharacters(in: CharacterSet(charactersIn: ": "))
-                if !trimmed.isEmpty { select(trimmed) }
-            }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 5)) {
-                ForEach(Self.common.filter { name.isEmpty || $0.0.localizedCaseInsensitiveContains(name) }, id: \.0) { item in
-                    Button(item.1) { select(item.0) }.buttonStyle(.borderless).font(.title2).help(item.0)
-                }
-            }
-        }.padding(12).frame(width: 216)
     }
 }

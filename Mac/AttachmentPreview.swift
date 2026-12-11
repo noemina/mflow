@@ -129,14 +129,18 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
             dismiss()
             return
         }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let window = self.window, event.window === window, window.isKeyWindow,
-                  !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField) else { return event }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            if event.type == .leftMouseDown {
+                self.state.mouseDown()
+                return event
+            }
+            guard window.isKeyWindow, !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let focus = self.state
-            let files = focus.hoveredID != nil ? focus.hoveredFiles : focus.selectedFiles
+            let files = focus.selectedID != nil ? focus.selectedFiles : focus.hoveredFiles
             if event.keyCode == 49 && flags.isEmpty && focus.spaceOwner == nil,
-               let file = files.first(where: { $0.id == (focus.hoveredID ?? focus.selectedID) }) {
+               let file = files.first(where: { $0.id == (focus.selectedID ?? focus.hoveredID) }) {
                 self.store.quickLook(file, among: files, in: focus); return nil
             }
             if event.charactersIgnoringModifiers == "c", flags == .command,

@@ -8,12 +8,15 @@ struct InboxView: View {
     @State private var selection = InboxSelection()
     @State private var editingID: String?
     @State private var focusRequest = 0
+    @State private var threadTarget: MMPost?
+    @State private var editRequest: UUID?
     @State private var spaceOwner = UUID()
     @FocusState private var listFocus: Bool
     @Environment(\.attachmentWindow) private var attachmentWindow
     @State private var expanded: Set<String> = []
     @State private var showQuiet = false
     @State private var allQuiet = false
+    @State private var hoveringTitle = false
 
     private var inbox: InboxStore { store.inbox }
     private var filtered: [InboxItem] { selection.filtered(inbox.items) }
@@ -75,6 +78,7 @@ struct InboxView: View {
         layout
         .background {
             Color.clear.focusable().focusEffectDisabled().focused($listFocus)
+                .onKeyPress(phases: [.down]) { press in handle(press) }
                 .accessibilityHidden(true)
         }
         .environment(\.attachmentSpaceOwner, spaceOwner)
@@ -89,9 +93,11 @@ struct InboxView: View {
         }
         .onChange(of: listFocus) { _, focused in if focused { attachmentWindow?.claimSpace(for: spaceOwner) } }
         .onChange(of: active?.id) { _, id in
+            threadTarget = nil
+            editRequest = nil
             if listFocus || editingID != nil {
                 attachmentWindow?.claimSpace(for: spaceOwner)
-                let currentFiles = active?.posts.flatMap { store.attachments.files(for: $0) } ?? []
+                let currentFiles = active.map { files(in: $0) } ?? []
                 let selectionIsInItem = currentFiles.contains { file in
                     file.id == attachmentWindow?.selectedID || file.id == attachmentWindow?.hoveredID
                 }
@@ -102,7 +108,6 @@ struct InboxView: View {
         .onChange(of: filtered.map(\.id)) { old, current in selection.reconcile(previous: old, current: current); consumeExternalFocus() }
         .onChange(of: inbox.focusedItemID) { _, _ in consumeExternalFocus() }
         .onChange(of: inbox.skimChannels.isEmpty) { _, empty in if empty { showQuiet = false } }
-        .onKeyPress(phases: [.down]) { press in handle(press) }
         .navigationTitle("Inbox")
         .navigationSubtitle(inbox.items.isEmpty ? Text("Nothing unread")
                             : Text("\(inbox.totalUnread) unread in ^[\(inbox.items.count) conversation](inflect: true)"))
@@ -272,56 +277,93 @@ struct InboxView: View {
     }
 
     private func pane(_ item: InboxItem) -> some View {
-        let collapsed = inbox.settings.collapseThreshold > 0 && item.posts.count > inbox.settings.collapseThreshold && !expanded.contains(item.id)
-        let posts = collapsed ? Array(item.posts.suffix(3)) : item.posts
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        if item.root == nil, item.channel.type == "P" { Image(systemName: "lock.fill").font(.caption) }
-                        else if item.root == nil, item.channel.type == "O" { Image(systemName: "number").font(.caption) }
-                        Text(verbatim: item.title).font(.headline).lineLimit(1)
+                    Button {
+                        open(item.root.map { .thread(containing: $0) } ?? .channel(item.channel.id))
+                    } label: {
+                        HStack(spacing: 5) {
+                            if item.root == nil, item.channel.type == "P" { Image(systemName: "lock.fill").font(.caption) }
+                            else if item.root == nil, item.channel.type == "O" { Image(systemName: "number").font(.caption) }
+                            Text(verbatim: item.title).font(.headline).underline(hoveringTitle).lineLimit(1)
+                        }.contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain).foregroundStyle(hoveringTitle ? Color.accentColor : .primary)
+                    .onHover { hoveringTitle = $0 }.pointerStyle(.link)
+                    .help(item.root == nil ? "Open conversation" : "Open thread")
+                    .accessibilityHint(item.root == nil ? "Opens this conversation" : "Opens this thread")
                     subtitle(item).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Button("Remind me in an hour", systemImage: "clock") { Task { await inbox.remind(item) } }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("Remind me in an hour (H)")
-                Button(item.root == nil ? "Open in channel" : "Open thread", systemImage: "arrow.up.right") { open(item.openRoute) }
-                    .labelStyle(.iconOnly).buttonStyle(.borderless).help(item.root == nil ? "Open in its channel (→)" : "Open the thread (→)")
                 Button { Task { await inbox.markRead(item) } } label: { Label("Done", systemImage: "checkmark") }
                     .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small)
                     .help("Mark read and move on (E)")
             }
             .padding(.horizontal, 18).padding(.vertical, 10)
             Divider()
+            transcript(item)
+                .safeAreaInset(edge: .bottom, spacing: 0) { replyField(item) }
+        }
+    }
+
+    private func transcript(_ item: InboxItem) -> some View {
+        let collapsed = inbox.settings.collapseThreshold > 0 && item.posts.count > inbox.settings.collapseThreshold && !expanded.contains(item.id)
+        let posts = item.transcript()
+        let context = (item.root.map { [$0] } ?? []) + posts
+        let visible = collapsed ? item.transcript(collapsed: true) : posts
+        let confirmed = Set((item.sentReplies ?? []).compactMap(\.pendingPostID))
+        let queued = store.queuedMessages.filter { $0.unreadInboxItemID == item.id && !confirmed.contains($0.id) }
+        let lastReplyID = queued.last?.id ?? item.sentReplies?.last?.id
+        return ScrollViewReader { reader in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let root = item.root {
-                        message(root, context: [root] + item.posts)
-                        let earlier = root.replyCount - item.posts.count
+                        message(root, context: context, item: item)
+                        let earlier = root.replyCount - posts.count
                         if earlier > 0 {
                             Button { open(item.openRoute) } label: { Text("^[\(earlier) earlier reply](inflect: true)") }
                                 .buttonStyle(.link).font(.callout).padding(.leading, 42)
                         }
                     }
                     if collapsed {
-                        Button("Show \(item.posts.count - posts.count) earlier messages") { expanded.insert(item.id) }
+                        Button("Show \(item.posts.count - 3) earlier messages") { expanded.insert(item.id) }
                             .buttonStyle(.link).font(.callout).padding(.leading, 42)
                     }
-                    HStack(spacing: 8) {
-                        Rectangle().fill(Color.accentColor.opacity(0.45)).frame(height: 1)
-                        Text("New").font(.caption.bold()).foregroundStyle(Color.accentColor)
-                    }.accessibilityElement(children: .ignore).accessibilityLabel("New messages")
-                    ForEach(posts) { message($0, context: item.posts) }
+                    UnreadMessagesDivider()
+                    ForEach(visible) { post in message(post, context: context, item: item).id(post.id) }
+                    ForEach(queued) { reply in queuedReply(reply).id(reply.id) }
                 }
                 .padding(18).frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) { replyField(item) }
+            .onChange(of: lastReplyID) { _, id in
+                if let id { reader.scrollTo(id, anchor: .bottom) }
+            }
         }
     }
 
-    private func message(_ post: MMPost, context: [MMPost]) -> some View {
+    private func queuedReply(_ reply: QueuedMessage) -> some View {
+        let name = store.user?.displayName ?? "You"
+        return HStack(alignment: .top, spacing: 10) {
+            WorkspaceAvatar(name: name, id: inbox.snapshot.userID, size: 32, user: inbox.snapshot.userID)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(verbatim: name).fontWeight(.semibold)
+                    Text(store.isDelivering(reply.id) ? "Sending…" : reply.failure ?? "Waiting to send")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !reply.text.isEmpty { ChannelMarkdown(text: reply.text) }
+                ForEach(reply.files) { file in Label(file.name, systemImage: "paperclip").font(.callout) }
+                if !reply.remoteFileIDs.isEmpty {
+                    Label("^[\(reply.remoteFileIDs.count) attachment](inflect: true)", systemImage: "paperclip").font(.callout)
+                }
+            }
+        }
+    }
+
+    private func message(_ post: MMPost, context: [MMPost], item: InboxItem) -> some View {
         let username = author(post)
         return HStack(alignment: .top, spacing: 10) {
             WorkspaceAvatar(name: username, id: post.userID, size: 32, user: post.userID)
@@ -334,46 +376,77 @@ struct InboxView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open message from \(username) in context")
                     .help("Open this message in context")
+                    if item.root == nil {
+                        Button("Reply in thread", systemImage: "bubble.left.and.bubble.right") {
+                            replyInThread(to: post, item: item)
+                        }.labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
+                            .help("Reply to this message in a thread")
+                    }
                 }
                 if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
                 if !post.fileIDs.isEmpty || !post.files.isEmpty {
                     PostAttachments(post: post, context: context, store: store.attachments)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
+        }.contextMenu {
+            Button("Reply in Thread") { replyInThread(to: post, item: item) }
+            MarkMessageUnreadButton(store: store, channel: item.channel, post: post)
         }
     }
 
     private func replyField(_ item: InboxItem) -> some View {
-        let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
+        let rootID = item.root?.id ?? threadTarget.map { $0.rootID.isEmpty ? $0.id : $0.rootID }
+        let key = rootID.map { item.channel.id + ":" + $0 } ?? item.channel.id
         return VStack(alignment: .leading, spacing: 6) {
+            if item.root == nil, let target = threadTarget {
+                HStack {
+                    Label("Thread · \(author(target))", systemImage: "bubble.left.and.bubble.right")
+                    Text(verbatim: target.message).lineLimit(1).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reply in conversation", systemImage: "xmark") {
+                        threadTarget = nil
+                        beginEditing(item)
+                    }.labelStyle(.iconOnly).buttonStyle(.borderless).help("Reply in conversation")
+                }.font(.caption)
+            }
             StagedAttachmentStrip(store: store.attachments, key: key)
             RemoteDraftAttachments(store: store, key: key)
             if store.draftRequiresMattermost(in: key) {
                 Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
             }
-            replyRow(item, key: key)
+            replyRow(item, key: key, rootID: rootID)
         }
         .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
+        .onChange(of: key) { editRequest = nil }
+        .onChange(of: store.draftText(in: key)) { _, text in if !text.isEmpty { editRequest = nil } }
+        .modifier(EditLastMessage(store: store, channelID: item.channel.id, rootID: rootID, request: $editRequest))
     }
 
-    private func replyRow(_ item: InboxItem, key: String) -> some View {
+    private func replyInThread(to post: MMPost, item: InboxItem) {
+        threadTarget = post
+        beginEditing(item)
+    }
+
+    private func replyRow(_ item: InboxItem, key: String, rootID: String?) -> some View {
         HStack(spacing: 8) {
             InboxReplyField(text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
-                            placeholder: item.root == nil ? "Reply to \(item.title)…" : "Reply in thread…",
+                            placeholder: rootID == nil ? "Reply to \(item.title)…" : "Reply in thread…",
                             focusRequest: editingID == item.id ? focusRequest : nil,
                             onBegin: { editingID = item.id },
                             onEnd: { if editingID == item.id { editingID = nil } },
                             escape: endEditing,
-                            submit: { read in send(item, read: read) })
+                            editLast: { editRequest = UUID() },
+                            submit: { read in send(item, key: key, rootID: rootID, read: read) })
+            ComposerPreviewButton(text: store.draftText(in: key))
             let empty = store.draftRequiresMattermost(in: key)
                 || (store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     && store.draftFileIDs(in: key).isEmpty && store.attachments.staged(for: key).isEmpty)
-            Button { send(item, read: false) } label: {
+            Button { send(item, key: key, rootID: rootID, read: false) } label: {
                 Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
                     .frame(width: 28, height: 28)
                     .background(empty ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.accentColor), in: Circle()).contentShape(Circle())
             }
-            .buttonStyle(.plain).disabled(empty).accessibilityLabel("Send")
+            .buttonStyle(.plain).disabled(empty || store.isSubmittingDraft(key)).accessibilityLabel("Send")
             .help("Return to send · ⌘Return to send and mark read")
         }
         .padding(.leading, 16).padding(.trailing, 7).padding(.vertical, 7)
@@ -451,10 +524,9 @@ struct InboxView: View {
             endEditing()
         }
     }
-    private func send(_ item: InboxItem, read: Bool) {
-        let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
+    private func send(_ item: InboxItem, key: String, rootID: String?, read: Bool) {
         let text = store.draftText(in: key)
-        Task { await inbox.reply(text, to: item, markRead: read, draftKey: key) }
+        Task { await inbox.reply(text, to: item, markRead: read, draftKey: key, threadRootID: rootID) }
     }
 
     private func consumeExternalFocus() {
@@ -475,7 +547,14 @@ struct InboxView: View {
         listFocus = true
     }
 
+    private func files(in item: InboxItem) -> [MMFile] {
+        ((item.root.map { [$0] } ?? []) + item.transcript()).flatMap { store.attachments.files(for: $0) }
+    }
+
     private func handle(_ press: KeyPress) -> KeyPress.Result {
+        // AppKit installs the field editor as soon as it is clicked. Its text editing
+        // delegate can run after the first key, so consult the actual first responder.
+        if NSApp.keyWindow?.firstResponder is NSTextView { return .ignored }
         if editingID != nil {
             if press.key == .escape { endEditing(); return .handled }
             return .ignored
@@ -505,7 +584,7 @@ struct InboxView: View {
         default:
             if press.key == .rightArrow { open(item.openRoute) }
             else if press.key == .space {
-                let files = item.posts.flatMap { store.attachments.files(for: $0) }
+                let files = files(in: item)
                 guard let f = InboxSelection.previewFile(in: files, hovered: attachmentWindow?.hoveredID,
                                                          selected: attachmentWindow?.selectedID) else { return .ignored }
                 store.attachments.quickLook(f, among: files, in: attachmentWindow)

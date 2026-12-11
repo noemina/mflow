@@ -230,11 +230,14 @@ struct WorkspaceSecondaryView: View {
     @State private var beside: JumpRoute?
     @State private var nextRoute: JumpRoute?
     @State private var scopedFiles: String?
+    @State private var inspectedThread: String?
     @State private var forwarding: ForwardFile?
 
     private var currentRoute: JumpRoute { windowRoute?.wrappedValue ?? nextRoute ?? route }
 
     private func navigate(_ destination: JumpRoute) {
+        inspectedThread = nil
+        scopedFiles = nil
         if let windowRoute {
             windowRoute.wrappedValue = destination
         } else {
@@ -243,6 +246,17 @@ struct WorkspaceSecondaryView: View {
     }
 
     var body: some View {
+        if embedded { panes }
+        else {
+            panes.navigationHistory(at: WorkspacePlace(route: currentRoute, filesChannelID: scopedFiles, inspectedThread: inspectedThread)) { place in
+                navigate(place.route)
+                scopedFiles = place.filesChannelID
+                inspectedThread = place.inspectedThread
+            }
+        }
+    }
+
+    private var panes: some View {
         HSplitView {
             destination.frame(minWidth: 270, maxWidth: .infinity, maxHeight: .infinity)
             if let beside {
@@ -260,13 +274,22 @@ struct WorkspaceSecondaryView: View {
             if let windowRoute, windowRoute.wrappedValue == nil { palette = true }
         }
         .resetAttachmentFocus(onChangeOf: currentRoute)
+        .safeAreaInset(edge: .top) {
+            if !embedded, let error = store.errorMessage {
+                HStack {
+                    Text(verbatim: error).textSelection(.enabled)
+                    Spacer()
+                    Button("Dismiss", systemImage: "xmark", action: store.dismissError).labelStyle(.iconOnly)
+                }.buttonStyle(.borderless).padding(8).background(.bar)
+            }
+        }
         .disabled(palette)
         .overlay {
             if palette {
                 JumpOverlay(store: store, close: { palette = false }) { result, whereTo in
                     palette = false
                     switch whereTo {
-                    case .current: scopedFiles = nil; navigate(result)
+                    case .current: navigate(result)
                     case .window: openWindow(id: "conversation", value: result)
                     case .beside: beside = result
                     }
@@ -308,7 +331,7 @@ struct WorkspaceSecondaryView: View {
     @ViewBuilder private func channelScreen(_ id: String, post: String?) -> some View {
         if let channel = store.channels.first(where: { $0.id == id }) {
             ChannelScreen(store: store, channel: channel, independent: true, embedded: embedded, targetPostID: post,
-                          showFiles: { scopedFiles = id; navigate(.files) }).id(id)
+                          inspectedThread: $inspectedThread, showFiles: { navigate(.files); scopedFiles = id }).id(currentRoute)
         } else { unavailableChannel }
     }
     private var unavailableChannel: some View {

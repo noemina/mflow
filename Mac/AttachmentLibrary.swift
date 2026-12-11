@@ -124,7 +124,7 @@ struct AttachmentLibrary: View {
                             .padding(.horizontal, 12).padding(.vertical, 5)
                             .background(selection == entry.id ? Color.accentColor.opacity(0.12) : .clear)
                             .contentShape(Rectangle())
-                            .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, select: select))
+                            .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, selection: $selection, inspect: { inspector = true }))
                             Divider()
                         }
                     }.padding(12)
@@ -145,7 +145,7 @@ struct AttachmentLibrary: View {
                                 RoundedRectangle(cornerRadius: 11).strokeBorder(selection == entry.id ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.separator),
                                                                               lineWidth: selection == entry.id ? 1.5 : 0.6)
                             }
-                            .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, select: select))
+                            .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, selection: $selection, inspect: { inspector = true }))
                         }
                     }.padding(16)
                 }
@@ -232,7 +232,6 @@ struct AttachmentLibrary: View {
     }
 
     private var matchesForSenderMenu: [AttachmentRecord] { Array(store.records.values) }
-    private func select(_ entry: AttachmentRecord) { selection = entry.id; inspector = true }
     private func channelName(_ id: String) -> String? { channels.first { $0.id == id }?.displayName }
     private func attribution(_ entry: AttachmentRecord) -> some View {
         Text([users[entry.userID]?.displayName, channelName(entry.channelID)].compactMap { $0 }.joined(separator: " · "))
@@ -255,7 +254,7 @@ struct AttachmentLibrary: View {
                 LabeledContent("Posted by", value: users[entry.userID]?.displayName ?? String(entry.userID.prefix(8)))
                 if let name = channelName(entry.channelID) { LabeledContent("In", value: name) }
                 if entry.createdAt != .distantPast { Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary) }
-                if !entry.message.isEmpty { MessageInline.text(entry.message).lineLimit(5).textSelection(.enabled) }
+                if !entry.message.isEmpty { MessageText(source: entry.message).lineLimit(5).textSelection(.enabled) }
                 if !query.isEmpty, let pages = store.info(for: entry.file)?.textPages {
                     let found = pages.enumerated().filter { $0.element.localizedCaseInsensitiveContains(query) }.prefix(4)
                     ForEach(Array(found), id: \.offset) { index, page in
@@ -295,18 +294,24 @@ private struct LibraryInteraction: ViewModifier {
     let entry: AttachmentRecord
     let files: [MMFile]
     let store: AttachmentStore
-    let select: (AttachmentRecord) -> Void
+    @Binding var selection: String?
+    let inspect: () -> Void
     @FocusState private var keyboardFocus: Bool
     @Environment(\.attachmentWindow) private var state
     func body(content: Content) -> some View {
         content.contentShape(Rectangle())
+            .contentShape(.focusEffect, .rect(cornerRadius: 11))
             .focusable().focused($keyboardFocus)
             .onChange(of: keyboardFocus) { if keyboardFocus { state?.select(entry.file, among: files) } }
+            .onKeyPress(.escape) { deselect(); return .handled }
             .onTapGesture(count: 2) { store.open(entry.file) }
             .onTapGesture {
+                if NSEvent.modifierFlags.contains(.option), store.info(for: entry.file)?.isPlot == true { store.pin(entry.file); return }
+                if selection == entry.id { deselect(); return }
                 keyboardFocus = true
-                state?.select(entry.file, among: files); select(entry)
-                if NSEvent.modifierFlags.contains(.option), store.info(for: entry.file)?.isPlot == true { store.pin(entry.file) }
+                selection = entry.id
+                state?.select(entry.file, among: files)
+                inspect()
             }
             .onHover { inside in
                 state?.hover(entry.file, among: files, inside: inside)
@@ -319,6 +324,11 @@ private struct LibraryInteraction: ViewModifier {
                 if store.info(for: entry.file)?.isPlot == true { Button("Copy as PNG") { store.copyPNG(entry.file) } }
             }
             .accessibilityLabel(entry.file.name)
+    }
+    private func deselect() {
+        selection = nil
+        state?.deselect()
+        keyboardFocus = false
     }
 }
 

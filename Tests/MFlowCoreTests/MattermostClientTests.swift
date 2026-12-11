@@ -22,7 +22,7 @@ final class MattermostClientTests: XCTestCase {
         let client = try client()
         let me = try await client.currentUser()
         let channels = try await client.channels(for: me.id)
-        XCTAssertEqual(channels.map(\.displayName), ["Alex Chen", "alex, jo, sam", "Town Square", "Sam"])
+        XCTAssertEqual(channels.map(\.displayName), ["Alex Chen", "Alex Chen, Jo Rivera, Sam", "Town Square", "Sam"])
         XCTAssertEqual(channels.map(\.type), ["D", "G", "O", "D"])
         XCTAssertEqual(channels[2].teamID, "team")
         XCTAssertEqual(channels[2].teamDisplayName, "CERN Operations")
@@ -33,6 +33,7 @@ final class MattermostClientTests: XCTestCase {
         let channels = try await client(token: "limited").channels(for: "sam")
         XCTAssertEqual(channels.count, 4)
         XCTAssertEqual(channels[0].displayName, "Member alex")
+        XCTAssertEqual(channels[1].displayName, "alex, jo, sam")
         XCTAssertEqual(channels[2].displayName, "Town Square")
         XCTAssertNil(channels[2].teamDisplayName)
     }
@@ -115,6 +116,10 @@ private final class MattermostFixture: URLProtocol {
             if token == "Bearer limited" { return (403, ["message": "Directory unavailable"]) }
             XCTAssertEqual(try JSONDecoder().decode([String].self, from: body()), ["alex", "sam"])
             return (200, [alex, me])
+        case ("POST", "/chat/api/v4/users/group_channels"):
+            if token == "Bearer limited" { return (503, ["message": "Directory unavailable"]) }
+            XCTAssertEqual(try JSONDecoder().decode([String].self, from: body()), ["group"])
+            return (200, ["group": [me, alex, ["id": "jo", "username": "jo", "nickname": "Jo Rivera"]]])
         case ("GET", "/chat/api/v4/users/sam/teams"):
             if token == "Bearer limited" { return (503, ["message": "Teams unavailable"]) }
             return (200, [

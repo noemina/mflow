@@ -43,7 +43,36 @@ struct InboxReplyField: NSViewRepresentable {
     let onBegin: () -> Void
     let onEnd: () -> Void
     let escape: () -> Void
+    let editLast: () -> Void
     let submit: (Bool) -> Void
+
+    private final class ReplyCell: NSTextFieldCell {
+        private lazy var editor: ReplyEditor = {
+            let editor = ReplyEditor()
+            editor.isFieldEditor = true
+            return editor
+        }()
+
+        override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+    }
+
+    private final class ReplyEditor: NSTextView {
+        private var endingEditing = false
+
+        override func resignFirstResponder() -> Bool {
+            endingEditing = true
+            defer { endingEditing = false }
+            return super.resignFirstResponder()
+        }
+
+        override func checkText(in range: NSRange, types: NSTextCheckingTypes, options: [NSSpellChecker.OptionKey: Any] = [:]) {
+            // A field editor normally flushes pending checks synchronously on
+            // blur, including the system data scanner. This plain-text draft
+            // only displays checking results while its editor is active.
+            guard !endingEditing else { return }
+            super.checkText(in: range, types: types, options: options)
+        }
+    }
 
     final class Field: NSTextField {
         var submit: ((Bool) -> Void)?
@@ -70,6 +99,9 @@ struct InboxReplyField: NSViewRepresentable {
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
             guard !textView.hasMarkedText() else { return false }
             switch command {
+            case #selector(NSResponder.moveUp(_:)) where textView.string.isEmpty:
+                parent.editLast()
+                return true
             case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
                 parent.text = textView.string
                 parent.submit(NSApp.currentEvent?.modifierFlags.contains(.command) == true)
@@ -85,6 +117,8 @@ struct InboxReplyField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> Field {
         let field = Field()
+        field.cell = ReplyCell(textCell: "")
+        field.isEditable = true
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -104,7 +138,9 @@ struct InboxReplyField: NSViewRepresentable {
         if let focusRequest, coordinator.handledRequest != focusRequest {
             coordinator.handledRequest = focusRequest
             Task { @MainActor [weak field] in
-                guard let field, let window = field.window else { return }
+                guard let field, let window = field.window,
+                      coordinator.parent.focusRequest == focusRequest,
+                      field.currentEditor() == nil else { return }
                 window.makeFirstResponder(field)
             }
         }

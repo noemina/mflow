@@ -75,6 +75,11 @@ public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct MMEmoji: Decodable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+}
+
 public struct MMPostPage: Sendable {
     public let posts: [MMPost]
     public let hasOlder: Bool
