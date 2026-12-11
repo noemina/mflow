@@ -18,6 +18,7 @@ final class ChatStore {
     private(set) var isConnected = false
     private(set) var isOffline = false
     private(set) var contentRevision = 0
+    private(set) var threadFollowRevision = 0
     private var channelRevisions: [String: Int] = [:]
     func revision(in channelID: String) -> Int { channelRevisions[channelID, default: 0] }
     private var confirmedMemberships = false
@@ -878,7 +879,8 @@ extension ChatStore {
                         isConnected = true
                         isOffline = false
                         retry = 1
-                        scheduleReconcile()
+                        // Initial channel discovery already schedules a full refresh.
+                        if confirmedMemberships { scheduleReconcile() }
                         Task { await self.drainQueue() }
                     }
                     receive(event)
@@ -943,6 +945,7 @@ extension ChatStore {
         case "channel_viewed", "channel_updated", "channel_member_updated", "user_added", "user_removed",
              "thread_updated", "thread_read_changed", "thread_follow_changed", "preferences_changed",
              "reaction_added", "reaction_removed", "post_unread", "channel_created", "direct_added", "group_added":
+            if event.event == "thread_follow_changed" { threadFollowRevision += 1 }
             if event.event == "preferences_changed" { scheduleDraftSync() }
             if let id = event.channelID { channelRevisions[id, default: 0] += 1 }
             contentRevision += 1
@@ -974,7 +977,7 @@ extension ChatStore {
     }
 
     private func reloadInbox() async {
-        guard let client, let user else { return }
+        guard let client, let user, confirmedMemberships || !channels.isEmpty else { return }
         let pending = recentEvents
         recentEvents = [:]
         await inbox.refresh(client: client, user: user, channels: channels)

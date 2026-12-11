@@ -40,8 +40,23 @@ struct InboxView: View {
     }
 
     @ViewBuilder private var emptyState: some View {
-        if inbox.busy && !inbox.snapshot.hasLoadedMemberships {
-            ProgressView("Loading Inbox…").padding(40).frame(maxWidth: .infinity)
+        if inbox.busy || (!inbox.snapshot.hasLoadedMemberships && !store.isOffline && inbox.errorMessage == nil && store.errorMessage == nil) {
+            Group {
+                if let progress = inbox.loadProgress, progress.total > 0 {
+                    ProgressView(value: Double(progress.completed), total: Double(progress.total)) {
+                        Text("Checking unread conversations")
+                    } currentValueLabel: {
+                        Text("\(progress.completed) of \(progress.total)")
+                    }
+                    .frame(maxWidth: 240)
+                } else {
+                    ProgressView("Checking for unread conversations…")
+                }
+            }
+            .padding(40).frame(maxWidth: .infinity)
+        } else if !inbox.snapshot.hasLoadedMemberships {
+            ContentUnavailableView("Inbox unavailable", systemImage: "tray",
+                                   description: Text("Refresh when connected to Mattermost."))
         } else {
             let title = selection.filter.map { "No unread " + $0.rawValue.lowercased() } ?? "You’re all caught up"
             ContentUnavailableView(title, systemImage: "tray", description: Text("New messages that match your follow settings appear here."))
@@ -384,24 +399,5 @@ private extension InboxKind {
     }
     var symbol: String {
         switch self { case .direct: "person.2"; case .following: "bell"; case .thread: "bubble.left.and.bubble.right"; case .mentions: "at" }
-    }
-}
-
-struct InboxThreadsView: View {
-    let store: ChatStore
-    var openThread: (MMPost) -> Void
-    var body: some View {
-        List(store.inbox.followedThreads) { thread in
-            Button { openThread(thread.post) } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack { MessageInline.text(thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
-                        Spacer(); if thread.unreadReplies > 0 { Text("\(thread.unreadReplies)").bold().foregroundStyle(Color.accentColor) } }
-                    Text(thread.lastReplyAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
-                }.padding(.vertical, 5).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-                .contextMenu { OpenConversationWindowButton(route: .thread(containing: thread.post)) }
-        }
-        .overlay { if store.inbox.followedThreads.isEmpty { ContentUnavailableView("No followed threads", systemImage: "bubble.left.and.bubble.right") } }
-        .navigationTitle("Threads")
     }
 }

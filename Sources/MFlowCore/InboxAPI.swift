@@ -149,7 +149,7 @@ extension MattermostClient {
         return byID.values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
     }
 
-    public func followedThreads(userID: String, teamID: String, unreadOnly: Bool = false) async throws -> [MMFollowedThread] {
+    public func followedThreads(userID: String, teamID: String, unreadOnly: Bool = false, excludeDirect: Bool = false) async throws -> [MMFollowedThread] {
         struct Page: Decodable { let threads: [MMFollowedThread]? }
         let size = 100
         var threads: [MMFollowedThread] = []
@@ -157,13 +157,25 @@ extension MattermostClient {
         var cursor: String?
         while true {
             try Task.checkCancellation()
-            var query = [URLQueryItem(name: "per_page", value: String(size)), .init(name: "unread", value: String(unreadOnly))]
+            var query = [URLQueryItem(name: "per_page", value: String(size)), .init(name: "unread", value: String(unreadOnly)),
+                         .init(name: "threadsOnly", value: "true")]
+            if excludeDirect { query.append(.init(name: "excludeDirect", value: "true")) }
             if let cursor { query.append(.init(name: "before", value: cursor)) }
             let page: Page = try await get(["users", userID, "teams", teamID, "threads"], query: query)
             let batch = page.threads ?? []
             threads += batch
             guard batch.count == size, let last = batch.last?.id, cursors.insert(last).inserted else { return threads }
             cursor = last
+        }
+    }
+
+    public func followedThread(_ rootID: String, teamID: String, userID: String) async throws -> MMFollowedThread? {
+        do {
+            let thread: MMFollowedThread = try await get(["users", userID, "teams", teamID, "threads", rootID])
+            guard thread.id == rootID, thread.post.id == rootID else { throw MattermostError.invalidResponse }
+            return thread
+        } catch MattermostError.http(status: 404, message: _) {
+            return nil
         }
     }
 

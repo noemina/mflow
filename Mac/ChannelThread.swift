@@ -17,7 +17,8 @@ struct ChannelThread: View {
     @State private var sending = false
     @State private var loading = true
     @State private var loadedLatest = false
-    @State private var following: Bool?
+    @State private var followTeam: String?
+    @State private var followError: String?
     @State private var updatingFollow = false
     @State private var errorText: String?
 
@@ -44,7 +45,7 @@ struct ChannelThread: View {
             HStack {
                 Text("Thread").font(.title3.weight(.semibold)); Spacer()
                 Button(isFollowing ? "Following" : "Follow") { Task { await toggleFollow() } }
-                    .controlSize(.small).foregroundStyle(isFollowing ? Color.accentColor : .primary).disabled(updatingFollow || teamID == nil)
+                    .controlSize(.small).foregroundStyle(isFollowing ? Color.accentColor : .primary).disabled(updatingFollow || followTeam == nil || store.isOffline)
                 if close != nil || embedded {
                     OpenConversationWindowButton(route: .thread(channelID: channel.id, rootID: rootID), afterOpen: close)
                         .labelStyle(.iconOnly).buttonStyle(.borderless)
@@ -54,6 +55,12 @@ struct ChannelThread: View {
                 }
             }.padding(12)
             Divider()
+            if let followError {
+                HStack {
+                    Text(followError)
+                    Button("Retry") { Task { await verifyFollow() } }
+                }.foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 6)
+            }
             if let errorText { Text(errorText).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 6) }
             if loading && posts.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else {
@@ -106,15 +113,33 @@ struct ChannelThread: View {
                 guard visibleLatestReply?.id == latest.id else { return }
                 await store.inbox.viewedLatest(channel: channel, rootID: rootID, through: latest.createdAt)
             }
-            .onChange(of: store.inbox.isFollowing(thread: rootID)) { _, new in following = new }
+            .task(id: FollowRequest(root: rootID, user: store.user?.id, inboxUser: store.inbox.snapshot.userID,
+                                    offline: store.isOffline, revision: store.threadFollowRevision)) {
+                await verifyFollow()
+            }
             .attachmentDropTarget(store: store.attachments, key: key)
     }
     private var visibleLatestReply: MMPost? {
-        guard windowState == .key, enabled, bottomVisible, loadedLatest, !store.isOffline, errorText == nil else { return nil }
+        guard windowState == .key, enabled, bottomVisible, loadedLatest, !store.isOffline, errorText == nil,
+              followTeam != nil, isFollowing else { return nil }
         return posts.last
     }
-    private var isFollowing: Bool { following ?? store.inbox.isFollowing(thread: rootID) }
-    private var teamID: String? { !channel.teamID.isEmpty ? channel.teamID : store.channels.first { !$0.teamID.isEmpty }?.teamID }
+    private struct FollowRequest: Equatable {
+        let root: String
+        let user: String?
+        let inboxUser: String
+        let offline: Bool
+        let revision: Int
+    }
+
+    private var isFollowing: Bool { store.inbox.isFollowing(thread: rootID) }
+
+    private func verifyFollow() async {
+        followTeam = nil
+        followError = nil
+        do { followTeam = try await store.refreshThreadMembership(rootID, in: channel) }
+        catch { if !Task.isCancelled { followError = error.localizedDescription } }
+    }
     private func refresh() async {
         guard let client = store.client else { return }
         if posts.isEmpty {
@@ -149,12 +174,16 @@ struct ChannelThread: View {
         } catch { errorText = error.localizedDescription }
     }
     private func toggleFollow() async {
-        guard let client = store.client, let me = store.user, let teamID else { return }
-        let next = !isFollowing; updatingFollow = true; defer { updatingFollow = false }
+        guard !updatingFollow, let client = store.client, let me = store.user, let followTeam else { return }
+        let next = !isFollowing
+        updatingFollow = true
+        defer { updatingFollow = false }
         do {
-            try await client.setThreadFollowing(next, rootID: rootID, teamID: teamID, userID: me.id)
-            following = next; errorText = nil
+            try await client.setThreadFollowing(next, rootID: rootID, teamID: followTeam, userID: me.id)
+            guard store.client === client else { return }
+            await verifyFollow()
+            guard store.client === client else { return }
             await store.inbox.refresh(client: client, user: me, channels: store.channels)
-        } catch { errorText = error.localizedDescription }
+        } catch { if store.client === client { followError = error.localizedDescription } }
     }
 }
