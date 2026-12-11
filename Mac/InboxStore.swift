@@ -1,6 +1,7 @@
 import Foundation
 import MFlowCore
 import Observation
+import OSLog
 
 enum InboxKind: String, CaseIterable, Codable, Sendable {
     case direct = "Direct", following = "Followed channels", thread = "Threads", mentions = "Mentions"
@@ -57,6 +58,7 @@ struct InboxSnapshot: Codable, Sendable {
 @MainActor
 @Observable
 final class InboxStore {
+    private static let log = Logger(subsystem: "com.paulgessinger.MFlow", category: "Inbox")
     private struct ReadUndo {
         let order: Int
         let item: InboxItem
@@ -76,6 +78,7 @@ final class InboxStore {
     private(set) var snapshot = InboxSnapshot()
     private(set) var errorMessage: String?
     private(set) var busy = false
+    private(set) var loadProgress: (completed: Int, total: Int)?
     private(set) var keywords = ""
     var focusedItemID: String?
     var settings = InboxSettings() {
@@ -88,7 +91,7 @@ final class InboxStore {
         }
     }
     @ObservationIgnored var onChange: (() -> Void)?
-    @ObservationIgnored var sendReply: ((String, String, String?) async throws -> MMPost)?
+    @ObservationIgnored var sendReply: ((String, String, String?, String?) async throws -> MMPost)?
     @ObservationIgnored private var client: MattermostClient?
     @ObservationIgnored private var me: MMUser?
     @ObservationIgnored private var channels: [MMChannel] = []
@@ -145,10 +148,44 @@ final class InboxStore {
         keywords = value.authors[value.userID]?.mentionKeys.joined(separator: ", ") ?? ""
         loadSettings(userID: value.userID)
     }
+    /// Reconcile a completed directory or a single verified membership without overwriting
+    /// a read, follow, or Inbox refresh that changed the same thread while the request ran.
+    func mergeThreadMemberships(_ threads: [String: MMFollowedThread], teamIDs: [String: String],
+                                replacing ids: Set<String>, previous: [String: MMFollowedThread]) {
+        var changed = false
+        for id in ids where snapshot.threads[id] == previous[id] {
+            guard snapshot.threads[id] != threads[id] || snapshot.threadTeams[id] != teamIDs[id] else { continue }
+            snapshot.threads[id] = threads[id]
+            snapshot.threadTeams[id] = teamIDs[id]
+            changed = true
+        }
+        if changed {
+            revision += 1
+            onChange?()
+        }
+    }
+
     private func loadSettings(userID: String) {
         let bytes = UserDefaults.standard.data(forKey: "inbox.settings." + userID)
         settings = bytes.flatMap { try? JSONDecoder().decode(InboxSettings.self, from: $0) } ?? InboxSettings()
     }
+    func prune(keeping channels: [MMChannel]) {
+        let allowed = Set(channels.map(\.id))
+        self.channels = channels
+        let removedItems = snapshot.items.filter { !allowed.contains($0.channel.id) }.map(\.id)
+        snapshot.items.removeAll { !allowed.contains($0.channel.id) }
+        snapshot.skim.removeAll { !allowed.contains($0.id) }
+        snapshot.memberships = snapshot.memberships.filter { allowed.contains($0.key) }
+        snapshot.threads = snapshot.threads.filter { allowed.contains($0.value.post.channelID) }
+        snapshot.threadTeams = snapshot.threadTeams.filter { snapshot.threads[$0.key] != nil }
+        for id in removedItems {
+            snapshot.snoozed.removeValue(forKey: id)
+            snapshot.keptUnread?.remove(id)
+        }
+        if let lastRead, !allowed.contains(lastRead.item.channel.id) { self.lastRead = nil }
+        revision += 1
+    }
+
     func reset() {
         generation += 1
         finishWaiters()
@@ -157,6 +194,7 @@ final class InboxStore {
         settings = InboxSettings(); keywords = ""; focusedItemID = nil
         mutations = []; replyIDs = [:]; errorMessage = nil; loadIssue = nil
         lastRead = nil
+        loadProgress = nil
         busy = false; refreshInProgress = false; refreshAgain = false
     }
     func dismissError() { errorMessage = nil }
@@ -201,7 +239,7 @@ final class InboxStore {
         defer {
             for waiter in covered { waiter.resume() }
             if generation == account {
-                refreshInProgress = false; busy = false
+                refreshInProgress = false; busy = false; loadProgress = nil
                 finishWaiters()
             }
         }
@@ -210,6 +248,7 @@ final class InboxStore {
             covered += waiters
             waiters.removeAll()
             let before = snapshot
+            let startedAt = ContinuousClock.now
             let loadRevision = revision
             do {
                 if Date.now.timeIntervalSince(profileCheckedAt) > 300 {
@@ -221,7 +260,19 @@ final class InboxStore {
                     }
                 }
                 let result = try await Self.load(client: client, user: me ?? user, channels: self.channels,
-                                                 previous: before, keywords: keywords)
+                                                 previous: before, keywords: keywords) { partial, completed, total in
+                    guard account == self.generation, self.client === client, loadRevision == self.revision,
+                          !before.hasLoadedMemberships else { return }
+                    self.loadProgress = (completed, total)
+                    // A cold store can render completed rows immediately. Keep warm snapshots intact until commit.
+                    if self.snapshot.items.isEmpty && !partial.items.isEmpty {
+                        Self.log.info("First inbox row available after \(String(describing: startedAt.duration(to: .now)), privacy: .public)")
+                    }
+                    var visible = partial
+                    visible.snoozed = self.snapshot.snoozed
+                    visible.keptUnread = self.snapshot.keptUnread
+                    self.snapshot = visible
+                }
                 try Task.checkCancellation()
                 guard account == generation, self.client === client else { return }
                 // A triage mutation which completed during loading takes precedence.
@@ -231,6 +282,7 @@ final class InboxStore {
                 updated.keptUnread = snapshot.keptUnread?.intersection(updated.items.map(\.id))
                 let newlyJoined = before.hasLoadedMemberships ? Set(updated.memberships.keys).subtracting(before.memberships.keys) : []
                 snapshot = updated
+                Self.log.info("Inbox refresh finished after \(String(describing: startedAt.duration(to: .now)), privacy: .public); partial error: \(result.issue != nil, privacy: .public)")
                 updateLoadIssue(result.issue)
                 onChange?()
                 for waiter in covered { waiter.resume() }
@@ -264,14 +316,17 @@ final class InboxStore {
     }
 
     private nonisolated static func load(client: MattermostClient, user: MMUser, channels: [MMChannel],
-                                          previous: InboxSnapshot, keywords: String) async throws -> LoadResult {
+                                          previous: InboxSnapshot, keywords: String,
+                                          progress: @MainActor @Sendable (InboxSnapshot, Int, Int) -> Void) async throws -> LoadResult {
+        async let preferences = try? client.collapsedThreadsEnabled(userID: user.id)
         let members = try await client.memberships(userID: user.id)
-        let collapsed = (try? await client.collapsedThreadsEnabled(userID: user.id)) ?? previous.collapsed
+        let collapsed = await preferences ?? previous.collapsed
         let byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var state = previous
-        state.collapsed = collapsed; state.hasLoadedMemberships = true
+        state.collapsed = collapsed
+        state.authors[user.id] = user
         state.memberships = Dictionary(members.map { ($0.channelID, $0) }, uniquingKeysWith: { a, _ in a })
-        state.threads = [:]; state.threadTeams = [:]; state.skim = []
+        state.items = []; state.skim = []
         var issue: String?
         var teams = Set(channels.map(\.teamID).filter { !$0.isEmpty })
         // Direct channels have no team ID, even though their thread API needs one.
@@ -283,21 +338,57 @@ final class InboxStore {
                 teams = Set(previous.threadTeams.values)
             }
         }
-        for team in teams.sorted() {
-            do {
-                for thread in try await client.followedThreads(userID: user.id, teamID: team) where byID[thread.post.channelID] != nil {
-                    state.threads[thread.id] = thread; state.threadTeams[thread.id] = team
-                }
-            } catch {
-                try Task.checkCancellation()
-                if (error as? MattermostError)?.isUnauthorized == true { throw error }
-                issue = error.localizedDescription
-                if case let MattermostError.http(status, _) = error, [403, 404].contains(status) { continue }
-                for (id, thread) in previous.threads where previous.threadTeams[id] == team && byID[thread.post.channelID] != nil {
-                    state.threads[id] = thread; state.threadTeams[id] = team
+        // A read thread is useful in the Threads view, but it has no inbox work.
+        // Ask only for unread threads here. Each team also includes the shared DMs.
+        var unreadThreads: [String: MMFollowedThread] = [:]
+        var successfulTeams = Set<String>()
+        var deniedTeams = Set<String>()
+        var directTeam: String?
+        try await withThrowingTaskGroup(of: (String, Result<[MMFollowedThread], Error>).self) { group in
+            var iterator = teams.sorted().makeIterator()
+            func submit(_ team: String) {
+                let excludeDirect = directTeam != nil
+                group.addTask {
+                    do {
+                        return (team, .success(try await client.followedThreads(userID: user.id, teamID: team,
+                                                                               unreadOnly: true, excludeDirect: excludeDirect)))
+                    } catch { return (team, .failure(error)) }
                 }
             }
+            for _ in 0..<min(4, teams.count) { if let team = iterator.next() { submit(team) } }
+            for try await (team, result) in group {
+                try Task.checkCancellation()
+                switch result {
+                case let .success(threads):
+                    successfulTeams.insert(team)
+                    if directTeam == nil { directTeam = team }
+                    for thread in threads where byID[thread.post.channelID] != nil {
+                        unreadThreads[thread.id] = thread
+                        state.threadTeams[thread.id] = team
+                    }
+                case let .failure(error):
+                    if (error as? MattermostError)?.isUnauthorized == true { throw error }
+                    issue = error.localizedDescription
+                    if case let MattermostError.http(status, _) = error, [403, 404].contains(status) { deniedTeams.insert(team) }
+                }
+                if let team = iterator.next() { submit(team) }
+            }
         }
+        for (id, var thread) in previous.threads where unreadThreads[id] == nil {
+            guard let channel = byID[thread.post.channelID], let team = previous.threadTeams[id],
+                  teams.contains(team) || (channel.teamID.isEmpty && directTeam != nil),
+                  !deniedTeams.contains(team) || (channel.teamID.isEmpty && directTeam != nil) else {
+                state.threads[id] = nil
+                state.threadTeams[id] = nil
+                continue
+            }
+            if channel.teamID.isEmpty ? directTeam != nil : successfulTeams.contains(team) {
+                thread.unreadReplies = 0
+                state.threads[id] = thread
+                if channel.teamID.isEmpty { state.threadTeams[id] = directTeam }
+            } else if thread.unreadReplies > 0 { unreadThreads[id] = thread }
+        }
+        state.threads.merge(unreadThreads) { _, fresh in fresh }
 
         var jobs: [Job] = []
         for channel in channels {
@@ -308,13 +399,15 @@ final class InboxStore {
                 jobs.append(.channel(channel, m))
             } else if level == .mentions && m.unread(in: channel, collapsed: collapsed) > 0 { state.skim.append(channel) }
         }
-        for thread in state.threads.values where thread.unreadReplies > 0 {
+        for thread in unreadThreads.values where thread.unreadReplies > 0 {
             guard let c = byID[thread.post.channelID], let m = state.memberships[c.id] else { continue }
             let level = FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"])
             if isDirect(c) || level == .everything || level == .mentions { jobs.append(.thread(c, thread)) }
         }
-        var loaded: [InboxItem] = []
-        let followed = Set(state.threads.keys)
+        let followed = Set(unreadThreads.keys)
+        let dmTeam = directTeam
+        let cachedFollows = Set(previous.threads.keys)
+        if !previous.hasLoadedMemberships { await progress(state, 0, jobs.count) }
         let old = Dictionary(previous.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         await withTaskGroup(of: (Job, InboxItem?, String?).self) { group in
             var iterator = jobs.makeIterator()
@@ -326,8 +419,27 @@ final class InboxStore {
                             // Replies in followed threads have their own read boundary. Every other
                             // reply (including a direct mention in an unfollowed thread) belongs here.
                             let posts = try await client.unreadPosts(userID: user.id, channelID: c.id, since: m.lastViewedAt, collapsed: false)
-                            let item = Self.channelItem(channel: c, member: m, posts: posts, user: user,
+                            var item = Self.channelItem(channel: c, member: m, posts: posts, user: user,
                                                         keys: keywords, followedThreadIDs: followed)
+                            // A followed thread read elsewhere can still have replies after the channel’s
+                            // read boundary. Resolve only roots that would actually appear in this card.
+                            let level = FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"])
+                            if Self.isDirect(c) || level != .quiet, let candidate = item {
+                                let roots = Set(candidate.posts.map(\.rootID)).subtracting([""])
+                                var hidden = followed
+                                let team = c.teamID.isEmpty ? dmTeam : c.teamID
+                                for root in roots {
+                                    if let team {
+                                        if try await client.followedThread(root, teamID: team, userID: user.id) != nil {
+                                            hidden.insert(root)
+                                        }
+                                    } else if cachedFollows.contains(root) { hidden.insert(root) }
+                                }
+                                if hidden != followed {
+                                    item = Self.channelItem(channel: c, member: m, posts: posts, user: user,
+                                                            keys: keywords, followedThreadIDs: hidden)
+                                }
+                            }
                             return (job, item, nil)
                         case let .thread(c, t):
                             let contents = try await client.thread(t.id, unreadAfter: t.lastViewedAt)
@@ -344,7 +456,7 @@ final class InboxStore {
                         case let .channel(c, m):
                             sameBoundary = previous.memberships[c.id]?.lastViewedAt == m.lastViewedAt
                             fallback = Self.channelItem(channel: c, member: m, posts: cached.posts, user: user,
-                                                        keys: keywords, followedThreadIDs: followed)
+                                                        keys: keywords, followedThreadIDs: followed.union(cachedFollows))
                         case let .thread(c, t):
                             sameBoundary = previous.threads[t.id]?.lastViewedAt == t.lastViewedAt
                             fallback = Self.threadItem(channel: c, thread: t, posts: cached.posts, userID: user.id)
@@ -355,22 +467,29 @@ final class InboxStore {
                 }
             }
             for _ in 0..<min(6, jobs.count) { if let job = iterator.next() { submit(job) } }
+            var completed = 0
+            var lastPublished = ContinuousClock.now
             for await (job, item, failure) in group {
-                if let item { loaded.append(item) }
+                completed += 1
+                if let item { state.items.append(item) }
                 else if failure == nil, case let .channel(c, m) = job,
                         !Self.isDirect(c), FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"]) == .mentions {
                     state.skim.append(c)
                 }
                 if let failure { issue = failure }
                 if let job = iterator.next() { submit(job) }
+                if !previous.hasLoadedMemberships,
+                   (item != nil && state.items.count == 1) || completed == jobs.count || lastPublished.duration(to: .now) >= .milliseconds(100) {
+                    await progress(state, completed, jobs.count)
+                    lastPublished = .now
+                }
             }
         }
-        state.items = loaded
         state.skim.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-        let missing = Set(loaded.flatMap { $0.posts.map(\.userID) } + state.threads.values.map(\.post.userID))
+        let missing = Set(state.items.flatMap { $0.posts.map(\.userID) } + state.items.compactMap { $0.root?.userID })
             .subtracting(state.authors.keys)
         if !missing.isEmpty, let names = try? await client.users(ids: Array(missing)) { state.authors.merge(names) { _, new in new } }
-        state.authors[user.id] = user
+        state.hasLoadedMemberships = true
         return LoadResult(snapshot: state, issue: issue)
     }
 
@@ -414,7 +533,7 @@ final class InboxStore {
         do {
             let props = level.applying(to: m.notifyProps)
             try await client.updateFollowLevel(props, in: channel.id, userID: me.id)
-            guard self.client === client else { return }
+            guard self.client === client, channels.contains(where: { $0.id == channel.id }) else { return }
             revision += 1
             m.notifyProps = props; snapshot.memberships[channel.id] = m
             onChange?()
@@ -474,7 +593,7 @@ final class InboxStore {
             } else {
                 through = try await client.viewChannel(channel.id, userID: me.id, collapsed: snapshot.collapsed) ?? date
             }
-            guard self.client === client else { return }
+            guard self.client === client, channels.contains(where: { $0.id == channel.id }) else { return }
             if let undo, undo.order > lastRecordedOrder {
                 lastRecordedOrder = undo.order
                 lastRead = undo
@@ -526,7 +645,7 @@ final class InboxStore {
             } else {
                 try await client.markChannelUnread(from: postID, userID: me.id, collapsed: snapshot.collapsed)
             }
-            guard self.client === client else { return false }
+            guard self.client === client, channels.contains(where: { $0.id == item.channel.id }) else { return false }
             if let undo {
                 if lastRead?.order == undo.order { lastRead = nil }
                 if let index = snapshot.items.firstIndex(where: { $0.id == item.id }) {
@@ -570,17 +689,18 @@ final class InboxStore {
         } catch { if self.client === client { errorMessage = error.localizedDescription } }
     }
 
-    func reply(_ text: String, to item: InboxItem, markRead: Bool) async -> Bool {
+    func reply(_ text: String, to item: InboxItem, markRead: Bool, draftKey: String? = nil) async -> Bool {
         let client = self.client
         let account = generation
-        guard client != nil || sendReply != nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let hasMessage = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard client != nil || sendReply != nil, hasMessage || (draftKey != nil && sendReply != nil),
               mutations.insert("reply:" + item.id).inserted else { return false }
         defer { if generation == account { mutations.remove("reply:" + item.id) } }
         do {
             let stableID = replyIDs[item.id].flatMap { $0.0 == text ? $0.1 : nil } ?? UUID().uuidString
             replyIDs[item.id] = (text, stableID)
             let post: MMPost
-            if let sendReply { post = try await sendReply(text, item.channel.id, item.root?.id) }
+            if let sendReply { post = try await sendReply(text, item.channel.id, item.root?.id, draftKey) }
             else if let client { post = try await client.send(text, in: item.channel.id, pendingPostID: stableID, rootID: item.root?.id) }
             else { return false }
             guard generation == account else { return false }

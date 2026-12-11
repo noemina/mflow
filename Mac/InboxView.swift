@@ -18,7 +18,22 @@ struct InboxView: View {
     private var inbox: InboxStore { store.inbox }
     private var filtered: [InboxItem] { selection.filtered(inbox.items) }
     private var active: InboxItem? { selection.active(inbox.items) }
-    private var loading: Bool { inbox.busy && !inbox.snapshot.hasLoadedMemberships }
+    private var loading: Bool {
+        inbox.busy || (!inbox.snapshot.hasLoadedMemberships && !store.isOffline && inbox.errorMessage == nil && store.errorMessage == nil)
+    }
+
+    @ViewBuilder private var loadingState: some View {
+        if let progress = inbox.loadProgress, progress.total > 0 {
+            ProgressView(value: Double(progress.completed), total: Double(progress.total)) {
+                Text("Checking unread conversations")
+            } currentValueLabel: {
+                Text("\(progress.completed) of \(progress.total)")
+            }
+            .frame(maxWidth: 240)
+        } else {
+            ProgressView("Checking for unread conversations…")
+        }
+    }
 
     private var layout: some View {
         GeometryReader { geo in
@@ -35,7 +50,11 @@ struct InboxView: View {
                     .background(.bar)
                 }
                 if inbox.items.isEmpty {
-                    if loading { ProgressView("Loading Inbox…").frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    if loading { loadingState.frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    else if !inbox.snapshot.hasLoadedMemberships {
+                        ContentUnavailableView("Inbox unavailable", systemImage: "tray",
+                                               description: Text("Refresh when connected to Mattermost."))
+                    }
                     else { caughtUp }
                 } else {
                     HStack(spacing: 0) {
@@ -326,7 +345,19 @@ struct InboxView: View {
 
     private func replyField(_ item: InboxItem) -> some View {
         let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
-        return HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
+            StagedAttachmentStrip(store: store.attachments, key: key)
+            RemoteDraftAttachments(store: store, key: key)
+            if store.draftRequiresMattermost(in: key) {
+                Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
+            }
+            replyRow(item, key: key)
+        }
+        .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
+    }
+
+    private func replyRow(_ item: InboxItem, key: String) -> some View {
+        HStack(spacing: 8) {
             InboxReplyField(text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
                             placeholder: item.root == nil ? "Reply to \(item.title)…" : "Reply in thread…",
                             focusRequest: editingID == item.id ? focusRequest : nil,
@@ -334,7 +365,9 @@ struct InboxView: View {
                             onEnd: { if editingID == item.id { editingID = nil } },
                             escape: endEditing,
                             submit: { read in send(item, read: read) })
-            let empty = store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let empty = store.draftRequiresMattermost(in: key)
+                || (store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && store.draftFileIDs(in: key).isEmpty && store.attachments.staged(for: key).isEmpty)
             Button { send(item, read: false) } label: {
                 Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
                     .frame(width: 28, height: 28)
@@ -345,7 +378,6 @@ struct InboxView: View {
         }
         .padding(.leading, 16).padding(.trailing, 7).padding(.vertical, 7)
         .glassEffect(.regular, in: Capsule())
-        .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
     }
 
     // MARK: Quiet channels and the caught-up state
@@ -422,11 +454,7 @@ struct InboxView: View {
     private func send(_ item: InboxItem, read: Bool) {
         let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
         let text = store.draftText(in: key)
-        Task {
-            if await inbox.reply(text, to: item, markRead: read), store.draftText(in: key) == text {
-                store.setDraftText("", in: key)
-            }
-        }
+        Task { await inbox.reply(text, to: item, markRead: read, draftKey: key) }
     }
 
     private func consumeExternalFocus() {
@@ -490,24 +518,5 @@ struct InboxView: View {
 private extension InboxKind {
     var short: String {
         switch self { case .direct: "Direct"; case .following: "Following"; case .thread: "Threads"; case .mentions: "Mentions" }
-    }
-}
-
-struct InboxThreadsView: View {
-    let store: ChatStore
-    var openThread: (MMPost) -> Void
-    var body: some View {
-        List(store.inbox.followedThreads) { thread in
-            Button { openThread(thread.post) } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack { MessageInline.text(thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
-                        Spacer(); if thread.unreadReplies > 0 { Text("\(thread.unreadReplies)").bold().foregroundStyle(Color.accentColor) } }
-                    Text(thread.lastReplyAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
-                }.padding(.vertical, 5).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-                .contextMenu { OpenConversationWindowButton(route: .thread(containing: thread.post)) }
-        }
-        .overlay { if store.inbox.followedThreads.isEmpty { ContentUnavailableView("No followed threads", systemImage: "bubble.left.and.bubble.right") } }
-        .navigationTitle("Threads")
     }
 }

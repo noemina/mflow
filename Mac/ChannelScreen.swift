@@ -336,7 +336,11 @@ struct ChannelScreen: View {
     }
     private func refreshIndependent() async {
         guard let client = store.client else { return }
-        if localPosts.isEmpty { localPosts = store.cachedPosts(in: channel.id); loading = true }
+        if localPosts.isEmpty {
+            localPosts = store.cachedPosts(in: channel.id)
+            localCanPage = store.cachedHasOlder(in: channel.id) ?? false
+            loading = true
+        }
         defer { if !Task.isCancelled { loading = false } }
         do {
             if let anchor = independentAnchor {
@@ -344,13 +348,12 @@ struct ChannelScreen: View {
                 try Task.checkCancellation()
                 localPosts = page; localCanPage = true
             } else {
-                let page = try await client.postPage(in: channel.id)
+                let boundary = store.timelineBoundary(for: localPosts, in: channel.id)
+                let page = try await store.latestPage(in: channel.id, using: client)
                 try Task.checkCancellation()
-                let overlap = !Set(localPosts.map(\.id)).isDisjoint(with: page.posts.map(\.id))
-                let older = overlap && page.hasOlder ? localPosts.filter { old in page.posts.first.map { old.createdAt < $0.createdAt } ?? false } : []
-                localPosts = older + page.posts
+                localPosts = store.reconcile(page, with: localPosts, boundary: boundary)
                 loadedIndependentTimeline = true
-                if !overlap || older.isEmpty { localCanPage = page.hasOlder }
+                if !page.hasOlder || !boundary.overlaps(page) { localCanPage = page.hasOlder }
             }
             await store.resolveAuthors(localPosts)
         } catch { if !Task.isCancelled { presentationError = error.localizedDescription } }
@@ -360,6 +363,9 @@ struct ChannelScreen: View {
         loading = true; defer { loading = false }
         do {
             let page = try await client.postPage(in: channel.id, before: first.id)
+            try Task.checkCancellation()
+            guard store.client === client, store.channels.contains(where: { $0.id == channel.id }) else { return }
+            if independentAnchor == nil { store.retainOlderPage(page, before: first) }
             let present = Set(localPosts.map(\.id))
             localPosts = page.posts.filter { !present.contains($0.id) } + localPosts
             localCanPage = page.hasOlder
@@ -373,7 +379,6 @@ struct ChannelScreen: View {
         sending = true; defer { sending = false }
         do {
             _ = try await store.post(text: text, channelID: channel.id, stagingKey: draftKey)
-            if store.draftText(in: draftKey) == text { store.setDraftText("", in: draftKey) }
             await refreshIndependent()
         } catch { presentationError = error.localizedDescription }
     }

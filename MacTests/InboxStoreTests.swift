@@ -217,7 +217,8 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertTrue(store.items.contains { $0.id == dm.id })
         await store.remind(dm)
         var sentIn: String?
-        store.sendReply = { text, channel, root in
+        store.sendReply = { text, channel, root, key in
+            XCTAssertNil(key)
             sentIn = channel
             return MMPost(pendingID: "pending", channelID: channel, userID: me.id, message: text, rootID: root, createdAt: .now)
         }
@@ -235,6 +236,39 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(paths, ["set_unread", "reminder", "reminder", "view", "view"])
         store.reset()
         XCTAssertTrue(store.memberships.isEmpty)
+    }
+
+    @MainActor
+    func testColdInboxShowsCompletedConversationWhileAnotherIsLoading() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let gate = DispatchGroup()
+        gate.enter()
+        InboxTransport.state.withLock { $0[host, default: .init()].followingGate = gate }
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let store = InboxStore()
+        let me = try user()
+        let channels = try [channel("direct", type: "D"), channel("following")]
+
+        async let refresh: Void = store.refresh(client: client, user: me, channels: channels)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while store.items.isEmpty, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.items.map(\.id), ["direct"])
+        XCTAssertTrue(store.busy)
+        XCTAssertFalse(store.snapshot.hasLoadedMemberships)
+        XCTAssertEqual(store.loadProgress?.completed, 1)
+        XCTAssertEqual(store.loadProgress?.total, 2)
+
+        gate.leave()
+        await refresh
+        XCTAssertEqual(store.items.map(\.id), ["direct", "following"])
+        XCTAssertTrue(store.snapshot.hasLoadedMemberships)
+        XCTAssertFalse(store.busy)
+        XCTAssertNil(store.loadProgress)
     }
 
     @MainActor
@@ -266,6 +300,7 @@ final class InboxTransport: URLProtocol {
         var hasUndoFixture = false
         var failUnread = false
         var unreadPaths: [String] = []
+        var followingGate: DispatchGroup?
     }
     static let state = OSAllocatedUnfairLock(initialState: [String: State]())
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -304,6 +339,8 @@ final class InboxTransport: URLProtocol {
                         InboxStoreTests.membershipJSON("skim", level: .mentions, mentions: 0)]
             case "preferences": json = []
             case "threads":
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                XCTAssertEqual(query?.first { $0.name == "unread" }?.value, "true", "Inbox must not page through already-read followed threads")
                 let root: [String: Any] = ["id": "root", "channel_id": "following", "user_id": "peer", "create_at": 1000, "message": "Root"]
                 let threads: [[String: Any]] = undoFixture ? [["id": "root", "post": root, "last_viewed_at": 2000, "last_reply_at": 5000, "unread_replies": 1]] : []
                 json = ["threads": threads]
@@ -328,8 +365,17 @@ final class InboxTransport: URLProtocol {
             }
         }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: json))
-        client?.urlProtocolDidFinishLoading(self)
+        let data = try! JSONSerialization.data(withJSONObject: json)
+        let finish = {
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: data)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if path.contains("following"), url.lastPathComponent == "unread",
+           let gate = Self.state.withLock({ $0[url.host!]?.followingGate }) {
+            gate.notify(queue: .global(), work: DispatchWorkItem(block: finish))
+        } else {
+            finish()
+        }
     }
 }

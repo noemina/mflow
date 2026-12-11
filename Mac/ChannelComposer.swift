@@ -16,6 +16,10 @@ struct ChannelComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            RemoteDraftAttachments(store: store, key: key)
+            if store.draftRequiresMattermost(in: key) {
+                Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
+            }
             StagedAttachmentStrip(store: store.attachments, key: key)
             if !suggestions.isEmpty {
                 ScrollView(.horizontal) {
@@ -70,11 +74,28 @@ struct ChannelComposer: View {
             .onChange(of: text) { _, value in if !value.isEmpty { store.publishTyping(channelID: channelID, rootID: rootID) } }
     }
     private var canSend: Bool {
-        !isSending && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.attachments.staged(for: key).isEmpty)
+        !isSending && !store.draftRequiresMattermost(in: key) && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.attachments.staged(for: key).isEmpty || !store.draftFileIDs(in: key).isEmpty)
     }
     private var mentionQuery: String? {
         guard let last = text.components(separatedBy: .whitespacesAndNewlines).last, last.first == "@", last.count > 1 else { return nil }
         return String(last.dropFirst())
+    }
+}
+
+struct RemoteDraftAttachments: View {
+    let store: ChatStore
+    let key: String
+
+    var body: some View {
+        ForEach(store.draftFileIDs(in: key), id: \.self) { id in
+            let name = store.drafts[key]?.base?.files.first { $0.id == id }?.name ?? "Attached file"
+            HStack {
+                Label(name, systemImage: "paperclip")
+                Button { store.removeDraftAttachment(id, in: key) } label: {
+                    Image(systemName: "xmark.circle")
+                }.buttonStyle(.borderless).accessibilityLabel("Remove \(name)")
+            }.font(.caption)
+        }
     }
 }
 

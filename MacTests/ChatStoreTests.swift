@@ -165,6 +165,60 @@ final class ChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testInterruptedOnlineSendSurvivesInOutboxWithOriginalDraftID() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        let store = ChatStore(disk: disk)
+        let connection = try client(steps: [
+            Step("GET", "users/me", ["id": "me", "username": "sam"]),
+            Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("POST", "posts", [:], networkError: .networkConnectionLost)
+        ])
+        try await store.connect(connection)
+        await store.reloadChannels()
+        store.draft = "Review before retry"
+        try store.saveNow()
+        let draft = try XCTUnwrap(disk.load("me")?.drafts["c1"])
+        await store.send()
+        let saved = try XCTUnwrap(WorkspaceDisk(root: root).load("me"))
+        XCTAssertEqual(saved.outbox.map(\.id), [draft.pendingID])
+        XCTAssertEqual(saved.outbox.first?.text, draft.text)
+        XCTAssertTrue(saved.outbox.first?.failure?.contains("unconfirmed") == true)
+        XCTAssertTrue(saved.drafts["c1"]?.isEmpty == true)
+    }
+
+    @MainActor
+    func testReconnectedLivePostDoesNotBridgeGapInCachedTimeline() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        let first = ChatStore(disk: disk)
+        let live = post("p5", by: "me", text: "Live", time: 5)
+        let connection = try client(steps: [
+            Step("GET", "users/me", ["id": "me", "username": "sam"]),
+            Step("GET", "users/me/channels", [group("c1", time: 1)]),
+            Step("GET", "channels/c1/posts", page([post("p1", by: "me", text: "Old", time: 1)])),
+            Step("GET", "channels/c1/posts", page([live, post("p4", by: "me", text: "New", time: 4)], previous: "p3"))
+        ])
+        try await first.connect(connection)
+        await first.refresh()
+        let json = try JSONSerialization.data(withJSONObject: live)
+        let packet: [String: Any] = ["event": "posted", "data": ["post": String(decoding: json, as: UTF8.self)]]
+        first.receive(try JSONDecoder().decode(MMLiveEvent.self, from: JSONSerialization.data(withJSONObject: packet)))
+        try first.saveNow()
+        let relaunched = ChatStore(disk: disk)
+        relaunched.apply(try XCTUnwrap(disk.load("me")), client: connection)
+        relaunched.select("c1")
+        XCTAssertEqual(relaunched.posts.map(\.id), ["p1", "p5"])
+        await relaunched.reloadPosts()
+        XCTAssertEqual(relaunched.posts.map(\.id), ["p4", "p5"])
+        XCTAssertTrue(relaunched.canLoadOlder)
+        try relaunched.saveNow()
+        XCTAssertEqual(try disk.history("me", channelID: "c1").map(\.id), ["p4", "p5"])
+    }
+
+    @MainActor
     func testWebSocketPostEditDeleteAndTypingUpdateWithoutPolling() async throws {
         let store = ChatStore()
         let peer = ["id": "peer", "username": "alex"]
@@ -332,5 +386,91 @@ private final class ChatFixture: URLProtocol {
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: step.body)
         client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension ChatStoreTests {
+    @MainActor
+    func testDraftSyncPreservesOfflineEditAndResolvesAThreadConflict() async throws {
+        let prefs = "users/me/preferences"
+        let fetch = "users/me/teams/team/drafts"
+        func remote(_ message: String, at time: Int) -> [String: Any] {
+            ["user_id": "me", "channel_id": "c1", "root_id": "thread", "message": message,
+             "file_ids": ["file"], "update_at": time]
+        }
+        let first = remote("Web draft", at: 1)
+        let concurrent = remote("Edited on the web", at: 2)
+        let mine = remote("Edited on my Mac", at: 3)
+        let connection = try client(steps: [
+            Step("GET", prefs, []), Step("GET", fetch, [first]),
+            Step("GET", prefs, []), Step("GET", fetch, [concurrent]),
+            Step("GET", prefs, []), Step("GET", fetch, [concurrent]), Step("POST", "drafts", mine),
+            Step("GET", prefs, []), Step("GET", fetch, [mine]),
+            Step("DELETE", "users/me/channels/c1/drafts/thread", ["status": "OK"])
+        ])
+        let store = try draftStore(connection)
+        let key = "c1:thread"
+        await store.synchronizeDrafts()
+        XCTAssertEqual(store.draftChannelIDs, [key])
+        XCTAssertEqual(store.draftText(in: key), "Web draft")
+        XCTAssertEqual(store.draftFileIDs(in: key), ["file"])
+        store.setDraftText("Edited on my Mac", in: key)
+        await store.synchronizeDrafts()
+        XCTAssertEqual(store.draftText(in: key), "Edited on my Mac")
+        XCTAssertEqual(store.draftConflicts[key]?.remote?.message, "Edited on the web")
+        store.resolveDraftConflict(in: key, keepLocal: true)
+        await store.synchronizeDrafts()
+        XCTAssertNil(store.draftConflicts[key])
+        XCTAssertEqual(store.drafts[key]?.needsSync, false)
+        store.clearSubmittedDraft(in: key, pendingID: try XCTUnwrap(store.drafts[key]?.pendingID))
+        XCTAssertTrue(store.draftChannelIDs.isEmpty)
+        await store.synchronizeDrafts()
+        XCTAssertNil(store.drafts[key])
+    }
+
+    @MainActor
+    func testPendingDraftDeletionKeepsReplacementFromAnotherDevice() async throws {
+        let prefs = "users/me/preferences"
+        let fetch = "users/me/teams/team/drafts"
+        let first: [String: Any] = ["user_id": "me", "channel_id": "c1", "root_id": "",
+                                    "message": "Sent from the Mac", "update_at": 1]
+        let next = first.merging(["message": "My next web draft", "update_at": 2]) { _, new in new }
+        let store = try draftStore(client(steps: [
+            Step("GET", prefs, []), Step("GET", fetch, [first]),
+            Step("GET", prefs, []), Step("GET", fetch, [next])
+        ]))
+        await store.synchronizeDrafts()
+        let version = try XCTUnwrap(store.drafts["c1"]?.pendingID)
+        store.clearSubmittedDraft(in: "c1", pendingID: version)
+        XCTAssertTrue(store.draftChannelIDs.isEmpty)
+        await store.synchronizeDrafts()
+        XCTAssertEqual(store.draftText(in: "c1"), "My next web draft")
+        XCTAssertEqual(store.drafts["c1"]?.needsSync, false)
+    }
+
+    @MainActor
+    func testDraftSyncOptOutAndDisabledServerPreserveLocalDraft() async throws {
+        let connection = try client(steps: [
+            Step("GET", "users/me/preferences", [["category": "advanced_settings", "name": "sync_drafts", "value": "false"]]),
+            Step("GET", "users/me/preferences", []),
+            Step("GET", "users/me/teams/team/drafts", ["message": "Disabled"], status: 501)
+        ])
+        let store = try draftStore(connection)
+        store.setDraftText("Private", in: "c1")
+        await store.synchronizeDrafts()
+        await store.synchronizeDrafts()
+        XCTAssertEqual(store.draftText(in: "c1"), "Private")
+        XCTAssertEqual(store.drafts["c1"]?.needsSync, true)
+        XCTAssertNil(store.draftSyncError)
+    }
+
+    @MainActor
+    private func draftStore(_ client: MattermostClient) throws -> ChatStore {
+        let user = try JSONDecoder().decode(MMUser.self, from: Data(#"{"id":"me","username":"sam"}"#.utf8))
+        let channel = try JSONDecoder().decode(MMChannel.self, from: Data(
+            #"{"id":"c1","team_id":"team","name":"test","display_name":"Test","type":"O","last_post_at":1}"#.utf8))
+        let store = ChatStore()
+        store.apply(WorkspaceSnapshot(user: user, channels: [channel]), client: client)
+        return store
     }
 }

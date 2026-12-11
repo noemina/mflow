@@ -118,15 +118,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
             Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) }
         }
         cachedDestinations = store.channels.map { channel in
-            let history = store.cachedPosts(in: channel.id)
-            var seen = Set<String>()
-            var threads = history.reversed().compactMap { post -> TransferThread? in
-                guard post.replyCount > 0 || !post.rootID.isEmpty else { return nil }
-                let root = post.rootID.isEmpty ? post.id : post.rootID
-                guard seen.insert(root).inserted else { return nil }
-                let title = history.first { $0.id == root }?.message ?? post.message
-                return TransferThread(id: root, title: title.isEmpty ? "Thread " + root : String(title.prefix(80)))
-            }
+            var threads = store.recentThreads[channel.id] ?? []
             if let last = store.lastThreads[channel.id] {
                 let thread = threads.first { $0.id == last } ?? TransferThread(id: last, title: "Last opened thread")
                 threads.removeAll { $0.id == last }
@@ -296,13 +288,19 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
                 throw TransferFailure("This conversation is unavailable under the current account.")
             }
             let marker = folder.appending(path: "delivering")
-            guard !FileManager.default.fileExists(atPath: marker.path) else { throw TransferFailure("Delivery was interrupted. Check the conversation before retrying.") }
+            if FileManager.default.fileExists(atPath: marker.path) {
+                if let entry = store.queuedMessages.first(where: { $0.id == job.id.uuidString }) {
+                    try TransferMailbox.finish(job, receipt: .init(success: entry.failure == nil, message: entry.failure ?? "Queued for delivery"))
+                    return
+                }
+                throw TransferFailure("Delivery was interrupted. Check the conversation before retrying.")
+            }
             try Data().write(to: marker, options: .withoutOverwriting)
             let files = try TransferMailbox.attachments(for: job)
             try await store.attachments.stage(urls: files, for: key)
             guard store.user?.id == user.id else { throw CancellationError() }
-            _ = try await store.submit(text: job.message, channelID: job.destination, rootID: job.thread, key: key, id: id.uuidString)
-            try TransferMailbox.finish(job, receipt: .init(success: true, message: store.isOffline ? "Queued for delivery" : "Posted to Mattermost"))
+            let post = try await store.submit(text: job.message, channelID: job.destination, rootID: job.thread, key: key, id: id.uuidString)
+            try TransferMailbox.finish(job, receipt: .init(success: true, message: post.id == post.pendingPostID ? "Queued for delivery" : "Posted to Mattermost"))
         } catch {
             try? TransferMailbox.finish(job, receipt: .init(success: false, message: error.localizedDescription))
             store.showError(error)

@@ -33,6 +33,22 @@ final class InboxAPITests: XCTestCase {
         try await client.markThreadRead("root", teamID: "team", userID: "user", through: Date(timeIntervalSince1970: 4))
         try await client.updateFollowLevel(FollowLevel.quiet.applying(to: [:]), in: "channel", userID: "user")
     }
+
+    func testScopedFollowLookupAndUnreadDirectoryFilters() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxAPIFixture.self]
+        let client = try MattermostClient(server: URL(string: "https://example.invalid")!, token: "fixture", configuration: config)
+        let list = try await client.followedThreads(userID: "user", teamID: "team", unreadOnly: true, excludeDirect: true)
+        XCTAssertEqual(list.map(\.id), ["followed"])
+        let followed = try await client.followedThread("followed", teamID: "team", userID: "user")
+        XCTAssertEqual(followed, list.first)
+        let absent = try await client.followedThread("absent", teamID: "team", userID: "user")
+        XCTAssertNil(absent)
+        do {
+            _ = try await client.followedThread("forbidden", teamID: "team", userID: "user")
+            XCTFail("A forbidden lookup must not be treated as an unfollowed thread")
+        } catch MattermostError.http(status: 403, message: _) {}
+    }
 }
 
 private final class InboxAPIFixture: URLProtocol {
@@ -45,7 +61,19 @@ private final class InboxAPIFixture: URLProtocol {
         let query = Dictionary(uniqueKeysWithValues: params.map { ($0.name, $0.value ?? "") })
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
         var json: Any = ["status": "OK"]
+        var status = 200
         switch url.path {
+        case "/api/v4/users/user/teams/team/threads":
+            XCTAssertEqual(query["threadsOnly"], "true")
+            XCTAssertEqual(query["unread"], "true")
+            XCTAssertEqual(query["excludeDirect"], "true")
+            json = ["threads": [followedRecord]]
+        case "/api/v4/users/user/teams/team/threads/followed":
+            json = followedRecord
+        case "/api/v4/users/user/teams/team/threads/absent":
+            status = 404
+        case "/api/v4/users/user/teams/team/threads/forbidden":
+            status = 403
         case "/api/v4/users/user/channel_members":
             XCTAssertEqual(query["per_page"], "200")
             XCTAssertTrue(["0", "1"].contains(query["page"]))
@@ -73,10 +101,13 @@ private final class InboxAPIFixture: URLProtocol {
              "/api/v4/channels/channel/members/user/notify_props": XCTAssertEqual(request.httpMethod, "PUT")
         default: XCTFail("Unexpected request: " + url.path)
         }
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: json))
         client?.urlProtocolDidFinishLoading(self)
+    }
+    private var followedRecord: [String: Any] {
+        ["id": "followed", "post": post("followed", time: 1), "last_viewed_at": 1000, "last_reply_at": 2000, "unread_replies": 1]
     }
     private func post(_ id: String, time: Int, root: String = "") -> [String: Any] {
         ["id": id, "channel_id": "channel", "user_id": "other", "create_at": time * 1000, "root_id": root, "message": id]

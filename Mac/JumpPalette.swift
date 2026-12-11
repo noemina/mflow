@@ -81,6 +81,7 @@ struct JumpPalette: View {
     let open: (JumpRoute, OpenLocation) -> Void
     @State private var input = ""
     @State private var section: JumpSection?
+    @State private var localPosts: [MMPost] = []
     @State private var remotePosts: [MMPost] = []
     @State private var remoteFiles: Set<String> = []
     @State private var chosen: String?
@@ -114,8 +115,7 @@ struct JumpPalette: View {
                       detail: store.channels.first(where: { $0.id == entry.channelID })?.workspaceTitle ?? "",
                       icon: entry.file.isImage ? "photo" : "doc", action: .open(.file(channelID: entry.channelID, postID: entry.postID, fileID: entry.id)), file: entry.file)
             }
-            let local = q.serverTerms.isEmpty && q.fileKind == nil ? [] : store.channels.flatMap { store.cachedPosts(in: $0.id) }
-            let known = (local + remotePosts).sorted { $0.createdAt > $1.createdAt }
+            let known = (localPosts + remotePosts).sorted { $0.createdAt > $1.createdAt }
             let remoteIDs = Set(remotePosts.map(\.id))
             var seen = Set<String>()
             for post in known {
@@ -204,7 +204,20 @@ struct JumpPalette: View {
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.94), in: .rect(cornerRadius: 18))
             .glassEffect(.regular, in: .rect(cornerRadius: 18)).shadow(color: .black.opacity(0.12), radius: 18, y: 8)
         .task(id: input) { await searchRemote() }
+        .task(id: LocalSearch(input: input, account: store.user?.id, revision: store.contentRevision)) {
+            localPosts = []
+            let q = query
+            guard !q.commandsOnly, !q.serverTerms.isEmpty || q.fileKind != nil else { return }
+            let posts = await store.cachedPosts(matching: q)
+            if !Task.isCancelled { localPosts = posts }
+        }
     }
+    private struct LocalSearch: Equatable {
+        let input: String
+        let account: String?
+        let revision: Int
+    }
+
     private func row(_ item: JumpHit, active: Bool) -> some View {
         return Button {
             chosen = item.id

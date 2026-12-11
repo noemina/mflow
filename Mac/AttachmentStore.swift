@@ -65,9 +65,7 @@ final class AttachmentStore {
     var message: String?
     @ObservationIgnored private let windows = NSMapTable<NSWindow, AttachmentWindowState>.weakToWeakObjects()
     private var staging: [String: [StagedAttachment]] = [:]
-    private var uploaded: [String: String] = [:]
     @ObservationIgnored private var jobs: [String: Task<URL, Error>] = [:]
-    @ObservationIgnored private var pendingIndex: Task<Void, Never>?
     @ObservationIgnored private var metadataJobs: Set<String> = []
     @ObservationIgnored private var removedPosts: Set<String> = []
     @ObservationIgnored private var revokedFiles: Set<String> = []
@@ -78,6 +76,7 @@ final class AttachmentStore {
     @ObservationIgnored private var generation = UUID()
     private let cacheRoot: URL
     private let supportRoot: URL
+    @ObservationIgnored private var disk: WorkspaceDisk
 
     struct PreviewRequest {
         let id = UUID()
@@ -89,45 +88,68 @@ final class AttachmentStore {
     init(cacheRoot: URL? = nil, supportRoot: URL? = nil) {
         self.cacheRoot = cacheRoot ?? URL.cachesDirectory.appending(path: "MFlowAttachments")
         self.supportRoot = supportRoot ?? URL.applicationSupportDirectory.appending(path: "MFlowAttachments")
+        disk = supportRoot.map { WorkspaceDisk(root: $0.appending(path: ".workspaces")) } ?? WorkspaceDisk()
     }
 
-    private struct Index: Codable {
-        var records: [String: AttachmentRecord]
-        var details: [String: AttachmentInfo]
-        var drafts: [String: [StagedAttachment]]
-        var uploaded: [String: String]
+    func useWorkspaceDisk(_ disk: WorkspaceDisk) {
+        self.disk = disk
     }
 
     func configure(client: MattermostClient?, accountID: String?) {
         self.client = client
         guard self.accountID != accountID else { return }
-        if let current = self.accountID, let index = indexURL { saveIndex(to: index, for: current) }
         for job in jobs.values { job.cancel() }
-        pendingIndex?.cancel()
         jobs = [:]; downloading = []; metadataJobs = []
         removedPosts = []; revokedFiles = []; permittedChannels = nil
         generation = UUID()
         self.accountID = accountID
-        records = [:]; details = [:]; localFiles = [:]; failures = [:]; staging = [:]; uploaded = [:]
+        records = [:]; details = [:]; localFiles = [:]; failures = [:]; staging = [:]
         windowStates.forEach { $0.resetFocus() }; message = nil
         for panel in pinned { panel.close() }
         pinned = []
-        guard let url = indexURL, let data = try? Data(contentsOf: url),
-              let index = try? JSONDecoder().decode(Index.self, from: data) else { return }
-        records = index.records
-        details = index.details
-        staging = index.drafts.mapValues { $0.filter { validStagedURL($0) && FileManager.default.fileExists(atPath: $0.url.path) } }
-        uploaded = index.uploaded
+        guard let accountID else { return }
+        do {
+            let stored = try disk.withDatabase(accountID) { try $0.loadAttachments() }
+            records = stored.records
+            details = stored.details
+            staging = stored.staging.mapValues { items in
+                items.filter { validStagedURL($0) && FileManager.default.fileExists(atPath: $0.url.path) }
+            }
+        } catch { message = "Could not load local attachments. \(error.localizedDescription)" }
+        if let stagingDirectory {
+            do { try disk.withDatabase(accountID) { try $0.removeAbandonedStaging(in: stagingDirectory) } }
+            catch { message = "Could not clean up old uploads. \(error.localizedDescription)" }
+        }
         for record in records.values {
             if let path = try? cachedURL(record.file), FileManager.default.fileExists(atPath: path.path) { localFiles[record.id] = path }
         }
     }
 
     func purgeCurrentAccount() {
+        purge(keepingStagedFiles: false)
+    }
+
+    func purgeCachedAttachments() {
+        purge(keepingStagedFiles: true)
+    }
+
+    private func purge(keepingStagedFiles: Bool) {
         guard let accountID, Self.safeID(accountID), let support else { return }
         let files = cacheRoot.appending(component: accountID, directoryHint: .isDirectory)
         configure(client: nil, accountID: nil)
-        for directory in [files, support] where FileManager.default.fileExists(atPath: directory.path) {
+        do {
+            try disk.withDatabase(accountID) { db in
+                try db.transaction {
+                    try db.execute("DELETE FROM attachment_files")
+                    if !keepingStagedFiles {
+                        try db.execute("DELETE FROM staged_attachments")
+                        try db.execute("DELETE FROM attachment_uploads")
+                    }
+                }
+            }
+        } catch { message = "Could not clear the local file index. \(error.localizedDescription)" }
+        let directories = keepingStagedFiles ? [files] : [files, support]
+        for directory in directories where FileManager.default.fileExists(atPath: directory.path) {
             do { try FileManager.default.removeItem(at: directory) }
             catch { message = "Could not clear local attachments. \(error.localizedDescription)" }
         }
@@ -166,7 +188,7 @@ final class AttachmentStore {
         }
         for panel in pinned where panel.identifier.map({ ids.contains($0.rawValue) }) == true { panel.close() }
         pinned.removeAll { !$0.isVisible }
-        if let accountID, let indexURL { saveIndex(to: indexURL, for: accountID) }
+        updateIndex { try $0.deleteAttachmentRecords(ids) }
     }
 
     private static func safeID(_ id: String) -> Bool {
@@ -177,37 +199,30 @@ final class AttachmentStore {
         guard let accountID, Self.safeID(accountID) else { return nil }
         return supportRoot.appending(component: accountID, directoryHint: .isDirectory)
     }
-    private var indexURL: URL? { support?.appending(path: "index.json") }
 
-    private func saveIndex(to url: URL, for account: String) {
-        guard account == accountID else { return }
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(Index(records: records, details: details, drafts: staging, uploaded: uploaded))
-                .write(to: url, options: .atomic)
-        } catch { message = "Could not save the file index. \(error.localizedDescription)" }
-    }
+    // The legacy JSON index used Staging/. Only the SQLite-owned directory is swept on open.
+    private var stagingDirectory: URL? { support?.appending(path: "StagedFiles") }
 
-    private func changed() {
-        pendingIndex?.cancel()
-        guard let accountID, let url = indexURL else { return }
-        pendingIndex = Task {
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            saveIndex(to: url, for: accountID)
-        }
+    private func updateIndex(_ body: (WorkspaceDatabase) throws -> Void) {
+        guard let accountID else { return }
+        do { try disk.withDatabase(accountID, body) }
+        catch { message = "Could not update the local file index. \(error.localizedDescription)" }
     }
 
     func ingest(_ posts: [MMPost]) {
-        var dirty = false
+        var changed: [AttachmentRecord] = []
         for post in posts where canRead(post: post.id, channel: post.channelID) {
             for file in post.files {
                 revokedFiles.remove(file.id)
                 let record = AttachmentRecord(file: file, postID: post.id, channelID: post.channelID,
                                               userID: post.userID, createdAt: post.createdAt, message: post.message)
-                if records[file.id] != record { records[file.id] = record; dirty = true }
+                if records[file.id] != record {
+                    records[file.id] = record
+                    changed.append(record)
+                }
             }
         }
-        if dirty { changed() }
+        if !changed.isEmpty { updateIndex { try $0.storeAttachmentRecords(changed) } }
     }
 
     func resolveMetadata(for post: MMPost) async {
@@ -220,9 +235,10 @@ final class AttachmentStore {
                 let file = try await client.fileInfo(id)
                 guard current == generation, canRead(post: post.id, channel: post.channelID) else { return }
                 revokedFiles.remove(id)
-                records[id] = AttachmentRecord(file: file, postID: post.id, channelID: post.channelID,
-                                               userID: post.userID, createdAt: post.createdAt, message: post.message)
-                changed()
+                let record = AttachmentRecord(file: file, postID: post.id, channelID: post.channelID,
+                                              userID: post.userID, createdAt: post.createdAt, message: post.message)
+                records[id] = record
+                updateIndex { try $0.storeAttachmentRecords([record]) }
             } catch { if current == generation { failures[id] = error.localizedDescription } }
             if current == generation { metadataJobs.remove(id) }
         }
@@ -246,8 +262,9 @@ final class AttachmentStore {
             records[file.id] ?? AttachmentRecord(file: file, postID: file.postID ?? "", channelID: file.channelID ?? "",
                                                   userID: file.userID ?? "", createdAt: file.createdAt ?? .distantPast, message: "")
         }
-        for entry in found { revokedFiles.remove(entry.id); records[entry.id] = entry }
-        if !found.isEmpty { changed() }
+        let added = found.filter { records[$0.id] != $0 }
+        for entry in added { revokedFiles.remove(entry.id); records[entry.id] = entry }
+        if !added.isEmpty { updateIndex { try $0.storeAttachmentRecords(added) } }
         return found
     }
 
@@ -295,17 +312,19 @@ final class AttachmentStore {
         let info = await AttachmentRenderer.shared.inspect(url, pdf: file.isPDF)
         guard current == generation, !revokedFiles.contains(file.id) else { return }
         details[file.id] = info
-        changed()
+        updateIndex { try $0.storeAttachmentDetails(info, for: file.id) }
         if file.isPDF && info.pageCount != nil {
             Task {
                 let pages = await AttachmentRenderer.extractText(url)
                 guard current == generation, !revokedFiles.contains(file.id) else { return }
-                details[file.id]?.textPages = pages
+                guard var detailsWithText = details[file.id] else { return }
+                detailsWithText.textPages = pages
+                details[file.id] = detailsWithText
+                updateIndex { try $0.storeAttachmentDetails(detailsWithText, for: file.id) }
                 if let accountID, let record = records[file.id] {
                     WorkspaceIntegration.shared.indexAttachment(id: file.id, name: file.name, text: pages.joined(separator: "\n"),
                                                                  channel: record.channelID, post: record.postID, account: accountID)
                 }
-                changed()
             }
         }
     }
@@ -459,8 +478,9 @@ final class AttachmentStore {
     func staged(for key: String) -> [StagedAttachment] { staging[key] ?? [] }
 
     func stage(urls: [URL], for key: String) async throws {
-        guard let support else { throw URLError(.userAuthenticationRequired) }
+        guard let accountID, let stagingDirectory else { throw URLError(.userAuthenticationRequired) }
         let current = generation
+        let fm = FileManager.default
         for source in urls {
             guard source.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
             let scope = source.startAccessingSecurityScopedResource()
@@ -468,17 +488,26 @@ final class AttachmentStore {
             let properties = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
             guard properties.isRegularFile == true, properties.isSymbolicLink != true else { throw CocoaError(.fileReadUnsupportedScheme) }
             let id = UUID()
-            let dir = support.appending(path: "Staging").appending(component: id.uuidString)
+            let dir = stagingDirectory.appending(component: id.uuidString)
             let url = dir.appending(component: source.lastPathComponent)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+            let work = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: stagingDirectory, create: true)
+            defer { try? fm.removeItem(at: work) }
+            let copy = work.appending(component: source.lastPathComponent)
+            try await Task.detached(priority: .userInitiated) { try FileManager.default.copyItem(at: source, to: copy) }.value
+            let info = await AttachmentRenderer.shared.inspect(copy, pdf: copy.pathExtension.lowercased() == "pdf")
+            guard current == generation else { throw CancellationError() }
+            let item = StagedAttachment(id: id, url: url, name: source.lastPathComponent, size: Int64(properties.fileSize ?? 0), pageCount: info.pageCount)
             do {
-                try await Task.detached(priority: .userInitiated) { try FileManager.default.copyItem(at: source, to: url) }.value
-                let info = await AttachmentRenderer.shared.inspect(url, pdf: url.pathExtension.lowercased() == "pdf")
-                guard current == generation else { throw CancellationError() }
-                let item = StagedAttachment(id: id, url: url, name: source.lastPathComponent, size: Int64(properties.fileSize ?? 0), pageCount: info.pageCount)
+                try disk.withDatabase(accountID) { db in
+                    try db.transaction {
+                        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                        try fm.moveItem(at: copy, to: url)
+                        try db.stage(item, for: key)
+                    }
+                }
                 staging[key, default: []].append(item)
-                if let accountID, let indexURL { saveIndex(to: indexURL, for: accountID) }
-            } catch { try? FileManager.default.removeItem(at: dir); throw error }
+            } catch { try? fm.removeItem(at: dir); throw error }
         }
     }
 
@@ -522,42 +551,51 @@ final class AttachmentStore {
     }
 
     func uploadStaged(_ items: [StagedAttachment], in channelID: String) async throws -> [String] {
-        guard let client else { throw URLError(.notConnectedToInternet) }
+        guard let client, let accountID else { throw URLError(.notConnectedToInternet) }
         let current = generation
         var result: [String] = []
         for item in items {
             guard validStagedURL(item) else { throw CocoaError(.fileReadInvalidFileName) }
-            let key = "\(channelID):\(item.id.uuidString)"
-            if let id = uploaded[key] { result.append(id); continue }
+            if let id = try disk.withDatabase(accountID, { try $0.uploadedID(for: item.id, in: channelID) }) {
+                result.append(id)
+                continue
+            }
             let files = try await client.uploadFile(item.url, in: channelID)
             guard current == generation, let file = files.first else { throw CancellationError() }
-            uploaded[key] = file.id
-            if let accountID, let indexURL { saveIndex(to: indexURL, for: accountID) }
+            try disk.withDatabase(accountID) { try $0.storeUpload(file.id, for: item.id, in: channelID) }
             result.append(file.id)
         }
         return result
     }
 
     private func validStagedURL(_ item: StagedAttachment) -> Bool {
-        guard let support else { return false }
-        return item.url.deletingLastPathComponent().standardizedFileURL.path == support.appending(path: "Staging").appending(component: item.id.uuidString, directoryHint: .isDirectory).standardizedFileURL.path
+        guard let stagingDirectory else { return false }
+        return item.url.deletingLastPathComponent().standardizedFileURL.path == stagingDirectory.appending(component: item.id.uuidString, directoryHint: .isDirectory).standardizedFileURL.path
     }
 
-    func detachStaged(_ items: [StagedAttachment], for key: String) {
+    /// Called after the outbox transaction transferred ownership of these files.
+    func didEnqueue(_ items: [StagedAttachment], for key: String) {
         let ids = Set(items.map(\.id))
         staging[key]?.removeAll { ids.contains($0.id) }
-        if let accountID, let indexURL { saveIndex(to: indexURL, for: accountID) }
     }
 
-    func discardSubmitted(_ items: [StagedAttachment]) {
-        for item in items where validStagedURL(item) {
-            try? FileManager.default.removeItem(at: item.url.deletingLastPathComponent())
-            uploaded = uploaded.filter { !$0.key.hasSuffix(":" + item.id.uuidString) }
+    @discardableResult func discardSubmitted(_ items: [StagedAttachment]) -> Bool {
+        let files = items.filter { validStagedURL($0) }
+        guard !files.isEmpty, let accountID else { return true }
+        do {
+            try disk.withDatabase(accountID) { try $0.discardAttachments(Set(files.map(\.id))) }
+        } catch {
+            message = "Could not clear staged attachments. \(error.localizedDescription)"
+            return false
         }
-        changed()
+        for item in files where FileManager.default.fileExists(atPath: item.url.path) {
+            do { try FileManager.default.removeItem(at: item.url.deletingLastPathComponent()) }
+            catch { message = "Could not remove \(item.name). \(error.localizedDescription)" }
+        }
+        return true
     }
 
     func removeStaged(_ items: [StagedAttachment], for key: String) {
-        detachStaged(items, for: key); discardSubmitted(items)
+        if discardSubmitted(items) { didEnqueue(items, for: key) }
     }
 }

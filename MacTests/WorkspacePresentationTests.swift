@@ -11,6 +11,37 @@ import XCTest
 /// draws each capture, including its AppKit views and the PDF renderer.
 @MainActor
 final class WorkspacePresentationTests: XCTestCase {
+    func testThreadDirectoryPreservesFailedTeamsAndVerifiesAnOpenedThread() async throws {
+        let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let store = ChatStore(attachments: AttachmentStore(cacheRoot: temporary.appending(path: "cache"),
+                                                          supportRoot: temporary.appending(path: "support")))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        var workspace = try PresentationFixture.snapshot()
+        var unavailable = PresentationFixture.channel("oldchannel", "Old channel")
+        unavailable["team_id"] = "adown"
+        workspace.channels.append(try PresentationFixture.decode(unavailable))
+        let old: MMFollowedThread = try PresentationFixture.decode(PresentationFixture.followed("old", in: "oldchannel"))
+        let stale: MMFollowedThread = try PresentationFixture.decode(PresentationFixture.followed("stale", in: "software"))
+        workspace.inbox?.threads = [old.id: old, stale.id: stale]
+        workspace.inbox?.threadTeams = [old.id: "adown", stale.id: "physics"]
+        store.apply(workspace, client: client)
+
+        let tracking = try XCTUnwrap(store.channels.first { $0.id == "tracking" })
+        let scopedTeam = try await store.refreshThreadMembership("handbook", in: tracking)
+        XCTAssertEqual(scopedTeam, "physics")
+        XCTAssertTrue(store.inbox.isFollowing(thread: "handbook"))
+        do {
+            try await store.refreshThreadDirectory()
+            XCTFail("The failing team should offer a retry")
+        } catch MattermostError.http(status: 503, message: _) {}
+        XCTAssertEqual(Set(store.inbox.snapshot.threads.keys), ["old", "handbook", "directroot"])
+        XCTAssertEqual(store.inbox.snapshot.threadTeams, ["old": "adown", "handbook": "physics", "directroot": "physics"])
+        XCTAssertEqual(store.inbox.snapshot.threads["directroot"]?.unreadReplies, 0)
+    }
+
     func testSignedInWorkspacePresentation() async throws {
         let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
@@ -389,6 +420,9 @@ private enum PresentationFixture {
          "root_id": root, "reply_count": replies, "file_ids": files.compactMap { $0["id"] },
          "metadata": ["files": files, "reactions": id == "handbook" ? [["user_id": "sam", "emoji_name": "+1"]] : []]]
     }
+    static func followed(_ id: String, in channel: String) -> [String: Any] {
+        ["id": id, "post": post(id, "alex", id, 1, in: channel), "last_viewed_at": base, "last_reply_at": base, "unread_replies": 0]
+    }
     static var history: [[String: Any]] {
         [post("check", "lina", "The overnight alignment jobs have finished. Do we have the latest validation?", 0),
          post("handbook", "alex", "The barrel residuals look consistent across runs. Here is the comparison after the alignment update.", 6,
@@ -445,7 +479,23 @@ private final class PresentationProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return
         }
         let payload: Any
+        var status = 200
         switch url.path {
+        case "/api/v4/users/sam/teams/physics/threads/handbook":
+            payload = PresentationFixture.followed("handbook", in: "tracking")
+        case "/api/v4/users/sam/teams/physics/threads/supportroot",
+             "/api/v4/users/sam/teams/physics/threads/releasecheck":
+            status = 404
+            payload = ["message": "Thread not followed"]
+        case "/api/v4/users/sam/teams/physics/threads":
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertFalse(query.contains(URLQueryItem(name: "excludeDirect", value: "true")))
+            XCTAssertTrue(query.contains(URLQueryItem(name: "unread", value: "false")))
+            payload = ["threads": [PresentationFixture.followed("handbook", in: "tracking"),
+                                   PresentationFixture.followed("directroot", in: "direct")]]
+        case "/api/v4/users/sam/teams/adown/threads":
+            status = 503
+            payload = ["message": "Temporary failure"]
         case "/api/v4/posts/handbook/thread":
             payload = PresentationFixture.page([PresentationFixture.history[1]] + PresentationFixture.replies)
         case "/api/v4/posts" where request.httpMethod == "POST":
@@ -478,7 +528,7 @@ private final class PresentationProtocol: URLProtocol {
         }
         do {
             let bytes = try JSONSerialization.data(withJSONObject: payload)
-            let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: bytes)
             client?.urlProtocolDidFinishLoading(self)
