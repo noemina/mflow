@@ -166,7 +166,7 @@ struct InboxView: View {
                     .buttonStyle(.link).font(.callout)
             }
             if let root = item.root {
-                Text(verbatim: root.message).lineLimit(2).font(.callout).foregroundStyle(.secondary)
+                MessageInline.text(root.message).lineLimit(2).font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(8)
                     .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 7))
             }
@@ -180,8 +180,7 @@ struct InboxView: View {
                             Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
                         }
                         if !post.message.isEmpty {
-                            Text((try? AttributedString(markdown: post.message, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(post.message))
-                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            ChannelMarkdown(text: post.message)
                         }
                         if !post.fileIDs.isEmpty || !post.files.isEmpty {
                             PostAttachments(post: post, context: item.posts, store: store.attachments)
@@ -363,7 +362,7 @@ struct InboxThreadsView: View {
         List(store.inbox.followedThreads) { thread in
             Button { openThread(thread.post) } label: {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack { Text(verbatim: thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
+                    HStack { MessageInline.text(thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
                         Spacer(); if thread.unreadReplies > 0 { Text("\(thread.unreadReplies)").bold().foregroundStyle(Color.accentColor) } }
                     Text(thread.lastReplyAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                 }.padding(.vertical, 5).contentShape(Rectangle())

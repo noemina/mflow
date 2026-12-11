@@ -198,6 +198,19 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(scene.route, .channel("direct"))
     }
 
+    func testInlineMathMixedWithMarkdown() throws {
+        let source = #"**Energy** $E=mc^2$, \(\frac{a}{b}\), and $`\alpha_i`$."#
+        let (markdown, formulas) = MessageInline.prepare(source, marker: "◊")
+        XCTAssertEqual(markdown, "**Energy** ◊, ◊, and ◊.")
+        XCTAssertEqual(formulas.map(\.latex), ["E=mc^2", #"\frac{a}{b}"#, #"\alpha_i"#])
+
+        let literal = #"\$5, $10 and $20, [link](https://example.org/$id$), `$x$`, $unfinished"#
+        XCTAssertEqual(MessageInline.prepare(literal, marker: "◊").0, literal)
+        let typeset = try XCTUnwrap(ImageRenderer(content: MessageInline.text(#"$\frac{1}{2}$"#)).nsImage)
+        let raw = try XCTUnwrap(ImageRenderer(content: Text(verbatim: #"$\frac{1}{2}$"#)).nsImage)
+        XCTAssertLessThan(typeset.size.width, raw.size.width)
+    }
+
     func testJumpOperatorsAndMarkdownBlocks() {
         let query = JumpQuery("from:@alex has:pdf in:#tracking beam alignment before:2026-09-30")
         XCTAssertEqual(query.serverTerms, "beam alignment in:tracking from:alex before:2026-09-30")

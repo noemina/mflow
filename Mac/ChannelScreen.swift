@@ -69,7 +69,7 @@ struct ChannelScreen: View {
             ToolbarItem(placement: .principal) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(verbatim: title).font(.headline).lineLimit(1)
-                    Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    subtitle.font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }.frame(maxWidth: 370, alignment: .leading)
             }
             if !channel.isDM {
@@ -118,10 +118,13 @@ struct ChannelScreen: View {
         }
     }
 
-    private var subtitle: String {
+    private var subtitle: Text {
         let kind: String = switch channel.type { case "D": "Direct message"; case "G": "Group message"; case "P": "Private channel"; default: "Public channel" }
         let count = memberCount.map { String(localized: "\($0) members") }
-        return [kind, count, channel.teamDisplayName, channel.header].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let metadata = [kind, count, channel.teamDisplayName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        guard !channel.header.isEmpty else { return Text(verbatim: metadata) }
+        let header = MessageInline.text(channel.header, size: NSFont.preferredFont(forTextStyle: .caption1).pointSize)
+        return Text("\(metadata) · \(header)")
     }
     private var composerText: Binding<String> {
         Binding(get: { store.draftText(in: draftKey) }, set: { store.setDraftText($0, in: draftKey) })

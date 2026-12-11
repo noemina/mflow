@@ -32,7 +32,7 @@ struct StatusInbox: View {
                                 Spacer()
                                 Text(String(item.unreadCount)).monospacedDigit()
                             }
-                            Text(item.posts.last?.message ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            MessageInline.text(item.posts.last?.message ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }.padding(8).background(active?.id == item.id ? Color.accentColor.opacity(0.13) : .clear,
                                                  in: .rect(cornerRadius: 8))
                     }.buttonStyle(.plain)

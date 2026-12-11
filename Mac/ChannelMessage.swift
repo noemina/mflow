@@ -12,7 +12,7 @@ struct CompactPost: View {
                 Text(verbatim: store.users[post.userID]?.displayName ?? "Member").fontWeight(.semibold)
                 Text(post.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
             }
-            Text(verbatim: post.message.isEmpty ? (post.files.first?.name ?? "Attachment") : post.message)
+            (post.message.isEmpty ? Text(verbatim: post.files.first?.name ?? "Attachment") : MessageInline.text(post.message))
                 .lineLimit(3).multilineTextAlignment(.leading)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
     }
@@ -140,19 +140,8 @@ struct ChannelMarkdown: View {
         }
     }
     private func inline(_ text: String) -> some View {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        var formatted = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-        let visible = String(formatted.characters)
-        let matches = Self.links?.matches(in: visible, range: NSRange(visible.startIndex..., in: visible)) ?? []
-        for match in matches {
-            guard let url = match.url, ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? ""),
-                  let str = Range(match.range, in: visible), let range = Range(str, in: formatted), formatted[range].link == nil
-            else { continue }
-            formatted[range].link = url
-        }
-        return Text(formatted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        MessageInline.text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
     }
-    private static let links = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
     enum Block: Equatable { case paragraph(String), heading(Int, String), quote(String), code(String), rule }
     static func blocks(_ text: String) -> [Block] {
         var result: [Block] = []

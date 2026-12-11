@@ -255,7 +255,7 @@ struct AttachmentLibrary: View {
                 LabeledContent("Posted by", value: users[entry.userID]?.displayName ?? String(entry.userID.prefix(8)))
                 if let name = channelName(entry.channelID) { LabeledContent("In", value: name) }
                 if entry.createdAt != .distantPast { Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary) }
-                if !entry.message.isEmpty { Text(verbatim: entry.message).lineLimit(5).textSelection(.enabled) }
+                if !entry.message.isEmpty { MessageInline.text(entry.message).lineLimit(5).textSelection(.enabled) }
                 if !query.isEmpty, let pages = store.info(for: entry.file)?.textPages {
                     let found = pages.enumerated().filter { $0.element.localizedCaseInsensitiveContains(query) }.prefix(4)
                     ForEach(Array(found), id: \.offset) { index, page in
