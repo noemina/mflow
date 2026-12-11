@@ -449,6 +449,7 @@ final class ChatStore {
         dismissError()
         teamReadStatus = "Marking \(scope.name) as read…"
         let collapsed = inbox.snapshot.collapsed
+        let started = ContinuousClock.now
         let task = Task {
             for plan in plans { try await client.markTeamRead(plan, collapsed: collapsed) }
         }
@@ -456,7 +457,7 @@ final class ChatStore {
         defer { if self.client === client { teamReadTask = nil } }
         let result = await task.result
         guard self.client === client, !task.isCancelled else { return }
-        if case .success = result { inbox.discardReadUndo(in: scope) }
+        if case .success = result { inbox.didMarkRead(in: scope, started: started) }
         // A failed batch may already have updated some channels on the server.
         await reloadChannels()
         guard self.client === client else { return }

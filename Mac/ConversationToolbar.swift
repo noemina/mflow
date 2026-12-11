@@ -10,6 +10,49 @@ extension EnvironmentValues {
     @Entry var conversationPanels: Binding<ConversationPanels> = .constant(ConversationPanels())
 }
 
+/// Keep the hover target inside the button so the whole highlight can be clicked.
+struct ConversationHoverIconLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Label(configuration).labelStyle(.iconOnly)
+            .frame(minWidth: 28, minHeight: 26)
+            .modifier(ConversationControlHover())
+    }
+}
+
+struct ConversationControlHover: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .overlay { ConversationHoverOverlay(enabled: enabled).allowsHitTesting(false).accessibilityHidden(true) }
+    }
+}
+
+/// Native toolbar hosts route pointer tracking differently from the SwiftUI window content.
+/// This decoration follows the full control bounds, including a menu's disclosure arrow.
+private struct ConversationHoverOverlay: NSViewRepresentable {
+    let enabled: Bool
+
+    func makeNSView(context: Context) -> ConversationHoverSurface { ConversationHoverSurface() }
+    func updateNSView(_ view: ConversationHoverSurface, context: Context) { view.enabled = enabled }
+}
+
+final class ConversationHoverSurface: WindowPointerRegionView {
+    var enabled = true { didSet { if enabled != oldValue { needsDisplay = true } } }
+    private(set) var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+
+    override func windowPointerMoved(to point: NSPoint?) {
+        hovered = point.map { bounds.intersection(visibleRect).contains(convert($0, from: nil)) } ?? false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard enabled, hovered else { return }
+        NSColor.labelColor.withAlphaComponent(0.13).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
+    }
+}
+
 /// Each window owns one toolbar across navigation and transcript loads. A conversation
 /// opened beside it keeps its controls in its own pane.
 struct ConversationToolbar: ViewModifier {
@@ -19,7 +62,9 @@ struct ConversationToolbar: ViewModifier {
     var embedded = false
     let offersNewWindow: Bool
     let showFiles: (String) -> Void
+    let open: (JumpRoute) -> Void
     @State private var panels = ConversationPanels()
+    @State private var activity: ChannelUnreadRequest?
 
     private var channel: MMChannel? {
         switch route {
@@ -41,7 +86,7 @@ struct ConversationToolbar: ViewModifier {
                             pins(channel)
                             files(channel)
                             readStatus(channel)
-                            OpenConversationWindowButton(route: .channel(channel.id))
+                            OpenConversationWindowButton(route: .channel(channel.id)).modifier(ConversationControlHover())
                         }
                         .buttonStyle(.borderless).labelStyle(.iconOnly).padding(.horizontal, 12).padding(.vertical, 6)
                     } else if route == .inbox {
@@ -61,6 +106,7 @@ struct ConversationToolbar: ViewModifier {
                         if offersNewWindow {
                             ToolbarItem(id: "conversation.open") {
                                 OpenConversationWindowButton(route: .channel(channel.id)).labelStyle(.iconOnly)
+                                    .modifier(ConversationControlHover())
                             }
                         }
                     } else if route == .inbox {
@@ -69,7 +115,7 @@ struct ConversationToolbar: ViewModifier {
                 }
             }
         }
-        .onChange(of: channel?.id) { _, _ in panels = ConversationPanels() }
+        .onChange(of: channel?.id) { _, _ in panels = ConversationPanels(); activity = nil }
     }
 
     private func follow(_ channel: MMChannel) -> some View {
@@ -79,7 +125,7 @@ struct ConversationToolbar: ViewModifier {
     private func search(_ channel: MMChannel) -> some View {
         Button("Search", systemImage: "magnifyingglass") {
             panels.searchedChannel = panels.searchedChannel == channel.id ? nil : channel.id
-        }.keyboardShortcut("f").help("Search in conversation")
+        }.modifier(ConversationControlHover()).keyboardShortcut("f").help("Search in conversation")
     }
 
     private func pins(_ channel: MMChannel) -> some View {
@@ -87,25 +133,38 @@ struct ConversationToolbar: ViewModifier {
         return Button("Pinned Messages", systemImage: showing ? "pin.fill" : "pin") {
             thread = nil
             panels.pinnedChannel = showing ? nil : channel.id
-        }.help("Pinned messages")
+        }.modifier(ConversationControlHover()).help("Pinned messages")
     }
 
     private func files(_ channel: MMChannel) -> some View {
-        Button("Files", systemImage: "paperclip") { showFiles(channel.id) }.help("Files in this conversation")
+        Button("Files", systemImage: "paperclip") { showFiles(channel.id) }
+            .modifier(ConversationControlHover()).help("Files in this conversation")
     }
 
     private func readStatus(_ channel: MMChannel) -> some View {
-        Menu("Read Status", systemImage: "envelope") {
+        let unread = store.inbox.unread(in: channel) > 0 || store.inbox.unreadThreadReplies(in: channel) > 0
+        return Menu("Read Status", systemImage: unread ? "envelope.badge" : "envelope") {
+            Button("Show Unread Activity…", systemImage: "bubble.left.and.bubble.right") {
+                activity = ChannelUnreadRequest(store: store, channel: channel)
+            }
+            Divider()
             MarkMessageUnreadButton(store: store, channel: channel)
-            Button("Mark Conversation as Read", systemImage: "envelope.open") {
-                Task { await store.inbox.markRead(channel: channel, through: channel.lastPostAt) }
-            }.disabled(store.isOffline)
-        }.help("Change conversation read status")
+            MarkConversationReadButton(store: store, channel: channel)
+            if let thread, let followed = store.inbox.snapshot.threads[thread] {
+                MarkConversationReadButton(store: store, channel: channel, thread: followed)
+            }
+        }.modifier(ConversationControlHover()).help("Show unread activity or change conversation read status")
+            .popover(item: $activity) { request in
+                ChannelUnreadActivity(store: store, request: request) { route in
+                    activity = nil
+                    open(route)
+                }
+            }
     }
 
     private var markInboxRead: some View {
         Button("Mark Inbox as Read", systemImage: "checkmark.circle") { Task { await store.inbox.markAllRead() } }
-            .keyboardShortcut("a", modifiers: [.shift, .command]).disabled(store.inbox.items.isEmpty)
+            .modifier(ConversationControlHover()).keyboardShortcut("a", modifiers: [.shift, .command]).disabled(store.inbox.items.isEmpty)
             .help("Mark everything in the Inbox as read (⇧⌘A)")
     }
 }

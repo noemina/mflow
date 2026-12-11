@@ -35,6 +35,7 @@ struct FollowLevelPicker: View {
         if !InboxStore.isDirect(channel) {
             let current = store.level(for: channel)
             Button { open.toggle() } label: { Label(current.title, systemImage: current.symbol) }
+                .modifier(ConversationControlHover())
                 .disabled(store.memberships[channel.id] == nil || saving)
                 .help("Choose what reaches your Inbox")
                 .popover(isPresented: $open) {

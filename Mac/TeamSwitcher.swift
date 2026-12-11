@@ -15,7 +15,9 @@ extension ChatStore {
             let level = inbox.level(for: channel)
             guard level != .muted else { continue }
             result[channel.teamID, default: TeamActivity()].mentions += inbox.mentions(in: channel)
-            if level != .quiet, inbox.unread(in: channel) > 0 { result[channel.teamID, default: TeamActivity()].channels += 1 }
+            if level != .quiet, inbox.unread(in: channel) > 0 || inbox.unreadThreadReplies(in: channel) > 0 {
+                result[channel.teamID, default: TeamActivity()].channels += 1
+            }
         }
         return result
     }

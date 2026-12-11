@@ -4,6 +4,7 @@ import Observation
 import os
 import ScreenCaptureKit
 import SwiftUI
+import Vision
 import XCTest
 @testable import MFlow
 @testable import MFlowCore
@@ -12,6 +13,117 @@ import XCTest
 /// draws each capture, including its AppKit views and the PDF renderer.
 @MainActor
 final class WorkspacePresentationTests: XCTestCase {
+    func testSidebarExplainsOrdinaryUnreadMentionsThreadsAndManualMarks() {
+        func activity(_ count: Int, mentions: Int = 0, replies: Int = 0, kept: Bool = false,
+                      level: FollowLevel = .mentions, isDM: Bool = false) -> SidebarChannelActivity {
+            SidebarChannelActivity(unread: count, mentions: mentions, threadReplies: replies,
+                                   markedUnread: kept, level: level, isDM: isDM)
+        }
+        let ordinary = activity(3)
+        XCTAssertTrue(ordinary.emphasized)
+        XCTAssertEqual(ordinary.messages, 3)
+        XCTAssertFalse(ordinary.showsMentionBadge)
+        XCTAssertNotNil(ordinary.description)
+
+        XCTAssertTrue(activity(3, mentions: 1).showsMentionBadge)
+        XCTAssertFalse(activity(3, mentions: 1, level: .everything).showsMentionBadge)
+        XCTAssertFalse(activity(3, mentions: 1, isDM: true).showsMentionBadge)
+        let replies = activity(0, replies: 2)
+        XCTAssertTrue(replies.hasActivity)
+        XCTAssertTrue(replies.emphasized)
+        XCTAssertEqual(replies.threadReplies, 2)
+        XCTAssertEqual(activity(3, replies: 2).messages, 3, "Legacy channel counters can already include replies")
+
+        let manual = activity(1, kept: true)
+        XCTAssertTrue(manual.markedUnread)
+        XCTAssertTrue(manual.emphasized)
+        XCTAssertEqual(manual.messages, activity(1).messages, "Manual and incoming unread activity share the same count pill")
+        for level in [FollowLevel.quiet, .muted] {
+            XCTAssertFalse(activity(3, replies: 2, level: level).hasActivity)
+            XCTAssertTrue(activity(1, kept: true, level: level).emphasized)
+        }
+        XCTAssertTrue(activity(3, mentions: 1, level: .quiet).showsMentionBadge)
+        XCTAssertFalse(activity(3, mentions: 1, level: .muted).showsMentionBadge)
+        XCTAssertNil(activity(0).description)
+    }
+
+    func testUnreadBadgesDistinguishMessagesAndRepliesAtTheSameCount() throws {
+        let kinds: [UnreadBadge.Kind] = [.mention, .message, .reply]
+        XCTAssertEqual(Set(kinds.map(\.symbol)).count, kinds.count)
+        for kind in kinds {
+            XCTAssertNotNil(NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil), kind.symbol)
+        }
+        for scheme in [ColorScheme.light, .dark] {
+            func render(_ kind: UnreadBadge.Kind, count: Int, compact: Bool = false) throws -> NSImage {
+                let badge = UnreadBadge(kind, count: count, compact: compact).environment(\.colorScheme, scheme)
+                return try XCTUnwrap(ImageRenderer(content: badge).nsImage)
+            }
+            let mention = try render(.mention, count: 1)
+            let message = try render(.message, count: 1)
+            let reply = try render(.reply, count: 1)
+            XCTAssertEqual(message.size.height, mention.size.height, accuracy: 1)
+            XCTAssertEqual(reply.size.height, mention.size.height, accuracy: 1)
+            XCTAssertNotEqual(try XCTUnwrap(message.tiffRepresentation), try XCTUnwrap(reply.tiffRepresentation))
+            XCTAssertGreaterThan(try render(.reply, count: 123).size.width, reply.size.width)
+            let inline = try render(.reply, count: 1, compact: true)
+            XCTAssertLessThan(inline.size.width, reply.size.width)
+            XCTAssertLessThan(inline.size.height, reply.size.height)
+        }
+    }
+
+    func testClickingAnUnreadSidebarBadgeOpensActivityWithoutSelectingTheChannel() async throws {
+        let temporary = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let store = ChatStore(disk: WorkspaceDisk(root: temporary))
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: session)
+        var snapshot = try PresentationFixture.snapshot()
+        var fields = PresentationFixture.channel("software", "Software")
+        fields["team_id"] = ""
+        let channel: MMChannel = try PresentationFixture.decode(fields)
+        snapshot.channels = [channel]
+        snapshot.inbox?.items = []
+        snapshot.inbox?.skim = [channel]
+        snapshot.inbox?.memberships[channel.id]?.lastViewedAt = Date(timeIntervalSince1970: 1)
+        snapshot.inbox?.hasLoadedMemberships = true
+        store.apply(snapshot, client: client)
+        XCTAssertEqual(store.inbox.unread(in: channel), 2)
+
+        let controller = NSHostingController(rootView: ConversationView(store: store))
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 980, height: 600))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func sidebar(_ view: NSView) -> NSTableView? {
+            (view as? NSTableView) ?? view.subviews.lazy.compactMap(sidebar).first
+        }
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
+        }
+        try await wait { (sidebar(controller.view)?.numberOfRows ?? 0) >= 4 }
+        let table = try XCTUnwrap(sidebar(controller.view))
+        // This workspace has a single channel and no team icon. Its count is the last row's trailing control.
+        let row = table.rect(ofRow: table.numberOfRows - 1)
+        let point = table.convert(NSPoint(x: row.maxX - 33, y: row.midY), to: nil)
+        func activityPopover() -> NSWindow? {
+            window.childWindows?.first { $0.isVisible && (310...385).contains($0.frame.width) }
+        }
+        XCTAssertNil(activityPopover())
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            NSApp.postEvent(event, atStart: false)
+        }
+        try await wait { activityPopover() != nil }
+        XCTAssertNotNil(activityPopover(), "Clicking the unread count should open the channel's activity popover")
+        XCTAssertEqual(store.navigation, .inbox)
+        XCTAssertEqual(store.inbox.unread(in: channel), 2)
+    }
+
     func testSidebarSelectionSurvivesTransferOfFocusToComposer() async throws {
         let store = ChatStore()
         let session = URLSessionConfiguration.ephemeral
@@ -297,10 +409,15 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(store.jumpPostID, "supportroot")
         let channelLabel = "Message # software-support"
         let replyLabel = "Reply in thread…"
-        try await waitFor { (main.firstResponder as? NSTextView)?.accessibilityLabel() == replyLabel }
+        try await waitFor {
+            (main.firstResponder as? NSTextView)?.accessibilityLabel() == replyLabel &&
+            (channel.firstResponder as? NSTextView)?.accessibilityLabel() == channelLabel &&
+            (dm.firstResponder as? NSTextView)?.accessibilityLabel() == "Message Alex Chen"
+        }
         XCTAssertEqual((main.firstResponder as? NSTextView)?.accessibilityLabel(), replyLabel)
         XCTAssertEqual((channel.firstResponder as? NSTextView)?.accessibilityLabel(), channelLabel)
-        XCTAssertEqual((dm.firstResponder as? NSTextView)?.accessibilityLabel(), "Message Alex Chen")
+        XCTAssertEqual((dm.firstResponder as? NSTextView)?.accessibilityLabel(), "Message Alex Chen",
+                       "Unexpected DM first responder: \(String(describing: dm.firstResponder))")
         XCTAssertEqual(Set(composers(in: main).compactMap { $0.accessibilityLabel() }), [channelLabel, replyLabel])
         XCTAssertEqual(composers(in: channel).map { $0.accessibilityLabel() }, [channelLabel])
         XCTAssertEqual(composers(in: dm).map { $0.accessibilityLabel() }, ["Message Alex Chen"])
@@ -521,6 +638,66 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertGreaterThan(HeldTranscriptProtocol.state.withLock { $0.count }, 0)
     }
 
+    func testToolbarHighlightsOnlyTheItemUnderThePointer() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        let store = ChatStore()
+        store.apply(try PresentationFixture.snapshot(), client: client)
+        store.select("direct")
+        let window = NSWindow(contentViewController: NSHostingController(rootView: ConversationView(store: store)))
+        window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
+        window.setContentSize(.init(width: 1200, height: 420))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while window.toolbar?.items.first(where: { $0.label == "Search" })?.view == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        func surfaces(in view: NSView) -> [ConversationHoverSurface] {
+            (view as? ConversationHoverSurface).map { [$0] } ?? view.subviews.flatMap { surfaces(in: $0) }
+        }
+        func surface(for label: String) throws -> ConversationHoverSurface {
+            let item = try XCTUnwrap(window.toolbar?.items.first { $0.label == label })
+            let view = try XCTUnwrap(item.view)
+            return try XCTUnwrap(surfaces(in: view).first, "Missing hover surface on \(label) (\(item.itemIdentifier.rawValue))")
+        }
+        let search = try surface(for: "Search"), pins = try surface(for: "Pinned Messages"), menu = try surface(for: "Read Status")
+        func drawnAlpha(_ surface: ConversationHoverSurface, at point: CGPoint) throws -> CGFloat {
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(surface.bounds.width)),
+                pixelsHigh: Int(ceil(surface.bounds.height)), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSColor.clear.setFill()
+            surface.bounds.fill(using: .copy)
+            surface.draw(surface.bounds)
+            return try XCTUnwrap(bitmap.colorAt(x: Int(point.x), y: Int(point.y))).alphaComponent
+        }
+        let searchPoint = CGPoint(x: search.bounds.midX, y: search.bounds.midY)
+        let menuItem = try XCTUnwrap(window.toolbar?.items.first { $0.label == "Read Status" }?.view)
+        let menuPoint = menu.convert(CGPoint(x: menuItem.bounds.maxX - 9, y: menuItem.bounds.midY), from: menuItem)
+        func move(to point: CGPoint) async throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+            NSApp.postEvent(event, atStart: false)
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try await move(to: search.convert(searchPoint, to: nil))
+        XCTAssertTrue(search.hovered, "Movement should reach the Search control inside the window toolbar")
+        XCTAssertFalse(pins.hovered)
+        XCTAssertGreaterThan(try drawnAlpha(search, at: searchPoint), 0.05)
+        XCTAssertEqual(try drawnAlpha(search, at: .zero), 0)
+        XCTAssertNil(search.hitTest(try XCTUnwrap(search.superview).convert(searchPoint, from: search)))
+        try await move(to: menu.convert(menuPoint, to: nil))
+        XCTAssertTrue(menu.hovered, "Moving onto the menu disclosure arrow should highlight it")
+        XCTAssertFalse(search.hovered)
+        XCTAssertGreaterThan(try drawnAlpha(menu, at: menuPoint), 0.05)
+        XCTAssertEqual(try drawnAlpha(search, at: searchPoint), 0)
+    }
+
     func testPinsInspectorKeepsComposerAtBottomAcrossToolbarToggles() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PresentationProtocol.self]
@@ -595,6 +772,151 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertTrue(click(NSPoint(x: bounds.maxX - 21, y: bounds.maxY - 18)))
         try await wait { composerFrame(prompt).map { abs(wide - $0.width) < 3 } == true }
         XCTAssertEqual((try XCTUnwrap(composerFrame(prompt))).width, wide, accuracy: 3)
+    }
+
+    func testOpeningUnreadChannelsIdentifiesThePostAndJumpsToAnOlderThreadReply() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        let store = ChatStore()
+        var snapshot = try PresentationFixture.snapshot()
+        let direct = try XCTUnwrap(snapshot.channels.first { $0.id == "direct" })
+        let post: MMPost = try PresentationFixture.decode(PresentationFixture.post("privatehello", "lina", "Hello", 2, in: direct.id))
+        snapshot.history[direct.id] = [post]
+        snapshot.inbox?.hasLoadedMemberships = true
+        snapshot.inbox?.items = [InboxItem(channel: direct, kind: .direct, posts: [post], root: nil, omittedCount: 0)]
+        var followed = PresentationFixture.followed(post.id, in: direct.id)
+        followed["post"] = PresentationFixture.post(post.id, "lina", "Hello", 2, in: direct.id)
+        followed["last_reply_at"] = PresentationFixture.base + 3 * 60_000
+        followed["unread_replies"] = 1
+        snapshot.inbox?.threads[post.id] = try PresentationFixture.decode(followed)
+        snapshot.inbox?.memberships[direct.id]?.lastViewedAt = post.createdAt.addingTimeInterval(-60)
+        snapshot.inbox?.memberships["software"]?.lastViewedAt = Date(timeIntervalSince1970: Double(PresentationFixture.base) / 1000 - 69 * 60)
+        store.apply(snapshot, client: client)
+        let controller = NSHostingController(rootView: ConversationView(store: store).environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 1250, height: 560))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        // SwiftUI draws the small badges into its hosting view. Read the rendered text and
+        // use its real position for the click, just as someone looking at the channel would.
+        func renderedLines() async throws -> [(text: String, frame: CGRect)] {
+            try await Task.sleep(for: .milliseconds(100))
+            let view = try XCTUnwrap(window.contentView?.superview)
+            view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let image = try XCTUnwrap(bitmap.cgImage)
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = false
+            request.minimumTextHeight = 0.005
+            try VNImageRequestHandler(cgImage: image).perform([request])
+            return (request.results ?? []).compactMap { observation in
+                guard let line = observation.topCandidates(1).first else { return nil }
+                let box = observation.boundingBox
+                return (line.string, CGRect(x: box.minX * view.bounds.width, y: box.minY * view.bounds.height,
+                                            width: box.width * view.bounds.width, height: box.height * view.bounds.height))
+            }
+        }
+        func lines(containing expected: String) async throws -> [(text: String, frame: CGRect)] {
+            let end = ContinuousClock.now + .seconds(4)
+            var lines = try await renderedLines()
+            while !lines.contains(where: { $0.text.contains(expected) }), ContinuousClock.now < end {
+                lines = try await renderedLines()
+            }
+            return lines
+        }
+        store.navigate(.channel(direct.id))
+        await store.reloadPosts()
+        let directLines = try await lines(containing: "New messages").filter { $0.frame.midX > 260 }
+        XCTAssertTrue(directLines.contains { $0.text.contains("New messages") })
+        XCTAssertTrue(directLines.contains { $0.text.contains("Hello") })
+        XCTAssertTrue(directLines.contains { $0.text.contains("1 reply") }, "A loaded thread stays accessible on its parent message")
+        XCTAssertFalse(directLines.contains { $0.text.contains("Unread") }, "The divider and thread chip already identify the new activity")
+
+        store.navigate(.channel("software"))
+        await store.reloadPosts()
+        XCTAssertFalse(store.posts.contains { $0.id == "longroot" || $0.id == "early-2" })
+        let before = try await lines(containing: "Earlier reply 2")
+        XCTAssertTrue(before.contains { $0.text.contains("Unread reply") }, "Missing unread reply heading: " + before.map(\.text).joined(separator: " / "))
+        let preview = try XCTUnwrap(before.first { $0.text.contains("Earlier reply 2") }, "Missing the unread reply preview: " + before.map(\.text).joined(separator: " / "))
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: preview.frame.midX, y: preview.frame.midY),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            NSApp.postEvent(event, atStart: false)
+        }
+        let after = try await lines(containing: "Earlier reply 3")
+        let thread = after.filter { $0.frame.midX > window.frame.width * 0.67 }
+        XCTAssertTrue(thread.contains { $0.text.contains("Earlier reply 2") }, "The jump should reveal the unread reply: " + after.map(\.text).joined(separator: " / "))
+        XCTAssertTrue(thread.contains { $0.text.contains("New messages") }, "The first unread reply should have a divider")
+        XCTAssertFalse(after.contains { $0.frame.midX > 260 && $0.text.contains("Unread") },
+                       "An open thread needs neither a jump banner nor a label on each reply")
+    }
+
+    func testUnreadActivityOpensAnOlderUnfollowedThreadAtItsFirstUnreadReply() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        let store = ChatStore()
+        var snapshot = try PresentationFixture.snapshot()
+        let channel = try XCTUnwrap(snapshot.channels.first { $0.id == "software" })
+        snapshot.inbox?.items = []
+        snapshot.inbox?.memberships[channel.id]?.lastViewedAt = Date(timeIntervalSince1970: Double(PresentationFixture.base) / 1000 - 69 * 60)
+        store.apply(snapshot, client: client)
+        XCTAssertNil(store.inbox.snapshot.threads["longroot"])
+        var picked: JumpRoute?
+        let activity = ChannelUnreadActivity(store: store, request: ChannelUnreadRequest(store: store, channel: channel)) { picked = $0 }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: activity))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 340, height: 210))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func find(_ view: NSView?, matching: (NSView) -> Bool) -> NSView? {
+            guard let view else { return nil }
+            if matching(view) { return view }
+            for subview in view.subviews { if let found = find(subview, matching: matching) { return found } }
+            return nil
+        }
+        func wait(until condition: () -> Bool) async throws {
+            let end = ContinuousClock.now + .seconds(3)
+            while !condition(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        // The latest channel page contains only replies to the old thread. Wait for the server
+        // lookup to populate the list, then click the first result below its section heading.
+        func list() -> NSScrollView? { find(window.contentView) { $0 is NSScrollView } as? NSScrollView }
+        try await wait { (list()?.documentVisibleRect.height ?? 0) > 30 }
+        let scroll = try XCTUnwrap(list())
+        let document = try XCTUnwrap(scroll.documentView)
+        let visible = scroll.documentVisibleRect
+        let point = document.convert(.init(x: visible.midX, y: document.isFlipped ? visible.minY + 32 : visible.maxY - 32), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            NSApp.postEvent(event, atStart: false)
+        }
+        try await wait { picked != nil }
+        let route = try XCTUnwrap(picked)
+        XCTAssertEqual(route, .thread(channelID: channel.id, rootID: "longroot", replyID: "early-2"))
+        let view = WorkspaceSecondaryView(store: store, route: route).environment(\.accessibilityEnabled, true)
+        window.contentViewController = NSHostingController(rootView: view)
+        window.setContentSize(.init(width: 520, height: 360))
+        func showsTarget() -> Bool {
+            guard let scroller = find(window.contentView, matching: { ($0 as? NSScrollView)?.documentView?.frame.height ?? 0 > 1000 }) as? NSScrollView,
+                  let transcript = scroller.documentView,
+                  let reply = find(transcript, matching: {
+                      let value = $0.accessibilityValue()
+                      return (value as? String ?? (value as? NSAttributedString)?.string) == "Earlier reply 2"
+                  }) else { return false }
+            return scroller.documentVisibleRect.intersects(transcript.convert(reply.bounds, from: reply))
+        }
+        try await wait { showsTarget() }
+        XCTAssertTrue(showsTarget(), "The selected unread reply must appear in the long thread's viewport")
     }
 
     func testThreadComposerRevealsSentReplyOnlyInTheSendingWindow() async throws {
@@ -1319,6 +1641,8 @@ final class PresentationProtocol: URLProtocol {
             }
             let root = fields["root_id"] as? String ?? ""
             payload = PresentationFixture.post(root.isEmpty ? "postedchannel" : "postedreply", "sam", text, 5, in: channel, root: root)
+        case "/api/v4/posts/longroot":
+            payload = PresentationFixture.post("longroot", "lina", "Thread root", -80, in: "software")
         case "/api/v4/posts/longroot/thread":
             let root = PresentationFixture.post("longroot", "lina", "Thread root", -80, in: "software")
             let replies = (0..<64).map { i in
@@ -1329,7 +1653,13 @@ final class PresentationProtocol: URLProtocol {
             let root = url.deletingLastPathComponent().lastPathComponent
             payload = PresentationFixture.page([PresentationFixture.post(root, "sam", root, 1, in: "software")])
         case "/api/v4/channels/software/posts":
-            payload = PresentationFixture.page([PresentationFixture.post("supportroot", "sam", "Software support", 1, in: "software")])
+            if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(.init(name: "collapsedThreads", value: "false")) == true {
+                payload = PresentationFixture.page([2, 3].map { i in
+                    PresentationFixture.post("early-\(i)", "alex", "Earlier reply \(i)", i - 70, in: "software", root: "longroot")
+                })
+            } else {
+                payload = PresentationFixture.page([PresentationFixture.post("supportroot", "sam", "Software support", 1, in: "software")])
+            }
         case "/api/v4/channels/direct/pinned":
             payload = PresentationFixture.page([PresentationFixture.post("testpin", "alex", "Pinned for the layout test", 1, in: "direct")])
         case "/api/v4/channels/dm/pinned":

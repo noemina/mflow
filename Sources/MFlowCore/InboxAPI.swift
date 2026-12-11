@@ -60,11 +60,12 @@ public struct MMFollowedThread: Codable, Hashable, Sendable, Identifiable {
 private struct InboxPostPage: Decodable {
     let order: [String]
     let posts: [String: MMPost]
+    let prev_post_id: String?
     let next_post_id: String?
     let has_next: Bool?
     var ordered: [MMPost] {
         order.compactMap { posts[$0] }
-            .filter { ($0.deletedAt?.timeIntervalSince1970 ?? 0) == 0 }
+            .filter { !$0.isDeleted }
             .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
     }
 }
@@ -84,6 +85,12 @@ extension MattermostClient {
         struct Team: Decodable { let id: String }
         let teams: [Team] = try await get(["users", userID, "teams"])
         return teams.map(\.id)
+    }
+
+    public func membership(in channelID: String, userID: String) async throws -> MMMembership {
+        let member: MMMembership = try await get(["channels", channelID, "members", userID])
+        guard member.channelID == channelID else { throw MattermostError.invalidResponse }
+        return member
     }
 
     public func memberships(userID: String) async throws -> [MMMembership] {
@@ -140,15 +147,17 @@ extension MattermostClient {
         return page.ordered.last { $0.channelID == channelID && $0.rootID.isEmpty }
     }
 
-    public func unreadPosts(userID: String, channelID: String, since lastViewed: Date, collapsed: Bool) async throws -> [MMPost] {
+    public func unreadPosts(userID: String, channelID: String, since lastViewed: Date, collapsed: Bool,
+                            fromLatestPage: Bool = false) async throws -> [MMPost] {
         let size = 100
         let shared = [URLQueryItem(name: "skipFetchThreads", value: "true"),
                       URLQueryItem(name: "collapsedThreads", value: String(collapsed))]
         let path = ["channels", channelID, "posts"]
-        // A never-viewed channel has no last-unread anchor on the server.
-        let fresh = lastViewed.timeIntervalSince1970 <= 0
+        // The activity popover captures a cursor when opened. Paging back to that timestamp
+        // also works if another window has since advanced the server's unread marker.
+        let backwards = fromLatestPage || lastViewed.timeIntervalSince1970 <= 0
         var page: InboxPostPage
-        if fresh {
+        if backwards {
             page = try await get(path, query: shared + [.init(name: "per_page", value: String(size))])
         } else {
             page = try await get(["users", userID, "channels", channelID, "posts", "unread"],
@@ -159,11 +168,15 @@ extension MattermostClient {
         var cursors: Set<String> = []
         while true {
             try Task.checkCancellation()
-            let ordered = page.ordered
-            for post in ordered where post.channelID == channelID && post.createdAt > lastViewed { byID[post.id] = post }
-            let hasMore = fresh ? page.order.count >= size : !(page.next_post_id ?? "").isEmpty
-            guard hasMore, let anchor = fresh ? ordered.first : ordered.last, cursors.insert(anchor.id).inserted else { break }
-            page = try await get(path, query: shared + [.init(name: fresh ? "before" : "after", value: anchor.id),
+            let ordered = page.ordered.filter { $0.channelID == channelID }
+            for post in ordered where post.createdAt > lastViewed { byID[post.id] = post }
+            guard let anchor = backwards ? ordered.first : ordered.last,
+                  !backwards || anchor.createdAt > lastViewed else { break }
+            let cursor = backwards ? page.prev_post_id : page.next_post_id
+            // Some unread responses omit cursor IDs even when the requested page is full.
+            let hasMore = page.order.count >= size || !(cursor ?? "").isEmpty || (!backwards && page.has_next == true)
+            guard hasMore, cursors.insert(anchor.id).inserted else { break }
+            page = try await get(path, query: shared + [.init(name: backwards ? "before" : "after", value: anchor.id),
                                                        .init(name: "per_page", value: String(size))])
         }
         return byID.values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }

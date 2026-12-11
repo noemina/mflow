@@ -88,12 +88,21 @@ struct InboxThreadsView: View {
         List(threads) { thread in
             Button { openThread(thread.post) } label: {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack { MessageText(source: thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
-                        Spacer(); if thread.unreadReplies > 0 { Text("\(thread.unreadReplies)").bold().foregroundStyle(Color.accentColor) } }
+                    HStack {
+                        MessageText(source: thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
+                        Spacer()
+                        let unread = store.inbox.snapshot.unreadReplyCount(thread)
+                        if unread > 0 { UnreadBadge(.reply, count: unread) }
+                    }
                     Text(thread.lastReplyAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                 }.padding(.vertical, 5).contentShape(Rectangle())
             }.buttonStyle(.plain)
-                .contextMenu { OpenConversationWindowButton(route: .thread(containing: thread.post)) }
+                .contextMenu {
+                    if let channel = store.channel(withID: thread.post.channelID) {
+                        MarkConversationReadButton(store: store, channel: channel, thread: thread)
+                    }
+                    OpenConversationWindowButton(route: .thread(containing: thread.post))
+                }
         }
         .overlay {
             if threads.isEmpty {

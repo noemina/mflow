@@ -22,6 +22,81 @@ final class MessageLinkTests: XCTestCase {
         XCTAssertEqual(links.suffix(2).map { $0.1.scheme }, ["https", "mailto"])
     }
 
+    func testTranscriptLinksOnlyTrackTheExposedScrollArea() async throws {
+        let barHeight: CGFloat = 56
+        var viewport: TranscriptHoverRegion?
+        let bar = NSView()
+        let view = ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(0..<60) { index in
+                    MessageText(source: "See ~docs for message \(index)").frame(height: 22)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .background { HoverRegionReader { viewport = $0 } }
+        }
+        .transcriptHoverViewport()
+        .safeAreaInset(edge: .bottom, spacing: 0) { HoverBarProbe(native: bar).frame(height: barHeight) }
+        .ignoresSafeArea(.container, edges: .top)
+        let controller = NSHostingController(rootView: view)
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 480, height: 360),
+                              styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.toolbar = NSToolbar(identifier: "TranscriptHoverTest")
+        window.setContentSize(.init(width: 480, height: 360))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func descendants(in view: NSView) -> [NSView] { [view] + view.subviews.flatMap { descendants(in: $0) } }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !descendants(in: controller.view).contains(where: { ($0 as? MessageLinkTrackingView)?.regions.isEmpty == false }),
+              ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
+        let scroll = try XCTUnwrap(descendants(in: controller.view).compactMap { $0 as? NSScrollView }.first)
+        scroll.contentView.scroll(to: .init(x: 0, y: 300))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await Task.sleep(for: .milliseconds(80))
+
+        let bounds = window.contentLayoutRect
+        let windowBounds = controller.view.convert(controller.view.bounds, to: nil)
+        let links = descendants(in: controller.view).compactMap { view -> (MessageLinkTrackingView, CGPoint)? in
+            guard let link = view as? MessageLinkTrackingView, let rect = link.regions.first?.rect else { return nil }
+            let local = CGPoint(x: rect.midX, y: rect.midY)
+            guard link.visibleRect.contains(local) else { return nil }
+            return (link, link.convert(local, to: nil))
+        }
+        func check(y: Range<CGFloat>, exposed: Bool) throws {
+            let (link, point) = try XCTUnwrap(links.first { y.contains($0.1.y) },
+                "The scrolled fixture needs a link in \(y); available \(links.map { $0.1.y }), content \(bounds), window \(windowBounds)")
+            let move = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 0, pressure: 0))
+            link.mouseMoved(with: move)
+            XCTAssertEqual(link.hoveredURL != nil, exposed, "Hover at \(point)")
+            let hit = link.hitTest(try XCTUnwrap(link.superview).convert(point, from: nil))
+            XCTAssertEqual(hit === link, exposed, "Click at \(point)")
+        }
+        let region = try XCTUnwrap(viewport)
+        let barFrame = bar.convert(bar.bounds, to: nil)
+        func move(to y: CGFloat) async throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: windowBounds.midX, y: y),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+            NSApp.postEvent(event, atStart: false)
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try await move(to: bounds.maxY - 20)
+        XCTAssertTrue(region.containsPointer, "The partially covered row receives hover below the titlebar")
+        try await move(to: (bounds.maxY + windowBounds.maxY) / 2)
+        XCTAssertFalse(region.containsPointer, "Crossing the titlebar boundary must hide actions on the same row")
+        try await move(to: bounds.maxY - 20)
+        XCTAssertTrue(region.containsPointer, "Returning to the exposed portion of the row restores actions")
+        try check(y: barFrame.maxY..<(barFrame.maxY + barHeight), exposed: true)
+        try check(y: bounds.maxY..<windowBounds.maxY, exposed: false)
+        try check(y: barFrame.minY..<barFrame.maxY, exposed: false)
+    }
+
     func testSelectableTextHoversAndActivatesTheLinkInItsWindow() async throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
@@ -76,4 +151,16 @@ final class MessageLinkTests: XCTestCase {
         XCTAssertEqual(opened, [.channel("ourdocs"), .channel("chat")])
         XCTAssertNil(store.selectedID, "Following a link from this pane must not change another window's navigation")
     }
+}
+
+private struct HoverRegionReader: View {
+    @Environment(\.transcriptHoverRegion) private var region
+    let assign: (TranscriptHoverRegion?) -> Void
+    var body: some View { Color.clear.onAppear { assign(region) } }
+}
+
+private struct HoverBarProbe: NSViewRepresentable {
+    let native: NSView
+    func makeNSView(context: Context) -> NSView { native }
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }

@@ -191,7 +191,7 @@ struct AttachmentCard: View {
                 state?.select(file, among: context(), owner: spaceOwner)
             }
         }
-        .onHover { hovering in
+        .onTranscriptHover { hovering in
             state?.hover(file, among: hovering ? context() : [], inside: hovering)
         }
         .contextMenu {

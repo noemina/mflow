@@ -201,7 +201,7 @@ struct InboxView: View {
         if item.root == nil, item.channel.type == "D" {
             WorkspaceAvatar(name: item.title, id: item.channel.id, size: 32, user: store.user.flatMap { item.channel.directPartnerID(for: $0.id) })
         } else {
-            let symbol = item.root != nil ? "bubble.left" : item.channel.type == "G" ? "person.2" : item.channel.type == "P" ? "lock" : "number"
+            let symbol = item.root != nil ? UnreadBadge.Kind.reply.symbol : item.channel.type == "G" ? "person.2" : item.channel.type == "P" ? "lock" : "number"
             Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor)
                 .frame(width: 32, height: 32).background(Color.accentColor.opacity(0.11), in: Circle())
         }
@@ -209,7 +209,11 @@ struct InboxView: View {
 
     private func row(_ conversation: InboxConversation, selected: Bool) -> some View {
         let item = conversation.primary
-        let mention = item.kind == .mentions
+        let badge: UnreadBadge.Kind = switch item.kind {
+        case .mentions: .mention
+        case .thread: .reply
+        case .direct, .following: .message
+        }
         return Button {
             showQuiet = false
             if !selected { selection.focusedID = item.id }
@@ -235,14 +239,10 @@ struct InboxView: View {
                             } else { Text("No preview") }
                         }.font(.callout).foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 0)
-                        if let thread = conversation.relatedThread {
-                            Label(thread.unreadCount.formatted(), systemImage: "bubble.left")
-                                .font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor)
-                                .accessibilityLabel("^[\(thread.unreadCount) unread thread reply](inflect: true)")
+                        if let thread = conversation.relatedThread, thread.unreadCount > 0 {
+                            UnreadBadge(.reply, count: thread.unreadCount)
                         }
-                        Text(verbatim: (mention ? "@ " : "") + item.unreadCount.formatted()).font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(mention ? AnyShapeStyle(.orange) : AnyShapeStyle(Color.accentColor), in: Capsule())
+                        if item.unreadCount > 0 { UnreadBadge(badge, count: item.unreadCount) }
                     }
                 }
             }
@@ -260,7 +260,7 @@ struct InboxView: View {
             OpenConversationWindowButton(route: item.openRoute)
             Button("Reply") { beginEditing(item) }
             Button(conversation.relatedThread == nil ? "Mark read" : "Mark channel mentions as read") { Task { await inbox.markRead(item) } }
-            Button("Keep unread") { Task { await inbox.keepUnread(item) } }
+            Button("Mark unread") { Task { await inbox.keepUnread(item) } }
             Button("Remind me in an hour") { Task { await inbox.remind(item) } }
         }
     }
@@ -383,6 +383,7 @@ struct InboxView: View {
                 }
                 .padding(18).frame(maxWidth: .infinity, alignment: .topLeading)
             }
+            .transcriptHoverViewport()
             .onChange(of: lastReplyID) { _, id in
                 if let id { reader.scrollTo(id, anchor: .bottom) }
             }
@@ -421,6 +422,7 @@ struct InboxView: View {
             Button("Open Message in Context") { open(.message(channelID: post.channelID, postID: post.id)) }
             if item.root == nil { Button("Reply in Thread") { replyInThread(to: post, item: item) } }
             MarkMessageUnreadButton(store: store, channel: item.channel, post: post)
+            MarkConversationReadButton(store: store, channel: item.channel, thread: store.inbox.snapshot.threads[item.root?.id ?? post.rootID])
         }
     }
 
@@ -514,7 +516,8 @@ struct InboxView: View {
                         Text(verbatim: channel.displayName.isEmpty ? channel.name : channel.displayName).fontWeight(.medium).lineLimit(1)
                         if let team = channel.teamDisplayName { Text(verbatim: team).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                         Spacer(minLength: 8)
-                        Text(inbox.unread(in: channel).formatted()).font(.callout.weight(.semibold)).monospacedDigit().foregroundStyle(.secondary)
+                        let count = inbox.unread(in: channel)
+                        if count > 0 { UnreadBadge(.message, count: count) }
                         Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                     }.padding(.horizontal, 14).frame(height: 38).contentShape(Rectangle())
                 }.buttonStyle(.plain)

@@ -273,7 +273,8 @@ struct WorkspaceSecondaryView: View {
             }
         }
         .modifier(ConversationToolbar(store: store, route: currentRoute, thread: $inspectedThread,
-                                      embedded: embedded, offersNewWindow: embedded, showFiles: { id in navigate(.files); scopedFiles = id }))
+                                      embedded: embedded, offersNewWindow: embedded, showFiles: { id in navigate(.files); scopedFiles = id },
+                                      open: navigate))
         .onAppear {
             if let windowRoute, windowRoute.wrappedValue == nil { palette = true }
         }
@@ -318,9 +319,9 @@ struct WorkspaceSecondaryView: View {
             case .saved: SavedShelf(store: store) { navigate(.message(channelID: $0.channelID, postID: $0.id)) }
             case let .channel(id): channelScreen(id, post: nil)
             case let .message(id, post): channelScreen(id, post: post)
-            case let .thread(id, root):
+            case let .thread(id, root, reply):
                 if let channel = store.channels.first(where: { $0.id == id }) {
-                    ChannelThread(store: store, channel: channel, rootID: root, embedded: embedded)
+                    ChannelThread(store: store, channel: channel, rootID: root, embedded: embedded, targetReplyID: reply)
                         .id(currentRoute)
                 } else { unavailableChannel }
             case let .file(id, post, file):

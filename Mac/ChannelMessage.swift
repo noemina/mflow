@@ -14,7 +14,9 @@ struct ConversationBottomProximity: View {
 
 struct UnreadMessagesDivider: View {
     static func firstUnread(in posts: [MMPost], after boundary: Date?, excluding rootID: String? = nil) -> MMPost? {
-        guard let boundary, boundary.timeIntervalSince1970 > 0 else { return nil }
+        // A never-opened channel starts at the bottom. A known unread thread with a zero
+        // cursor starts at its first reply, even if its complete history arrived after opening.
+        guard let boundary, rootID != nil || boundary.timeIntervalSince1970 > 0 else { return nil }
         return posts.first { $0.id != rootID && $0.createdAt > boundary }
     }
 
@@ -199,7 +201,7 @@ struct ChannelMessageRow: View {
             if hasHovered || emojiPicker { actionBar }
         }
         .contentShape(Rectangle())
-        .onHover { inside in
+        .onTranscriptHover { inside in
             hovered = inside
             if inside { hasHovered = true }
         }
@@ -246,8 +248,12 @@ struct ChannelMessageRow: View {
                     else { Text(verbatim: ":\(name):") }
                     Text(reactions.count, format: .number)
                 }.font(.caption.weight(.medium)).padding(.horizontal, 7).padding(.vertical, 3)
+                    .contentShape(Capsule())
                     .accessibilityLabel(":\(name):, \(reactions.count) reactions")
-            }.buttonStyle(.plain).background(selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12), in: Capsule())
+            }.buttonStyle(.plain)
+                .modifier(ReactionPillAppearance(selected: selected))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityHint(selected ? "Remove your reaction" : "Add your reaction")
                 .help(":\(name): · " + reactions.map { store.users[$0.userID]?.displayName ?? "Member" }.joined(separator: ", "))
         }
     }
@@ -258,6 +264,7 @@ struct ChannelMessageRow: View {
         }
         Button("Add Reaction", systemImage: "face.smiling") { emojiPicker = true }
         MarkMessageUnreadButton(store: store, channel: channel, post: post)
+        MarkConversationReadButton(store: store, channel: channel, thread: store.inbox.snapshot.threads[post.rootID])
         Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark") { perform(.save) }
         Button(post.isPinned ? "Unpin" : "Pin to Conversation", systemImage: "pin") { perform(.pin) }
         CopyMessageLink(channel: channel, postID: post.id)
@@ -266,6 +273,21 @@ struct ChannelMessageRow: View {
             Button("Edit Message", systemImage: "pencil") { perform(.edit) }.disabled(edit?.post != nil)
             Button("Delete Message…", systemImage: "trash", role: .destructive) { perform(.delete) }
         }
+    }
+}
+
+private struct ReactionPillAppearance: ViewModifier {
+    let selected: Bool
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        let tint: Color = selected ? .accentColor : .secondary
+        let opacity = selected ? 0.18 : 0.12
+        content
+            .background(tint.opacity(hovered ? opacity * 2 : opacity), in: Capsule())
+            .contentShape(Capsule())
+            .onTranscriptHover { hovered = $0 }
+            .pointerStyle(hovered ? .link : .default)
     }
 }
 
@@ -284,11 +306,12 @@ struct ThreadSummary: Equatable {
         var result: [String: ThreadSummary] = [:]
         for root in posts where root.rootID.isEmpty {
             let loaded = replies[root.id] ?? []
-            let count = max(root.replyCount, loaded.count)
+            let unreadCount = unread(root.id)
+            let count = max(root.replyCount, loaded.count, unreadCount)
             guard count > 0 else { continue }
             var people: [String] = []
             for reply in loaded.reversed() where !people.contains(reply.userID) { people.append(reply.userID) }
-            result[root.id] = ThreadSummary(count: count, unread: unread(root.id), participants: Array(people.prefix(3).reversed()),
+            result[root.id] = ThreadSummary(count: count, unread: unreadCount, participants: Array(people.prefix(3).reversed()),
                                             latest: loaded.last)
         }
         return result
@@ -315,8 +338,7 @@ struct ThreadChip: View {
                 Text("^[\(summary.count) reply](inflect: true)").font(.caption.weight(.semibold))
                     .foregroundStyle(Color.accentColor).underline(hovered)
                 if summary.unread > 0 {
-                    Text("\(summary.unread) new").font(.caption2.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor, in: Capsule())
+                    UnreadBadge(.reply, count: summary.unread, compact: true)
                 }
                 if let latest = summary.latest {
                     let name = store.users[latest.userID]?.displayName.split(separator: " ").first.map(String.init) ?? "Member"
@@ -333,10 +355,11 @@ struct ThreadChip: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .pointerStyle(.link)
+        .onTranscriptHover { hovered = $0 }
+        .pointerStyle(hovered ? .link : .default)
         .accessibilityLabel(Text("Open thread, ^[\(summary.count) reply](inflect: true)"))
-        .help("Open thread")
+        .accessibilityValue(summary.unread > 0 ? Text("^[\(summary.unread) unread reply](inflect: true)") : Text(""))
+        .help(summary.unread > 0 ? Text("Open thread · ^[\(summary.unread) unread reply](inflect: true)") : Text("Open thread"))
     }
 }
 

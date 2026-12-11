@@ -38,9 +38,20 @@ struct ChannelScreen: View {
     @State private var bottomVisible = false
     @State private var loadedIndependentTimeline = false
     @State private var firstUnreadBoundary: Date?
+    @State private var readVisit = InboxReadVisit()
+    @State private var unreadRequest: ChannelUnreadRequest?
+    @State private var resolvedUnread: UnreadActivityRows?
+    @State private var dismissedNotice: UUID?
+    private struct UnreadThreadTarget: Identifiable {
+        let id = UUID()
+        let rootID: String
+        let replyID: String?
+    }
+    @State private var unreadThreadTarget: UnreadThreadTarget?
     @State private var openingMarkerID: String?
     @State private var positioned = false
     @State private var latestAtOpening: Date?
+    @State private var additionalUnreadIDs: Set<String> = []
     @State private var scrollPosition = ScrollPosition(idType: String.self)
     @State private var reachedHistoryEnd = false
     @State private var loadingNewer = false
@@ -65,16 +76,79 @@ struct ChannelScreen: View {
     }
 
     private var posts: [MMPost] { independent ? localPosts : store.posts }
+    private var loadedRootIDs: Set<String> { Set(posts.lazy.filter { $0.rootID.isEmpty }.map(\.id)) }
     private var draftKey: String { channel.id }
     private var title: String { (channel.isDM ? "" : "# ") + channel.workspaceTitle }
     private var reloadID: String { "\(store.revision(in: channel.id))-\(revision)" }
     private var viewingHistory: Bool { independent ? independentAnchor != nil : store.isViewingHistory }
     private var hasLatestPosts: Bool { !viewingHistory && (independent ? loadedIndependentTimeline : store.hasLoadedTimeline) }
     private var readBoundary: Date? { firstUnreadBoundary ?? store.inbox.memberships[channel.id]?.lastViewedAt }
+    private var unreadRows: UnreadActivityRows? {
+        guard let request = unreadRequest, request.snapshot.userID == store.user?.id else { return nil }
+        return resolvedUnread ?? UnreadActivityRows(request: request, posts: posts)
+    }
     private var readyToPosition: Bool {
         let loaded = independent ? loadedIndependentTimeline : store.hasLoadedTimeline
         return (loaded || viewingHistory) &&
             (readBoundary != nil || store.inbox.snapshot.hasLoadedMemberships || store.isOffline || store.inbox.lastRefreshFailed)
+    }
+
+    // Keep the opening evidence while this screen is mounted. The normal foreground
+    // read receipt can clear the sidebar before someone has found the relevant reply.
+    private func captureUnread(previous: SidebarChannelActivity, activity: SidebarChannelActivity) {
+        guard activity.hasActivity else { return }
+        let manual = activity.markedUnread && !previous.markedUnread
+        let newThreads = activity.threadReplies > previous.threadReplies
+        let added = activity.messages > previous.messages || activity.mentions > previous.mentions
+        let awayFromLatest = !readingInForeground || !nearBottom || viewingHistory
+        let wasAlreadyHere = latestAtOpening.map { channel.lastPostAt <= $0 && (posts.last?.createdAt ?? .distantPast) <= $0 } ?? false
+        guard (unreadRequest == nil && (previous == activity || !positioned)) || manual || newThreads ||
+                (added && (awayFromLatest || (unreadRequest == nil && wasAlreadyHere))) else { return }
+        captureUnread()
+    }
+
+    private func captureUnread() {
+        unreadRequest = ChannelUnreadRequest(store: store, channel: channel)
+        resolvedUnread = nil
+    }
+
+    private struct UnreadLookup: Equatable {
+        let id: UUID
+        let offline: Bool
+    }
+
+    private var unreadLookup: UnreadLookup? {
+        guard let request = unreadRequest, hasLatestPosts || viewingHistory || store.isOffline || store.errorMessage != nil else { return nil }
+        return UnreadLookup(id: request.id, offline: store.isOffline)
+    }
+
+    private func resolveUnread() async {
+        guard let request = unreadRequest, let lookup = unreadLookup, lookup.id == request.id,
+              let rows = unreadRows else { return }
+        let loaded = loadedRootIDs
+        let hiddenThread = rows.threads.first { $0.id != thread.wrappedValue && !loaded.contains($0.id) }
+        guard request.needsLookup(rows, previewing: hiddenThread) else { return }
+        let resolved = try? await request.resolve(in: store, posts: posts, previewing: hiddenThread?.id) { cached in
+            if unreadLookup == lookup { resolvedUnread = cached }
+        }
+        guard !Task.isCancelled, unreadLookup == lookup, let resolved else { return }
+        resolvedUnread = resolved
+    }
+
+    private func openUnread(_ route: JumpRoute) {
+        switch route {
+        case let .thread(_, rootID, replyID):
+            panels.wrappedValue.pinnedChannel = nil
+            unreadThreadTarget = UnreadThreadTarget(rootID: rootID, replyID: replyID)
+            thread.wrappedValue = rootID
+        case let .message(_, postID):
+            positioned = true
+            additionalUnreadIDs.insert(postID)
+            thread.wrappedValue = nil
+            panels.wrappedValue.pinnedChannel = nil
+            Task { await navigateToPost(postID) }
+        default: break
+        }
     }
 
     var body: some View {
@@ -104,8 +178,18 @@ struct ChannelScreen: View {
             }
         }
 
+        .conversationReadVisit($readVisit)
+        .onChange(of: SidebarChannelActivity(channel: channel, inbox: store.inbox), initial: true) { previous, activity in
+            captureUnread(previous: previous, activity: activity)
+        }
+        .task(id: unreadLookup) { await resolveUnread() }
         .onChange(of: store.inbox.memberships[channel.id]?.lastViewedAt, initial: true) { _, date in
-            if firstUnreadBoundary == nil || store.inbox.snapshot.keptUnread?.contains(channel.id) == true { firstUnreadBoundary = date }
+            if store.inbox.holdsUnread(channel.id, for: readVisit) {
+                firstUnreadBoundary = date
+                if unreadRequest?.snapshot.memberships[channel.id]?.lastViewedAt != date { captureUnread() }
+            } else if firstUnreadBoundary == nil {
+                firstUnreadBoundary = date
+            }
         }
         .navigationTitle(title)
         .navigationSubtitle(Text(verbatim: subtitle))
@@ -133,7 +217,10 @@ struct ChannelScreen: View {
                 if independent { await navigateToPost(targetPostID) } else { selectedAnchor = targetPostID }
             }
         }
-        .onChange(of: thread.wrappedValue) { _, root in if root != nil { panels.wrappedValue.pinnedChannel = nil } }
+        .onChange(of: thread.wrappedValue) { _, root in
+            if root != nil { panels.wrappedValue.pinnedChannel = nil }
+            if root != unreadThreadTarget?.rootID { unreadThreadTarget = nil }
+        }
     }
 
     private func inspectorDivider(restingWidth: CGFloat, maximumWidth: CGFloat) -> some View {
@@ -163,22 +250,42 @@ struct ChannelScreen: View {
         Binding(get: { store.draftText(in: draftKey) }, set: { store.setDraftText($0, in: draftKey) })
     }
 
-    @ViewBuilder private var timeline: some View {
+    // A channel receipt can precede opening an unfollowed thread. Keep its
+    // identified replies until that thread's own read position reaches them.
+    private func remainingOpeningThreads(in rows: UnreadActivityRows?) -> [ChannelThreadActivity] {
+        guard let rows else { return [] }
+        let current = store.inbox.snapshot
+        return rows.threads.filter { activity in
+            if unreadRequest?.snapshot.threads[activity.id] != nil {
+                return current.threads[activity.id].map { current.unreadReplyCount($0) > 0 } ?? false
+            }
+            return activity.lastActivity > (current.localThreadReads?[channel.id]?[activity.id] ?? .distantPast)
+        }
+    }
+
+    @ViewBuilder private func timeline(unreadRows: UnreadActivityRows?, openingThreads: [ChannelThreadActivity]) -> some View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
         let allPosts = posts
         let timelinePosts = ThreadSummary.roots(in: allPosts)
         let queued = viewingHistory ? [] : store.queuedPosts(in: channel.id, rootID: nil, excluding: allPosts)
-        let firstUnread = UnreadMessagesDivider.firstUnread(in: timelinePosts, after: readBoundary)
+        let markedIDs = unreadRows.map { Set($0.messages.map(\.id)) }
+        let firstUnread = firstUnreadRoot(in: timelinePosts, identified: markedIDs)
         let firstUnreadID = firstUnread?.id
         let target = selectedAnchor.flatMap { id in allPosts.first { $0.id == id } }
         let targetRoot = target.flatMap { post in post.rootID.isEmpty ? post : timelinePosts.first { $0.id == post.rootID } }
         let rows = ChannelTimelineRow.rows(in: timelinePosts, firstUnreadID: firstUnreadID,
                                            expandedIDs: expandedMembershipIDs, revealing: targetRoot?.id)
-        let threads = ThreadSummary.summaries(in: allPosts) { store.inbox.snapshot.threads[$0]?.unreadReplies ?? 0 }
+        let hasUnread = store.inbox.unread(in: channel) > 0 || store.inbox.unreadThreadReplies(in: channel) > 0 ||
+            store.inbox.mentions(in: channel) > 0
+        let unreadThreads = hasUnread ? store.inbox.snapshot.channelThreadActivity(in: channel, posts: allPosts) : []
+        let unreadByRoot = Dictionary((openingThreads + unreadThreads).map { ($0.id, $0.unreadCount) },
+                                      uniquingKeysWith: { _, current in current })
+        let threads = ThreadSummary.summaries(in: allPosts) { unreadByRoot[$0] ?? 0 }
         if timelinePosts.isEmpty && queued.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
             TranscriptLoadingView()
         } else if timelinePosts.isEmpty && queued.isEmpty {
-            ContentUnavailableView("No messages yet", systemImage: "bubble.left.and.bubble.right")
+            ContentUnavailableView(allPosts.contains(where: { !$0.rootID.isEmpty }) ? "Recent messages are in threads" : "No messages yet",
+                                   systemImage: "bubble.left.and.bubble.right")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollViewReader { reader in
@@ -240,6 +347,7 @@ struct ChannelScreen: View {
                             ConversationBottomProximity { near in nearBottom = near; if near { showNew = false } }
                         }
                 }
+                .transcriptHoverViewport()
                 .scrollPosition($scrollPosition)
                 // Start layout at the nearer end before aligning the unread row precisely.
                 .defaultScrollAnchor(firstUnread.map { $0.createdAt <= timelinePosts[timelinePosts.count / 2].createdAt } == true
@@ -301,19 +409,39 @@ struct ChannelScreen: View {
     private func messageRow(_ post: MMPost, context: [MMPost], summary: ThreadSummary?, grouped: Bool) -> some View {
         ChannelMessageRow(post: post, channel: channel, context: context, store: store, grouped: grouped,
                           thread: summary, threadOpen: thread.wrappedValue == post.id,
-                          openThread: { panels.wrappedValue.pinnedChannel = nil; thread.wrappedValue = post.id })
+                          openThread: { panels.wrappedValue.pinnedChannel = nil; unreadThreadTarget = nil; thread.wrappedValue = post.id })
     }
 
     private func pagingAnchor(for post: MMPost) -> String {
         guard post.isMembershipNotice else { return post.id }
         let roots = ThreadSummary.roots(in: posts)
         guard let index = roots.firstIndex(where: { $0.id == post.id }) else { return post.id }
-        let firstUnreadID = UnreadMessagesDivider.firstUnread(in: roots, after: readBoundary)?.id
+        let firstUnreadID = firstUnreadRoot(in: roots, identified: unreadRows.map { Set($0.messages.map(\.id)) })?.id
         let rows = ChannelTimelineRow.rows(in: roots, firstUnreadID: firstUnreadID, expandedIDs: expandedMembershipIDs)
         return rows.last(where: { $0.index <= index })?.id ?? post.id
     }
+
+    private func hiddenUnread(in rows: UnreadActivityRows, threads: [ChannelThreadActivity]) -> (post: MMPost, route: JumpRoute)? {
+        guard thread.wrappedValue == nil, !viewingHistory, hasLatestPosts || store.isOffline else { return nil }
+        let loadedRoots = loadedRootIDs
+        for activity in threads where !loadedRoots.contains(activity.id) {
+            if let post = activity.firstKnownUnreadReply ?? activity.root {
+                return (post, .thread(channelID: channel.id, rootID: activity.id, replyID: activity.firstKnownUnreadReply?.id))
+            }
+        }
+        // The divider already identifies channel activity on this page. Only
+        // offer a jump when all identified channel messages are outside it.
+        if let post = rows.messages.first, !rows.messages.contains(where: { loadedRoots.contains($0.id) }),
+           store.inbox.unread(in: channel) > 0 || store.inbox.mentions(in: channel) > 0 {
+            return (post, .message(channelID: channel.id, postID: post.id))
+        }
+        return nil
+    }
+
     private var channelBody: some View {
-        VStack(spacing: 0) {
+        let activity = unreadRows
+        let openingThreads = remainingOpeningThreads(in: activity)
+        return VStack(spacing: 0) {
             if (independent && independentAnchor != nil) || (!independent && store.isViewingHistory) {
                 HStack { Image(systemName: "clock.arrow.circlepath"); Text("Message history"); Spacer()
                     Button("Back to latest") {
@@ -341,7 +469,13 @@ struct ChannelScreen: View {
                 Divider()
             }
             if search { searchStrip }
-            timeline.safeAreaInset(edge: .bottom, spacing: 0) {
+            if let request = unreadRequest, request.id != dismissedNotice, let activity,
+               let target = hiddenUnread(in: activity, threads: openingThreads) {
+                ChannelUnreadNotice(store: store, request: request, rows: activity, post: target.post, route: target.route,
+                                    open: openUnread, dismiss: { dismissedNotice = request.id })
+                    .id(request.id)
+            }
+            timeline(unreadRows: activity, openingThreads: openingThreads).safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
                     let typing = store.typingUsers(in: channel.id)
                     if !typing.isEmpty {
@@ -373,34 +507,44 @@ struct ChannelScreen: View {
         .onChange(of: posts.last(where: { $0.rootID.isEmpty })?.createdAt) { previous, latest in
             guard let latestAtOpening, let latest, latest > max(latestAtOpening, previous ?? .distantPast),
                   positioned, hasLatestPosts,
-                  store.inbox.snapshot.keptUnread?.contains(channel.id) != true else { return }
+                  !store.inbox.holdsUnread(channel.id, for: readVisit) else { return }
             // Keep the opening divider while reading history. For live arrivals use the last
             // foreground read position so an inactive window shows exactly what was missed.
             if readingInForeground && nearBottom {
                 firstUnreadBoundary = latest
-            } else if let viewed = store.inbox.memberships[channel.id]?.lastViewedAt,
-                      viewed > (readBoundary ?? .distantPast) {
-                firstUnreadBoundary = viewed
+            } else {
+                let after = max(latestAtOpening, previous ?? .distantPast)
+                let incoming = posts.filter { $0.createdAt > after && $0.rootID.isEmpty && $0.userID != store.user?.id }
+                additionalUnreadIDs.formUnion(incoming.map(\.id))
+                if let viewed = store.inbox.memberships[channel.id]?.lastViewedAt, viewed > (readBoundary ?? .distantPast) {
+                    firstUnreadBoundary = viewed
+                }
             }
         }
         .task(id: visibleLatestPost?.id) {
             guard let latest = visibleLatestPost else { return }
+            let visit = readVisit
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
             guard visibleLatestPost?.id == latest.id else { return }
-            await store.inbox.viewedLatest(channel: channel, through: latest.createdAt)
+            await store.inbox.viewedLatest(channel: channel, through: latest.createdAt, visit: visit)
         }
     }
     private var visibleLatestPost: MMPost? {
-        guard positioned, readingInForeground, hasLatestPosts, !store.isOffline,
+        guard independent || store.navigation == .channel(channel.id),
+              positioned, readingInForeground, hasLatestPosts, !store.isOffline,
               bottomVisible || !posts.contains(where: { $0.rootID.isEmpty }) else { return nil }
         return store.inbox.latestReadPost(in: channel, posts: posts, hasOlder: independent ? localCanPage : store.canLoadOlder,
-                                          fetchedLatestID: store.latestFetchedIDs[channel.id])
+                                          fetchedLatestID: store.latestFetchedIDs[channel.id], visit: readVisit)
     }
     private var readingInForeground: Bool { scenePhase == .active && windowState == .key && enabled }
     @ViewBuilder private var inspectorContent: some View {
         if let threadID = thread.wrappedValue {
+            let target = unreadThreadTarget.flatMap { $0.rootID == threadID ? $0 : nil }
+            let replyIDs = remainingOpeningThreads(in: unreadRows).first { $0.id == threadID }?.unreadReplyIDs ?? []
             ChannelThread(store: store, channel: channel, rootID: threadID, close: { thread.wrappedValue = nil },
-                          targetReplyID: targetPostID != threadID ? targetPostID : nil)
+                          targetReplyID: target?.replyID ?? (targetPostID != threadID ? targetPostID : nil),
+                          openingUnreadReplyIDs: replyIDs.union(target?.replyID.map { [$0] } ?? []),
+                          revealRequestID: target?.id)
                 .id(threadID)
         } else if showPins {
             VStack(alignment: .leading, spacing: 0) {
@@ -408,7 +552,7 @@ struct ChannelScreen: View {
                     Text("Pinned messages").font(.headline)
                     Spacer()
                     Button("Close pinned messages", systemImage: "xmark") { panels.wrappedValue.pinnedChannel = nil }
-                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("Close pinned messages")
+                        .labelStyle(ConversationHoverIconLabelStyle()).buttonStyle(.borderless).help("Close pinned messages")
                 }.padding(.horizontal, 14).padding(.vertical, 10)
                 Divider()
                 if let pinsError {
@@ -485,9 +629,27 @@ struct ChannelScreen: View {
         if !Task.isCancelled { searching = false }
     }
 
+    private func firstUnreadRoot(in roots: [MMPost], identified: Set<String>?) -> MMPost? {
+        guard let boundary = readBoundary, boundary.timeIntervalSince1970 > 0 else { return nil }
+        guard var index = roots.firstIndex(where: { post in
+            guard post.userID != store.user?.id, post.createdAt > boundary else { return false }
+            guard let identified else { return true }
+            return identified.contains(post.id) || additionalUnreadIDs.contains(post.id)
+        }) else { return nil }
+        // A run of membership notices has one disclosure row. Keep it together
+        // when the first notice after the read boundary is our own join or leave.
+        if roots[index].isMembershipNotice {
+            while index > 0, roots[index - 1].isMembershipNotice, roots[index - 1].createdAt > boundary,
+                  Calendar.current.isDate(roots[index - 1].createdAt, inSameDayAs: roots[index].createdAt) {
+                index -= 1
+            }
+        }
+        return roots[index]
+    }
+
     private func positionOnOpen() async {
         let rows = ThreadSummary.roots(in: posts)
-        var anchor = UnreadMessagesDivider.firstUnread(in: rows, after: readBoundary)
+        var anchor = firstUnreadRoot(in: rows, identified: unreadRows.map { Set($0.messages.map(\.id)) })
         var fetchedContext: [MMPost] = []
         if let boundary = readBoundary, boundary.timeIntervalSince1970 > 0 {
             let hasOlder = independent ? localCanPage : store.canLoadOlder
@@ -497,7 +659,8 @@ struct ChannelScreen: View {
                     let context = try await client.unreadTimeline(userID: userID, channelID: channel.id)
                     try Task.checkCancellation()
                     guard !positioned, targetPostID == nil, selectedAnchor == nil, store.client === client else { return }
-                    if let firstUnread = context.first(where: { $0.rootID.isEmpty && $0.createdAt > boundary }) {
+                    let contextIDs = unreadRequest.map { Set(UnreadActivityRows(request: $0, posts: context).messages.map(\.id)) }
+                    if let firstUnread = firstUnreadRoot(in: ThreadSummary.roots(in: context), identified: contextIDs) {
                         if !rows.contains(where: { $0.id == firstUnread.id }) {
                             if independent {
                                 independentAnchor = firstUnread.id
@@ -519,6 +682,9 @@ struct ChannelScreen: View {
         // Top alignment naturally stops at the bottom edge for a short unread tail.
         openingMarkerID = anchor?.id
         if let anchor { scrollPosition.scrollTo(id: anchor.id, anchor: .top) }
+        else if let unreadThread = remainingOpeningThreads(in: unreadRows).first(where: { activity in
+            rows.contains { $0.id == activity.id }
+        }) { scrollPosition.scrollTo(id: unreadThread.id, anchor: .center) }
         else { scrollPosition.scrollTo(edge: .bottom) }
         if !fetchedContext.isEmpty { await store.resolveAuthors(fetchedContext) }
     }

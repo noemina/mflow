@@ -50,7 +50,7 @@ Every channel has one of four levels. They are stored in Mattermost's own per-ch
 | Level | Inbox receives | Sidebar | Banner | `notify_props` written |
 |---|---|---|---|---|
 | Follow everything | every message | under "Following", with unread count | only for mentions | `mark_unread=all`, `desktop=all`, `channel_auto_follow_threads=on` |
-| Mentions and threads (default) | mentions, keywords, followed threads | bold name when anything is new, no count | for mentions | `mark_unread=all`, `desktop=mention` |
+| Mentions and threads (default) | mentions, keywords, followed threads | bold name with a clickable unread badge that opens the channel’s messages and threads | for mentions | `mark_unread=all`, `desktop=mention` |
 | Quiet | direct @mentions only | never bold | for direct mentions | `mark_unread=mention`, `desktop=mention`, `ignore_channel_mentions=on` |
 | Muted | nothing | dimmed, at the bottom | never | `mark_unread=mention`, `desktop=none`, `push=none` |
 

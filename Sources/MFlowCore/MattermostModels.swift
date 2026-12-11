@@ -138,6 +138,7 @@ public struct MMPost: Codable, Identifiable, Hashable, Sendable {
     private let metadata: Metadata?
     private let props: [String: MMJSONValue]?
     public var rootID: String { root ?? "" }
+    public var isDeleted: Bool { (deletedAt?.timeIntervalSince1970 ?? 0) != 0 }
     public var replyCount: Int { replies ?? 0 }
     public var editedAt: Date? { edited.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil } }
     public var isPinned: Bool { pinned ?? false }

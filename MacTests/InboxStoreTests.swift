@@ -44,6 +44,11 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(summary?.unread, 2)
         XCTAssertEqual(summary?.participants, ["tomas", "lena"])
         XCTAssertEqual(summary?.latest?.id, "r3")
+        // A freshly cached parent may lack a reply count even when the thread directory
+        // already knows about unread replies that should make its chip visible.
+        let sparse = ThreadSummary.summaries(in: [posts[0]]) { _ in 2 }
+        XCTAssertEqual(sparse["root"]?.count, 2)
+        XCTAssertEqual(sparse["root"]?.unread, 2)
     }
 
     func testMembershipDisclosuresRespectDatesUnreadBoundariesAndMessageTargets() throws {
@@ -152,6 +157,176 @@ final class InboxStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testChannelUnreadRequestKeepsTheOpeningBoundaryAndPreviewTarget() throws {
+        let room = try channel("c")
+        let store = ChatStore()
+        let client = try MattermostClient(server: URL(string: "https://fixture.invalid")!, token: "fixture")
+        var state = InboxSnapshot()
+        state.userID = "self"
+        state.memberships["c"] = try membership("c", level: .mentions)
+        state.threads["root"] = try decode(MMFollowedThread.self, ["id": "root", "last_viewed_at": 2000,
+            "last_reply_at": 7000, "unread_replies": 3,
+            "post": ["id": "root", "channel_id": "c", "user_id": "peer", "create_at": 1000, "message": "Root"]])
+        let first = post("first", text: "Reply to open", time: 3, root: "root")
+        let channelPost = post("channel", text: "Unread channel message", time: 4)
+        store.apply(WorkspaceSnapshot(user: try user(), channels: [room], history: ["c": [first, channelPost]], inbox: state), client: client)
+        let request = ChannelUnreadRequest(store: store, channel: room)
+        let rows = UnreadActivityRows(request: request, posts: [
+            first, post("second", text: "Second reply", time: 7, root: "root"),
+            post("later-reply", text: "After the captured thread membership", time: 8, root: "root"),
+            post("mine", text: "My own", time: 9, author: "self"),
+            post("already-here", text: "On server ahead of stale channel directory", time: 10),
+            post("later", text: "Sent after opening", time: Int(request.upperBound.timeIntervalSince1970) + 2)])
+        XCTAssertEqual(rows.messages.map(\.id), ["channel", "already-here"])
+        let thread = try XCTUnwrap(rows.threads.first)
+        XCTAssertEqual(thread.firstKnownUnreadReply, first)
+        XCTAssertEqual(thread.unreadReplyIDs, ["first", "second"])
+        XCTAssertNil(thread.firstUnreadReplyID)
+    }
+
+    @MainActor
+    func testChannelUnreadLookupResolvesMissingReplyAndRechecksStaleMembershipWithoutSendingAReceipt() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let room = try channel("c")
+        let store = ChatStore()
+        var state = InboxSnapshot()
+        state.userID = "self"
+        let stale = try membership("c", level: .mentions)
+        state.memberships["c"] = stale
+        let followed = try decode(MMFollowedThread.self, ["id": "discover", "last_viewed_at": 2000,
+            "last_reply_at": 7000, "unread_replies": 1,
+            "post": ["id": "discover", "channel_id": "c", "user_id": "peer", "create_at": 1000, "message": "Root"]])
+        state.threads[followed.id] = followed
+        store.apply(WorkspaceSnapshot(user: try user(), channels: [room], inbox: state), client: client)
+        let request = ChannelUnreadRequest(store: store, channel: room)
+        XCTAssertNil(request.cachedRows.threads.first?.firstKnownUnreadReply)
+        let rows = try await request.resolve(in: store, previewing: followed.id)
+        XCTAssertEqual(rows.threads.first?.firstKnownUnreadReply?.message, "The missing reply")
+        XCTAssertEqual(rows.threads.first?.unreadReplyIDs, ["discovered-reply"])
+        XCTAssertEqual(rows.unlocatedCount, 0)
+        XCTAssertEqual(store.inbox.unread(in: room), 0)
+        XCTAssertEqual(store.inbox.unreadThreadReplies(in: room), 1)
+        XCTAssertEqual(store.inbox.snapshot.threads[followed.id], followed)
+
+        state.keptUnread = ["c"]
+        store.inbox.restore(state)
+        _ = try await ChannelUnreadRequest(store: store, channel: room).resolve(in: store)
+        XCTAssertEqual(store.inbox.snapshot.memberships["c"], stale)
+        XCTAssertTrue(store.inbox.snapshot.keptUnread?.contains("c") == true)
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions ?? [] }, [])
+    }
+
+    @MainActor
+    func testUnreadLookupFindsMessagesBehindAnOlderServerMarker() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        InboxTransport.state.withLock { $0[host, default: .init()].earlierActivityMarker = true }
+        let room = try channel("c")
+        let store = ChatStore()
+        var state = InboxSnapshot()
+        state.userID = "self"
+        var member = try membership("c", level: .mentions)
+        member.lastViewedAt = Date(timeIntervalSince1970: 5)
+        state.memberships["c"] = member
+        store.apply(WorkspaceSnapshot(user: try user(), channels: [room], inbox: state), client: client)
+        let rows = try await ChannelUnreadRequest(store: store, channel: room).resolve(in: store)
+        XCTAssertEqual(rows.messages.map(\.id), ["p3000", "p4000"])
+        XCTAssertEqual(rows.unlocatedCount, 0)
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions ?? [] }, [])
+    }
+
+    @MainActor
+    func testChannelUnreadThreadsUseTheirOwnCursorsAndActualChannelReplies() throws {
+        let room = try channel("c")
+        let elsewhere = try channel("other")
+        var snapshot = InboxSnapshot()
+        snapshot.userID = "self"
+        var member = try membership("c", level: .mentions)
+        member.lastViewedAt = Date(timeIntervalSince1970: 8)
+        snapshot.memberships["c"] = member
+        var followed = try decode(MMFollowedThread.self, ["id": "followed", "last_viewed_at": 2000,
+            "last_reply_at": 7000, "unread_replies": 2,
+            "post": ["id": "followed", "channel_id": "c", "user_id": "peer", "create_at": 1000, "message": "Root"]])
+        snapshot.threads[followed.id] = followed
+        snapshot.threads["elsewhere"] = try decode(MMFollowedThread.self, ["id": "elsewhere", "last_viewed_at": 0,
+            "last_reply_at": 9000, "unread_replies": 3,
+            "post": ["id": "elsewhere", "channel_id": elsewhere.id, "user_id": "peer", "create_at": 1000, "message": "Other"]])
+        let first = post("first", text: "Answer", time: 3, root: followed.id)
+        let orphan = post("orphan", text: "Missing root", time: 9, root: "old-root")
+        let mine = post("mine", text: "Own reply", time: 9, root: "own-root", author: "self")
+        let posts = [first, orphan, mine, first]
+        let threads = snapshot.channelThreadActivity(in: room, posts: posts)
+        XCTAssertEqual(threads.map(\.id), [followed.id], "Root-only counters cannot establish that an unfollowed thread is unread")
+        XCTAssertEqual(threads.first?.unreadCount, 2, "The channel cursor is later than these independently unread replies")
+        XCTAssertNil(threads.first?.firstUnreadReplyID, "An incomplete window must defer positioning to the thread's unread cursor")
+        let second = post("second", text: "Later answer", time: 7, root: followed.id)
+        XCTAssertEqual(snapshot.channelThreadActivity(in: room, posts: posts + [second]).first?.firstUnreadReplyID, first.id)
+        let neverViewed = Date(timeIntervalSince1970: 0)
+        XCTAssertEqual(UnreadMessagesDivider.firstUnread(in: [followed.post, first, second], after: neverViewed, excluding: followed.id)?.id, first.id)
+        XCTAssertNil(UnreadMessagesDivider.firstUnread(in: [followed.post, first, second], after: neverViewed))
+        XCTAssertEqual(threads.first?.root, followed.post)
+        let store = InboxStore()
+        store.restore(snapshot)
+        XCTAssertEqual(store.unreadThreadReplies(in: room), 2)
+        XCTAssertEqual(store.unreadThreadReplies(in: elsewhere), 3)
+
+        snapshot.collapsed = false
+        let legacy = snapshot.channelThreadActivity(in: room, posts: posts)
+        XCTAssertEqual(legacy.map(\.id), ["old-root", followed.id])
+        XCTAssertEqual(legacy.first?.latestReply, orphan)
+        XCTAssertNil(legacy.first?.root)
+        snapshot.localThreadReads = [room.id: ["old-root": orphan.createdAt]]
+        XCTAssertEqual(snapshot.channelThreadActivity(in: room, posts: posts).map(\.id), [followed.id])
+        followed.unreadReplies = 0
+        snapshot.threads[followed.id] = followed
+        store.restore(snapshot)
+        XCTAssertEqual(store.unreadThreadReplies(in: room), 0)
+        snapshot.keptUnread = ["thread-followed"]
+        store.restore(snapshot)
+        XCTAssertEqual(store.unreadThreadReplies(in: room), 1)
+        XCTAssertEqual(store.snapshot.channelThreadActivity(in: room).first?.unreadCount, 1)
+        XCTAssertEqual(store.threadReadDate(followed.id, in: room.id), followed.lastViewedAt)
+    }
+
+    @MainActor
+    func testAlreadyReadFollowedThreadAndOwnReplyDoNotKeepChannelBold() throws {
+        let room = try channel("c")
+        let followed = try decode(MMFollowedThread.self, ["id": "root", "last_viewed_at": 2000,
+            "last_reply_at": 7000, "unread_replies": 0,
+            "post": ["id": "root", "channel_id": "c", "user_id": "peer", "create_at": 1000, "message": "Root"]])
+        var snapshot = InboxSnapshot()
+        snapshot.collapsed = false
+        snapshot.userID = "self"
+        snapshot.memberships[room.id] = try membership(room.id, level: .mentions)
+        snapshot.threads[followed.id] = followed
+        let read = post("reply", text: "Seen on another device", time: 7, root: followed.id)
+        let newer = post("newer", text: "Read locally", time: 8, root: followed.id)
+        let mine = post("mine", text: "Own reply", time: 9, root: "another", author: "self")
+        let store = InboxStore()
+        store.restore(snapshot)
+        func candidate(_ posts: [MMPost]) -> String? {
+            store.latestReadPost(in: room, posts: posts, hasOlder: false, fetchedLatestID: posts.last?.id)?.id
+        }
+        XCTAssertEqual(candidate([followed.post, read, mine]), mine.id)
+        XCTAssertNil(candidate([followed.post, read, newer, mine]), "A new reply after the server-confirmed interval may be unread")
+        store.rememberThreadRead(followed.id, in: room.id, through: newer.createdAt)
+        XCTAssertEqual(candidate([followed.post, read, newer, mine]), mine.id)
+        snapshot.localThreadReads = store.snapshot.localThreadReads
+        snapshot.threads[followed.id]?.unreadReplies = 1
+        store.restore(snapshot)
+        XCTAssertNil(candidate([followed.post, read, newer, mine]), "A server unread cursor takes precedence over a previous local view")
+        snapshot.threads[followed.id]?.unreadReplies = 0
+        snapshot.keptUnread = ["thread-" + followed.id]
+        store.restore(snapshot)
+        XCTAssertNil(candidate([followed.post, read, mine]), "Keeping the thread unread protects its channel receipt")
+    }
+
+    @MainActor
     func testUndoRestoresOriginalChannelAndThreadBoundaries() async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"
         InboxTransport.state.withLock { $0[host, default: .init()].hasUndoFixture = true }
@@ -193,11 +368,11 @@ final class InboxStoreTests: XCTestCase {
                        ["users/self/posts/p3000/set_unread", "users/self/posts/p3000/set_unread",
                         "users/self/teams/team/threads/root/set_unread/reply", "users/self/teams/team/threads/root/set_unread/reply"])
         await store.markRead(mention)
-        store.discardReadUndo(in: WorkspaceReadScope(team: WorkspaceTeam(id: "elsewhere", name: "Elsewhere")))
+        store.didMarkRead(in: WorkspaceReadScope(team: WorkspaceTeam(id: "elsewhere", name: "Elsewhere")), started: .now)
         XCTAssertNotNil(store.lastReadItem)
-        store.discardReadUndo(in: WorkspaceReadScope(channels: [], team: nil))
+        store.didMarkRead(in: WorkspaceReadScope(channels: [], team: nil), started: .now)
         XCTAssertNotNil(store.lastReadItem)
-        store.discardReadUndo(in: WorkspaceReadScope(channels: [mention.channel], team: nil))
+        store.didMarkRead(in: WorkspaceReadScope(channels: [mention.channel], team: nil), started: .now)
         XCTAssertNil(store.lastReadItem)
     }
 
@@ -225,6 +400,7 @@ final class InboxStoreTests: XCTestCase {
 
         let mention = try XCTUnwrap(store.items.first { $0.id == following.id }?.posts.last)
         let reply = try XCTUnwrap(store.items.first { $0.kind == .thread }?.posts.last)
+        let openVisit = InboxReadVisit()
         try await store.markUnread(in: following, from: mention)
         try await store.markUnread(in: following, from: reply)
         try await store.markUnread(in: following)
@@ -234,8 +410,83 @@ final class InboxStoreTests: XCTestCase {
             "/api/v4/users/self/posts/p3000/set_unread", "/api/v4/users/self/posts/p3000/set_unread"
         ])
         XCTAssertTrue(store.snapshot.keptUnread?.contains(skim.id) == true)
-        await store.viewedLatest(channel: skim, through: .now)
+        await store.viewedLatest(channel: skim, through: .now, visit: openVisit)
+        await store.viewedThread(reply.rootID, in: following, through: reply.createdAt, visit: openVisit)
+        XCTAssertTrue(store.snapshot.keptUnread?.contains("thread-" + reply.rootID) == true)
         XCTAssertFalse(InboxTransport.state.withLock { $0[host]?.actions.contains("view") == true })
+        let reopened = InboxReadVisit()
+        await store.viewedLatest(channel: skim, through: .now, visit: reopened)
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions.filter { $0 == "view" }.count }, 1)
+        XCTAssertFalse(store.snapshot.keptUnread?.contains(skim.id) == true)
+        await store.viewedThread(reply.rootID, in: following, through: reply.createdAt, visit: reopened)
+        XCTAssertFalse(store.snapshot.keptUnread?.contains("thread-" + reply.rootID) == true)
+        XCTAssertEqual(store.snapshot.threads[reply.rootID]?.unreadReplies, 0)
+        XCTAssertTrue(store.snapshot.keptUnread?.contains(following.id) == true)
+    }
+
+    @MainActor
+    func testReadingAMarkedUnfollowedReplyPreservesUnseenChannelMessages() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let store = InboxStore()
+        let room = try channel("skim")
+        await store.refresh(client: client, user: try user(), channels: [room])
+        let reply = MMPost(pendingID: "orphanreply", channelID: room.id, userID: "peer", message: "Update",
+                           rootID: "oldroot", createdAt: Date(timeIntervalSince1970: 5))
+        let active = InboxReadVisit()
+        try await store.markUnread(in: room, from: reply)
+        await store.viewedThread(reply.rootID, in: room, through: reply.createdAt, visit: active)
+        XCTAssertTrue(store.snapshot.keptUnread?.contains(room.id) == true)
+        XCTAssertLessThan(try XCTUnwrap(store.threadReadDate(reply.rootID, in: room.id)), reply.createdAt)
+        let nextVisit = InboxReadVisit()
+        InboxTransport.state.withLock { $0[host, default: .init()].unseenRoot = true }
+        await store.viewedThread(reply.rootID, in: room, through: reply.createdAt, visit: nextVisit)
+        XCTAssertEqual(store.threadReadDate(reply.rootID, in: room.id), reply.createdAt)
+        XCTAssertTrue(store.snapshot.keptUnread?.contains(room.id) == true)
+        InboxTransport.state.withLock { $0[host, default: .init()].unseenRoot = false }
+        await store.viewedThread(reply.rootID, in: room, through: reply.createdAt, visit: nextVisit)
+        XCTAssertFalse(store.snapshot.keptUnread?.contains(room.id) == true)
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions.filter { $0 == "view" }.count }, 1)
+    }
+
+    @MainActor
+    func testExplicitChannelReadWaitsForAnInFlightUnreadMutationAndReturnsItsOwnResult() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let store = InboxStore()
+        let channel = try channel("following")
+        await store.refresh(client: client, user: try user(), channels: [channel])
+        let item = try XCTUnwrap(store.items.first)
+        let post = try XCTUnwrap(item.posts.first)
+        InboxTransport.state.withLock { $0[host, default: .init()].failUnread = true }
+        await store.keepUnread(item)
+        XCTAssertNotNil(store.errorMessage)
+
+        let gate = DispatchGroup()
+        gate.enter()
+        InboxTransport.state.withLock {
+            $0[host, default: .init()].failUnread = false
+            $0[host]?.followingGate = gate
+        }
+        let markUnread = Task { try await store.markUnread(in: channel, from: post) }
+        for _ in 0..<200 {
+            if store.snapshot.keptUnread?.contains(channel.id) == true { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(store.snapshot.keptUnread?.contains(channel.id) == true)
+        let markRead = Task { await store.markRead(channel: channel, through: channel.lastPostAt) }
+        await Task.yield()
+        gate.leave()
+        try await markUnread.value
+        try await markRead.value.get()
+        XCTAssertFalse(store.snapshot.keptUnread?.contains(channel.id) == true)
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions.filter { $0 == "view" }.count }, 1)
     }
 
     @MainActor
@@ -285,7 +536,7 @@ final class InboxStoreTests: XCTestCase {
                       "Viewing threads alone leaves the channel cursor untouched")
         let latest = try XCTUnwrap(candidate(posts, channel: roomWithReplies, fetched: last.id))
         XCTAssertEqual(latest.id, last.id)
-        await store.viewedLatest(channel: roomWithReplies, through: latest.createdAt)
+        await store.viewedLatest(channel: roomWithReplies, through: latest.createdAt, visit: InboxReadVisit())
         XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions }, ["view"])
         XCTAssertEqual(store.unread(in: roomWithReplies), 0)
         XCTAssertTrue(store.skimChannels.isEmpty)
@@ -356,10 +607,11 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(store.items.map(\.id), ["following", "direct"])
 
         let item = try XCTUnwrap(store.items.first)
+        let visit = InboxReadVisit()
         await store.keepUnread(item)
         XCTAssertTrue(store.snapshot.keptUnread?.contains(item.id) == true)
         await store.markPast(item)
-        await store.viewedLatest(channel: item.channel, through: Date(timeIntervalSince1970: 9))
+        await store.viewedLatest(channel: item.channel, through: Date(timeIntervalSince1970: 9), visit: visit)
         XCTAssertEqual(store.totalUnread, 3)
         InboxTransport.state.withLock { $0[host, default: .init()].failFollowing = true }
         await load()
@@ -371,6 +623,7 @@ final class InboxStoreTests: XCTestCase {
         resumed.restore(try JSONDecoder().decode(InboxSnapshot.self, from: JSONEncoder().encode(store.snapshot)))
         XCTAssertEqual(resumed.totalUnread, 3)
         XCTAssertTrue(resumed.snapshot.keptUnread?.contains(item.id) == true)
+        XCTAssertFalse(resumed.holdsUnread(item.id, for: InboxReadVisit()), "A restored mark can be read on the first visit after relaunch")
         XCTAssertFalse(resumed.settings.directFirst)
 
         InboxTransport.state.withLock { $0[host, default: .init()].failFollowing = false }
@@ -403,9 +656,9 @@ final class InboxStoreTests: XCTestCase {
         await store.markAllRead()
         XCTAssertEqual(store.totalUnread, 0)
         XCTAssertEqual(store.memberships["following"]?.lastViewedAt, Date(timeIntervalSince1970: 12))
-        await store.viewedLatest(channel: skim, through: Date(timeIntervalSince1970: 9))
+        await store.viewedLatest(channel: skim, through: Date(timeIntervalSince1970: 9), visit: visit)
         XCTAssertTrue(store.skimChannels.isEmpty)
-        await store.viewedLatest(channel: skim, through: Date(timeIntervalSince1970: 9))
+        await store.viewedLatest(channel: skim, through: Date(timeIntervalSince1970: 9), visit: visit)
         let paths = InboxTransport.state.withLock { $0[host]?.actions ?? [] }
         XCTAssertEqual(paths, ["set_unread", "reminder", "reminder", "view", "view"])
         store.reset()
@@ -533,6 +786,8 @@ final class InboxTransport: URLProtocol {
         var viewedByPosting = false
         var followingGate: DispatchGroup?
         var skimViewedAt: Int?
+        var earlierActivityMarker = false
+        var unseenRoot = false
     }
     static let state = OSAllocatedUnfairLock(initialState: [String: State]())
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -544,7 +799,27 @@ final class InboxTransport: URLProtocol {
         let undoFixture = Self.state.withLock { $0[url.host!]?.hasUndoFixture == true }
         var status = 200
         var json: Any = ["status": "OK"]
-        if request.httpMethod == "POST", url.lastPathComponent != "ids" {
+        if request.httpMethod == "GET", url.path == "/api/v4/posts/discover/thread" {
+            let reply: [String: Any] = ["id": "discovered-reply", "channel_id": "c", "user_id": "peer",
+                                        "root_id": "discover", "create_at": 7000, "message": "The missing reply"]
+            json = ["order": ["discovered-reply"], "posts": ["discovered-reply": reply]]
+        } else if request.httpMethod == "GET", url.path == "/api/v4/channels/c/posts" {
+            json = ["order": [], "posts": [:]]
+        } else if request.httpMethod == "GET", url.path == "/api/v4/channels/skim/posts" {
+            var posts = ["orphanreply": ["id": "orphanreply", "channel_id": "skim", "user_id": "peer",
+                "root_id": "oldroot", "create_at": 5000, "message": "Update"] as [String: Any]]
+            if Self.state.withLock({ $0[url.host!]?.unseenRoot == true }) {
+                posts["other"] = ["id": "other", "channel_id": "skim", "user_id": "peer", "create_at": 5500, "message": "Another topic"]
+            }
+            json = ["order": Array(posts.keys), "posts": posts]
+        } else if request.httpMethod == "GET", url.path == "/api/v4/channels/c/members/self" {
+            var read = InboxStoreTests.membershipJSON("c", level: .mentions, mentions: 0)
+            let earlier = Self.state.withLock { $0[url.host!]?.earlierActivityMarker == true }
+            read["last_viewed_at"] = earlier ? 2000 : 9000
+            read["msg_count"] = earlier ? 12 : 14
+            read["msg_count_root"] = earlier ? 8 : 10
+            json = read
+        } else if request.httpMethod == "POST", url.lastPathComponent != "ids" {
             Self.state.withLock { $0[url.host!, default: .init()].actions.append(url.lastPathComponent) }
             if path.contains("set_unread") {
                 let fail = Self.state.withLock { states in

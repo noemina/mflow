@@ -268,9 +268,11 @@ private struct LinkPointer: ViewModifier {
 private struct LinkTracking: NSViewRepresentable {
     let regions: [MessageLinkRegion]
     @Environment(\.openURL) private var openURL
+    @Environment(\.transcriptHoverRegion) private var viewport
 
     func makeNSView(context: Context) -> MessageLinkTrackingView { MessageLinkTrackingView() }
     func updateNSView(_ view: MessageLinkTrackingView, context: Context) {
+        view.updateViewport(viewport, frame: viewport?.frameInWindow, containsPointer: viewport?.containsPointer ?? true)
         if view.regions != regions { view.regions = regions }
         view.activate = { openURL($0) }
     }
@@ -279,6 +281,23 @@ private struct LinkTracking: NSViewRepresentable {
 /// Own only the linked glyphs. A click activates the URL, while a drag is forwarded to the
 /// underlying selectable text. VoiceOver uses the link attributes in the original Text.
 final class MessageLinkTrackingView: NSView {
+    private weak var viewport: TranscriptHoverRegion?
+    private var viewportFrame: NSRect?
+    private var viewportContainsPointer = true
+    private var interactiveRect: NSRect { viewport?.visibleRect(in: self) ?? visibleRect }
+
+    func updateViewport(_ region: TranscriptHoverRegion?, frame: NSRect?, containsPointer: Bool) {
+        if viewport !== region || viewportFrame != frame {
+            viewport = region
+            viewportFrame = frame
+            window?.invalidateCursorRects(for: self)
+            updateTrackingAreas()
+        }
+        if viewportContainsPointer != containsPointer {
+            viewportContainsPointer = containsPointer
+            if containsPointer { updateHover() } else { hoveredURL = nil }
+        }
+    }
     var regions: [MessageLinkRegion] = [] {
         didSet {
             window?.invalidateCursorRects(for: self)
@@ -296,7 +315,7 @@ final class MessageLinkTrackingView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard !findingSelectionView, !isHidden else { return nil }
         let local = convert(point, from: superview)
-        return regions.contains { $0.rect.contains(local) } ? self : nil
+        return interactiveRect.contains(local) && regions.contains { $0.rect.contains(local) } ? self : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -323,7 +342,8 @@ final class MessageLinkTrackingView: NSView {
         guard let down = mouseDownEvent else { return }
         let start = convert(down.locationInWindow, from: nil)
         let end = convert(event.locationInWindow, from: nil)
-        if let url = regions.first(where: { $0.rect.contains(start) })?.url,
+        if interactiveRect.contains(start), interactiveRect.contains(end),
+           let url = regions.first(where: { $0.rect.contains(start) })?.url,
            regions.contains(where: { $0.url == url && $0.rect.contains(end) }) { activate?(url) }
     }
 
@@ -331,26 +351,32 @@ final class MessageLinkTrackingView: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
+        let visible = interactiveRect
         for region in regions {
-            let rect = visibleRect.intersection(region.rect)
+            let rect = visible.intersection(region.rect)
             if !rect.isEmpty { addCursorRect(rect, cursor: .pointingHand) }
         }
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let area { removeTrackingArea(area) }
-        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .mouseMoved, .cursorUpdate],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        self.area = area
+        let rect = interactiveRect
+        if area?.rect != rect {
+            if let area { removeTrackingArea(area); self.area = nil }
+            if !rect.isEmpty {
+                let area = NSTrackingArea(rect: rect, options: [.activeAlways, .mouseEnteredAndExited, .mouseMoved, .cursorUpdate],
+                                          owner: self, userInfo: nil)
+                addTrackingArea(area)
+                self.area = area
+            }
+        }
         updateHover()
     }
 
     private func updateHover(at location: NSPoint? = nil) {
         guard let window, !isHiddenOrHasHiddenAncestor else { hoveredURL = nil; return }
         let point = convert(location ?? window.mouseLocationOutsideOfEventStream, from: nil)
-        hoveredURL = visibleRect.contains(point) ? regions.first { $0.rect.contains(point) }?.url : nil
+        hoveredURL = interactiveRect.contains(point) ? regions.first { $0.rect.contains(point) }?.url : nil
     }
 
     override func mouseMoved(with event: NSEvent) { updateHover(at: event.locationInWindow) }

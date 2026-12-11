@@ -8,6 +8,8 @@ struct ChannelThread: View {
     var close: (() -> Void)? = nil
     var embedded = false
     var targetReplyID: String?
+    var openingUnreadReplyIDs: Set<String> = []
+    var revealRequestID: UUID?
     @Environment(\.controlActiveState) private var windowState
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isEnabled) private var enabled
@@ -22,7 +24,10 @@ struct ChannelThread: View {
     @State private var positioned = false
     @State private var scrollPosition = ScrollPosition(idType: String.self)
     @State private var checkedMembership = false
-    @State private var openingReadBoundary: Date?
+    @State private var openingUnread: ChannelUnreadRequest?
+    @State private var readVisit = InboxReadVisit()
+    @State private var openingReadPosition: Date?
+    @State private var identifiedUnreadReplies: Set<String> = []
     @State private var followTeam: String?
     @State private var followError: String?
     @State private var updatingFollow = false
@@ -49,8 +54,13 @@ struct ChannelThread: View {
     private var content: some View {
         let transcript = posts
         let queued = store.queuedPosts(in: channel.id, rootID: rootID, excluding: transcript)
-        let boundary = checkedMembership ? openingReadBoundary : store.inbox.threadReadDate(rootID, in: channel.id)
-        let firstUnreadID = UnreadMessagesDivider.firstUnread(in: posts, after: boundary, excluding: rootID)?.id
+        let unreadIDs = identifiedUnreadReplies.union(openingUnreadReplyIDs)
+        func isUnread(_ post: MMPost) -> Bool {
+            unreadIDs.contains(post.id) && post.rootID == rootID && post.userID != store.user?.id
+        }
+        let firstUnreadID = unreadIDs.isEmpty ? nil : transcript.first(where: isUnread)?.id
+        let savedPosition = checkedMembership ? openingReadPosition : store.inbox.threadReadDate(rootID, in: channel.id)
+        let openingAnchor = firstUnreadID ?? UnreadMessagesDivider.firstUnread(in: transcript, after: savedPosition, excluding: rootID)?.id
         let readyToPosition = checkedMembership && (loadedLatest || store.isOffline || (!loading && errorText != nil))
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -59,19 +69,22 @@ struct ChannelThread: View {
                     Text(verbatim: (channel.isDM ? "" : "# ") + channel.workspaceTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Button(isFollowing ? "Stop following this thread" : "Follow this thread", systemImage: isFollowing ? "bell.fill" : "bell") {
-                    Task { await toggleFollow() }
+                HStack(spacing: 2) {
+                    Button(isFollowing ? "Stop following this thread" : "Follow this thread", systemImage: isFollowing ? "bell.fill" : "bell") {
+                        Task { await toggleFollow() }
+                    }
+                    .foregroundStyle(isFollowing ? Color.accentColor : .secondary)
+                    .disabled(updatingFollow || followTeam == nil || store.isOffline)
+                    .help(isFollowing ? "Following this thread. Click to stop." : "Follow this thread")
+                    if close != nil || embedded {
+                        OpenConversationWindowButton(route: .thread(channelID: channel.id, rootID: rootID), afterOpen: close)
+                    }
+                    if let close {
+                        Button("Close thread", systemImage: "xmark", action: close).help("Close thread")
+                    }
                 }
-                .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(isFollowing ? Color.accentColor : .secondary)
-                .disabled(updatingFollow || followTeam == nil || store.isOffline)
-                .help(isFollowing ? "Following this thread. Click to stop." : "Follow this thread")
-                if close != nil || embedded {
-                    OpenConversationWindowButton(route: .thread(channelID: channel.id, rootID: rootID), afterOpen: close)
-                        .labelStyle(.iconOnly).buttonStyle(.borderless)
-                }
-                if let close {
-                    Button("Close thread", systemImage: "xmark", action: close).labelStyle(.iconOnly).buttonStyle(.borderless)
-                }
+                .labelStyle(ConversationHoverIconLabelStyle())
+                .buttonStyle(.borderless)
             }.padding(.horizontal, 14).padding(.vertical, 10)
             Divider()
             if let followError {
@@ -88,9 +101,9 @@ struct ChannelThread: View {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(transcript.enumerated(), id: \.element.id) { index, post in
                                 VStack(alignment: .leading, spacing: 0) {
-                                    let unread = post.id == firstUnreadID
-                                    if unread { UnreadMessagesDivider() }
-                                    let grouped = !unread && index > 0 && post.groups(with: transcript[index - 1])
+                                    let startsUnread = post.id == firstUnreadID
+                                    if startsUnread { UnreadMessagesDivider() }
+                                    let grouped = !startsUnread && index > 0 && post.groups(with: transcript[index - 1])
                                     ChannelMessageRow(post: post, channel: channel, context: transcript, store: store, grouped: grouped)
                                     if post.id == rootID {
                                         HStack(spacing: 8) {
@@ -111,6 +124,7 @@ struct ChannelThread: View {
                                 }
                             }
                     }
+                    .transcriptHoverViewport()
                     .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .onChange(of: posts.first { $0.id == targetReplyID }?.id, initial: true) { _, id in
@@ -118,7 +132,12 @@ struct ChannelThread: View {
                         positioned = true
                         scrollPosition.scrollTo(id: id, anchor: .center)
                     }
-                    .onChange(of: firstUnreadID, initial: true) { _, id in
+                    .onChange(of: revealRequestID) { _, request in
+                        if request != nil, let targetReplyID {
+                            scrollPosition.scrollTo(id: targetReplyID, anchor: .center)
+                        }
+                    }
+                    .onChange(of: openingAnchor, initial: true) { _, id in
                         guard !readyToPosition, !positioned, targetReplyID == nil else { return }
                         if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
                         else { scrollPosition.scrollTo(edge: .bottom) }
@@ -126,7 +145,7 @@ struct ChannelThread: View {
                     .onChange(of: readyToPosition, initial: true) { _, ready in
                         guard ready, !positioned, !posts.isEmpty, !posts.contains(where: { $0.id == targetReplyID }) else { return }
                         positioned = true
-                        if let firstUnreadID { scrollPosition.scrollTo(id: firstUnreadID, anchor: .top) }
+                        if let openingAnchor { scrollPosition.scrollTo(id: openingAnchor, anchor: .top) }
                         else { scrollPosition.scrollTo(edge: .bottom) }
                     }
                     .onScrollPhaseChange { _, phase in if phase == .interacting { positioned = true } }
@@ -148,9 +167,15 @@ struct ChannelThread: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { composer }
             .modifier(TranscriptActions(store: store, refresh: refresh, report: { errorText = $0 }))
             .environment(\.messageTeamID, channel.teamID)
-            .onAppear { store.openedThread(rootID, in: channel.id) }
-            .onChange(of: store.inbox.threadReadDate(rootID, in: channel.id)) { _, date in
-                if store.inbox.snapshot.keptUnread?.contains("thread-" + rootID) == true { openingReadBoundary = date }
+            .conversationReadVisit($readVisit)
+            .onAppear {
+                if openingUnread == nil { openingUnread = unreadRequest() }
+                store.openedThread(rootID, in: channel.id)
+            }
+            .onChange(of: store.inbox.threadReadDate(rootID, in: channel.id)) { _, _ in
+                if store.inbox.snapshot.keptUnread?.contains("thread-" + rootID) == true {
+                    rememberUnread(in: posts, from: unreadRequest())
+                }
             }
             .onReceive(store.sentPosts) { post in
                 guard post.channelID == channel.id, post.rootID == rootID else { return }
@@ -161,8 +186,7 @@ struct ChannelThread: View {
                 guard let latest = visibleLatestReply else { return }
                 do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
                 guard visibleLatestReply?.id == latest.id else { return }
-                store.inbox.rememberThreadRead(rootID, in: channel.id, through: latest.createdAt)
-                if isFollowing { await store.inbox.viewedLatest(channel: channel, rootID: rootID, through: latest.createdAt) }
+                await store.inbox.viewedThread(rootID, in: channel, through: latest.createdAt, visit: readVisit)
             }
             .task(id: FollowRequest(root: rootID, user: store.user?.id, inboxUser: store.inbox.snapshot.userID,
                                     offline: store.isOffline, revision: store.threadFollowRevision)) {
@@ -178,7 +202,7 @@ struct ChannelThread: View {
             .padding(.horizontal, 10).padding(.bottom, 10).padding(.top, 6)
     }
     private var visibleLatestReply: MMPost? {
-        guard positioned, readingInForeground, bottomVisible,
+        guard positioned, checkedMembership, readingInForeground, bottomVisible, !holdingUnread,
               loadedLatest, !store.isOffline, errorText == nil else { return nil }
         return posts.last
     }
@@ -192,6 +216,16 @@ struct ChannelThread: View {
     }
 
     private var isFollowing: Bool { store.inbox.isFollowing(thread: rootID) }
+    private var holdingUnread: Bool {
+        store.inbox.holdsUnread(isFollowing ? "thread-" + rootID : channel.id, for: readVisit)
+    }
+
+    private func unreadRequest() -> ChannelUnreadRequest? {
+        let inbox = store.inbox
+        guard inbox.unread(in: channel) > 0 || inbox.mentions(in: channel) > 0 ||
+                (inbox.snapshot.threads[rootID]?.unreadReplies ?? 0) > 0 else { return nil }
+        return ChannelUnreadRequest(store: store, channel: channel)
+    }
 
     private func verifyFollow() async {
         followTeam = nil
@@ -199,7 +233,8 @@ struct ChannelThread: View {
         do { followTeam = try await store.refreshThreadMembership(rootID, in: channel) }
         catch { if !Task.isCancelled { followError = error.localizedDescription } }
         if !Task.isCancelled, !checkedMembership {
-            openingReadBoundary = store.inbox.threadReadDate(rootID, in: channel.id)
+            openingReadPosition = store.inbox.threadReadDate(rootID, in: channel.id)
+            rememberUnread(in: posts, from: unreadRequest())
             checkedMembership = true
         }
     }
@@ -209,6 +244,7 @@ struct ChannelThread: View {
             let cached = await store.cachedThread(rootID, in: channel.id)
             guard !Task.isCancelled, store.client === client else { return }
             posts = posts.isEmpty ? cached : store.merged(cached, posts)
+            rememberUnread(in: posts, from: openingUnread)
         }
         do {
             let known = Set(posts.map(\.id))
@@ -217,6 +253,10 @@ struct ChannelThread: View {
             guard store.client === client else { return }
             let concurrent = posts.filter { !known.contains($0.id) }
             let refreshed = store.merged(concurrent, fetched.filter { $0.channelID == channel.id })
+            if !loadedLatest {
+                rememberUnread(in: refreshed, from: openingUnread)
+                if checkedMembership { rememberUnread(in: refreshed, from: unreadRequest()) }
+            }
             let changed = refreshed != posts
             if changed { display(refreshed) }
             loadedLatest = true
@@ -229,21 +269,23 @@ struct ChannelThread: View {
         } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
         if !Task.isCancelled { loading = false }
     }
+    private func rememberUnread(in transcript: [MMPost], from request: ChannelUnreadRequest?) {
+        guard let request, request.snapshot.userID == store.user?.id, !transcript.isEmpty else { return }
+        let activity = UnreadActivityRows(request: request, posts: transcript).threads.first { $0.id == rootID }
+        if let activity { identifiedUnreadReplies.formUnion(activity.unreadReplyIDs) }
+    }
+
     private func display(_ refreshed: [MMPost]) {
-        if positioned, let prior = posts.last, let latest = refreshed.last,
+        if loadedLatest, positioned, let prior = posts.last, let latest = refreshed.last,
            (prior.createdAt, prior.id) < (latest.createdAt, latest.id) {
             if nearBottom || bottomVisible {
                 scrollToReplyID = latest.id
             }
             else { showNewReplies = true }
-            let kept = store.inbox.snapshot.keptUnread ?? []
-            if !kept.contains("thread-" + rootID), isFollowing || !kept.contains(channel.id) {
-                if (nearBottom || bottomVisible) && readingInForeground {
-                    openingReadBoundary = latest.createdAt
-                } else {
-                    let viewed = store.inbox.snapshot.threads[rootID]?.lastViewedAt
-                        ?? store.inbox.threadReadDate(rootID, in: channel.id) ?? prior.createdAt
-                    openingReadBoundary = max(openingReadBoundary ?? .distantPast, viewed)
+            if holdingUnread || !readingInForeground || !(nearBottom || bottomVisible) {
+                for reply in refreshed.reversed() {
+                    guard (reply.createdAt, reply.id) > (prior.createdAt, prior.id) else { break }
+                    if reply.rootID == rootID, reply.userID != store.user?.id { identifiedUnreadReplies.insert(reply.id) }
                 }
             }
         }
@@ -276,5 +318,49 @@ struct ChannelThread: View {
             guard store.client === client else { return }
             await store.inbox.refresh(client: client, user: me, channels: store.channels)
         } catch { if store.client === client { followError = error.localizedDescription } }
+    }
+}
+
+extension View {
+    func conversationReadVisit(_ visit: Binding<InboxReadVisit>) -> some View {
+        background { ReadVisitObserver(onReturn: { visit.wrappedValue = InboxReadVisit() }).frame(width: 0, height: 0) }
+    }
+}
+
+/// Key status can move to a completion popover or a sheet without leaving the
+/// conversation. Only another main window, or leaving the app, begins a new visit.
+private struct ReadVisitObserver: NSViewRepresentable {
+    let onReturn: () -> Void
+
+    func makeNSView(context: Context) -> ObserverView { ObserverView() }
+    func updateNSView(_ view: ObserverView, context: Context) { view.onReturn = onReturn }
+
+    final class ObserverView: NSView {
+        var onReturn: (() -> Void)?
+        private var away = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            guard let window else { return }
+            away = !NSApp.isActive || (NSApp.mainWindow != nil && NSApp.mainWindow !== window)
+            center.addObserver(self, selector: #selector(mainWindowChanged), name: NSWindow.didBecomeMainNotification, object: nil)
+            center.addObserver(self, selector: #selector(leftApp), name: NSApplication.didResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(returnedToApp), name: NSApplication.didBecomeActiveNotification, object: nil)
+        }
+
+        @objc private func mainWindowChanged(_ note: Notification) {
+            guard let main = note.object as? NSWindow, main.sheetParent == nil, main.parent == nil, !(main is NSPanel) else { return }
+            if main !== window { away = true }
+            else if NSApp.isActive { resume() }
+        }
+        @objc private func leftApp() { away = true }
+        @objc private func returnedToApp() { if window?.isMainWindow == true { resume() } }
+        private func resume() {
+            guard away else { return }
+            away = false
+            onReturn?()
+        }
     }
 }

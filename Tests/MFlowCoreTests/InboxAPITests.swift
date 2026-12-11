@@ -38,6 +38,19 @@ final class InboxAPITests: XCTestCase {
         try await client.updateFollowLevel(FollowLevel.quiet.applying(to: [:]), in: "channel", userID: "user")
     }
 
+    func testChannelActivityFindsUnfollowedRepliesAcrossPagesUsingTheCapturedCursor() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxAPIFixture.self]
+        let client = try MattermostClient(server: URL(string: "https://activity.invalid")!, token: "fixture", configuration: config)
+        let boundary = Date(timeIntervalSince1970: 2)
+        let captured = try await client.unreadPosts(userID: "user", channelID: "channel", since: boundary,
+                                                    collapsed: false, fromLatestPage: true)
+        let current = try await client.unreadPosts(userID: "user", channelID: "channel", since: boundary, collapsed: false)
+        XCTAssertEqual(captured.map(\.id), (3...107).map { "p\($0)" })
+        XCTAssertEqual(current, captured)
+        XCTAssertEqual(captured.filter { !$0.rootID.isEmpty }.map(\.id), ["p4", "p106"])
+    }
+
     func testScopedFollowLookupAndUnreadDirectoryFilters() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [InboxAPIFixture.self]
@@ -67,6 +80,27 @@ private final class InboxAPIFixture: URLProtocol {
         var json: Any = ["status": "OK"]
         var status = 200
         switch url.path {
+        case "/api/v4/users/user/channels/channel/posts/unread" where url.host == "activity.invalid":
+            // Full initial page with an older server's empty cursor fields.
+            json = activityPage(2...101)
+        case "/api/v4/channels/channel/posts" where url.host == "activity.invalid":
+            XCTAssertEqual(query["collapsedThreads"], "false")
+            XCTAssertEqual(query["skipFetchThreads"], "true")
+            switch (query["before"], query["after"]) {
+            case (nil, nil):
+                json = activityPage(8...107)
+            case ("p8", nil):
+                json = activityPage(1...8)
+            case (nil, "p101"):
+                var partial = activityPage(101...104)
+                partial["has_next"] = true
+                json = partial
+            case (nil, "p104"):
+                json = activityPage(104...107)
+            default:
+                XCTFail("Unexpected activity page \(query)")
+                json = page([])
+            }
         case "/api/v4/users/user/teams/team/threads":
             XCTAssertEqual(query["threadsOnly"], "true")
             XCTAssertEqual(query["unread"], "true")
@@ -123,5 +157,8 @@ private final class InboxAPIFixture: URLProtocol {
     private func page(_ posts: [[String: Any]], next: String = "") -> [String: Any] {
         let ids = posts.map { $0["id"] as! String }
         return ["order": Array(ids.reversed()), "posts": Dictionary(uniqueKeysWithValues: zip(ids, posts)), "next_post_id": next]
+    }
+    private func activityPage(_ numbers: ClosedRange<Int>) -> [String: Any] {
+        page(numbers.map { post("p\($0)", time: $0, root: [4, 106].contains($0) ? "old-thread" : "") })
     }
 }

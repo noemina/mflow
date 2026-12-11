@@ -7,6 +7,74 @@ import XCTest
 
 @MainActor
 final class ChannelReadReceiptTests: XCTestCase {
+    func testMarkingAnOpenChannelUnreadSurvivesDepartureAndClearsOnReturn() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        ReadReceiptTransport.states.withLock { $0[host] = .init(reviewRead: false) }
+        defer { ReadReceiptTransport.states.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReadReceiptTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let user = try decoder.decode(MMUser.self, from: Data(#"{"id":"me","username":"sam"}"#.utf8))
+        let channels = try decoder.decode([MMChannel].self, from: Data(#"""
+            [{"id":"science","team_id":"lab","name":"science","display_name":"Science","type":"O","last_post_at":1000,"total_msg_count":1},
+             {"id":"review","team_id":"lab","name":"review","display_name":"Review","type":"O","last_post_at":1000,"total_msg_count":1}]
+            """#.utf8))
+        let science = channels[0], review = channels[1]
+        let store = ChatStore()
+        store.apply(WorkspaceSnapshot(user: user, channels: channels), client: client)
+        await store.inbox.refresh(client: client, user: user, channels: channels)
+        store.navigate(.channel(science.id))
+        await store.reloadPosts()
+        let workspace = ConversationView(store: store)
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.controlActiveState, .key)
+            .environment(\.scenePhase, .active)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: workspace))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 1000, height: 540))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func wait(_ message: String, line: UInt = #line, until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(condition(), message, line: line)
+        }
+        func channelReceipts() -> [String] { ReadReceiptTransport.states.withLock { $0[host]?.channelReceipts ?? [] } }
+        func transcriptContains(_ text: String, in view: NSView) -> Bool {
+            guard !view.isHidden else { return false }
+            let value = view.accessibilityValue()
+            if value as? String == text || (value as? NSAttributedString)?.string == text { return true }
+            return view.subviews.contains { transcriptContains(text, in: $0) }
+        }
+        let content = try XCTUnwrap(window.contentView)
+        try await wait("Science is on screen before choosing Mark Unread from Here") {
+            store.hasLoadedTimeline && transcriptContains("Post 1", in: content)
+        }
+        let post = try XCTUnwrap(store.posts.last)
+        try await store.inbox.markUnread(in: science, from: post)
+        XCTAssertGreaterThan(store.inbox.unread(in: science), 0)
+        store.navigate(.channel(review.id))
+        await store.reloadPosts()
+        try await wait("Viewing Review sends its own read receipt") { channelReceipts().contains(review.id) }
+
+        // The membership endpoint still reports Science as caught up. An ordinary
+        // background refresh cannot consume the mark while the reader is in Review.
+        await store.inbox.refresh(client: client, user: user, channels: channels)
+        XCTAssertEqual(store.inbox.memberships[science.id]?.unread(in: science, collapsed: false), 0)
+        XCTAssertGreaterThan(store.inbox.unread(in: science), 0)
+        XCTAssertEqual(channelReceipts(), [review.id])
+
+        store.navigate(.channel(science.id))
+        await store.reloadPosts()
+        try await wait("Returning to Science clears its mark and sends a single read receipt") {
+            channelReceipts() == [review.id, science.id] && store.inbox.unread(in: science) == 0
+        }
+        XCTAssertFalse(store.inbox.snapshot.keptUnread?.contains(science.id) == true)
+    }
+
     func testIncomingPostsAreReadOnlyWhenFollowingTheActiveChannel() async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"
         defer { ReadReceiptTransport.states.withLock { $0[host] = nil } }
@@ -111,15 +179,28 @@ final class ChannelReadReceiptTests: XCTestCase {
         try await wait("Messages arriving while the app is inactive show a divider") { hasDivider(before: 4) }
         try await Task.sleep(for: .milliseconds(780))
         XCTAssertEqual(receipts(), [2, 3], "The inactive app must not send a receipt even if the window retained key appearance")
-        await store.inbox.keepUnread(InboxItem(channel: channel, kind: .following, posts: [held], root: nil, omittedCount: 0))
-        XCTAssertTrue(store.inbox.snapshot.keptUnread?.contains(channel.id) == true)
         activity.focus = .foreground
         try await wait("Original window regains keyboard focus") { activity.presented == .foreground }
+        await store.inbox.keepUnread(InboxItem(channel: channel, kind: .following, posts: [held], root: nil, omittedCount: 0))
+        XCTAssertTrue(store.inbox.snapshot.keptUnread?.contains(channel.id) == true)
         _ = try await deliver(5)
         try await wait("Explicitly kept unread messages keep their divider in front") { bodyY(5) != nil && hasDivider(before: 4) }
         try await Task.sleep(for: .milliseconds(780))
         XCTAssertEqual(receipts(), [2, 3])
         XCTAssertTrue(store.inbox.snapshot.keptUnread?.contains(channel.id) == true)
+
+        activity.focus = .inactiveApp
+        try await wait("The original view is inactive") { activity.presented == .inactiveApp }
+        window.contentViewController = NSHostingController(rootView: ReceiptTestWindow(store: store, channel: channel, activity: activity))
+        window.setContentSize(.init(width: 640, height: 540))
+        try await wait("Reopened transcript displays the latest post") { bodyY(5) != nil }
+        try await Task.sleep(for: .milliseconds(780))
+        XCTAssertEqual(receipts(), [2, 3], "Opening a background view must preserve the manual mark")
+        activity.focus = .foreground
+        try await wait("Viewing the marked conversation on a new visit clears its unread state") {
+            receipts() == [2, 3, 5] && store.inbox.memberships[channel.id]?.lastViewedAt == Date(timeIntervalSince1970: 5) &&
+                store.inbox.snapshot.keptUnread?.contains(channel.id) != true && store.inbox.unread(in: channel) == 0
+        }
     }
 }
 
@@ -146,7 +227,12 @@ private struct ReceiptTestWindow: View {
 }
 
 private final class ReadReceiptTransport: URLProtocol {
-    struct State { var latest = 1; var receipts: [Int] = [] }
+    struct State {
+        var latest = 1
+        var receipts: [Int] = []
+        var reviewRead: Bool? = nil
+        var channelReceipts: [String] = []
+    }
     static let states = OSAllocatedUnfairLock(initialState: [String: State]())
     static func post(_ number: Int) -> [String: Any] {
         ["id": "post\(number)", "user_id": number.isMultiple(of: 2) ? "peer" : "other", "channel_id": "science", "create_at": max(500, number * 1000), "message": "Post \(number)"]
@@ -160,17 +246,29 @@ private final class ReadReceiptTransport: URLProtocol {
         let json: Any
         switch url.path {
         case "/api/v4/users/me/channel_members":
-            let viewed = Self.states.withLock { $0[host]?.receipts.last ?? 1 }
-            json = [["channel_id": "science", "last_viewed_at": viewed * 1000, "msg_count": viewed, "mention_count": 0, "notify_props": ["desktop": "all"]]]
+            let state = Self.states.withLock { $0[host] }
+            let viewed = state?.receipts.last ?? 1
+            var members: [[String: Any]] = [["channel_id": "science", "last_viewed_at": viewed * 1000, "msg_count": viewed,
+                                             "mention_count": 0, "notify_props": ["desktop": "all"]]]
+            if let read = state?.reviewRead {
+                members.append(["channel_id": "review", "last_viewed_at": read ? 1000 : 0, "msg_count": read ? 1 : 0,
+                                "mention_count": 0, "notify_props": ["desktop": "mention"]])
+            }
+            json = members
         case "/api/v4/users/me/preferences": json = []
         case "/api/v4/users/me/teams/lab/threads": json = ["threads": []]
-        case "/api/v4/channels/science/stats": json = ["member_count": 2]
+        case "/api/v4/channels/science/stats", "/api/v4/channels/review/stats": json = ["member_count": 2]
+        case "/api/v4/channels/review/posts", "/api/v4/users/me/channels/review/posts/unread":
+            json = ["order": ["review1"], "posts": ["review1": ["id": "review1", "user_id": "peer", "channel_id": "review",
+                                                                  "create_at": 1000, "message": "Review this result"]]]
         case "/api/v4/channels/science/posts":
-            json = ["order": ["post0", "post1"], "posts": ["post0": Self.post(0), "post1": Self.post(1)]]
+            let latest = Self.states.withLock { $0[host]?.latest ?? 1 }
+            let ids = (0...latest).map { "post\($0)" }
+            json = ["order": Array(ids.reversed()), "posts": Dictionary(uniqueKeysWithValues: zip(ids, (0...latest).map(Self.post)))]
         case "/api/v4/users/ids": json = [["id": "peer", "username": "martha"], ["id": "other", "username": "nina"]]
         case "/api/v4/users/me/channels/science/posts/unread":
             json = ["order": ["post3"], "posts": ["post3": Self.post(3)]]
-        case "/api/v4/users/me/posts/post4/set_unread": json = ["status": "OK"]
+        case "/api/v4/users/me/posts/post1/set_unread", "/api/v4/users/me/posts/post4/set_unread": json = ["status": "OK"]
         case "/api/v4/channels/members/me/view":
             guard let stream = request.httpBody.map(InputStream.init(data:)) ?? request.httpBodyStream else {
                 XCTFail("Missing view-channel request body"); return
@@ -178,13 +276,21 @@ private final class ReadReceiptTransport: URLProtocol {
             stream.open()
             defer { stream.close() }
             let body = try? JSONSerialization.jsonObject(with: stream) as? [String: Any]
-            XCTAssertEqual(body?["channel_id"] as? String, "science")
+            guard let channelID = body?["channel_id"] as? String, ["science", "review"].contains(channelID) else {
+                XCTFail("Unknown channel in view request"); return
+            }
+            XCTAssertNil(body?["prev_channel_id"], "Leaving a channel must not include it in the next channel's receipt")
             let latest = Self.states.withLock {
+                $0[host, default: .init()].channelReceipts.append(channelID)
+                if channelID == "review" {
+                    $0[host]?.reviewRead = true
+                    return 1
+                }
                 let latest = $0[host, default: .init()].latest
                 $0[host, default: .init()].receipts.append(latest)
                 return latest
             }
-            json = ["last_viewed_at_times": ["science": latest * 1000]]
+            json = ["last_viewed_at_times": [channelID: latest * 1000]]
         default: XCTFail("Unexpected request to " + url.path); json = [:]
         }
         let result = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!

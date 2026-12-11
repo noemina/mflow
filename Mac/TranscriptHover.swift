@@ -1,0 +1,117 @@
+import AppKit
+import SwiftUI
+
+/// A transcript has one exposed pointer region, independent of its message count.
+@MainActor @Observable
+final class TranscriptHoverRegion {
+    fileprivate(set) var containsPointer = false
+    fileprivate(set) var frameInWindow = NSRect.zero
+    @ObservationIgnored fileprivate weak var view: TranscriptViewportView?
+
+    func visibleRect(in target: NSView) -> NSRect {
+        guard let view, let window = view.window, window === target.window else { return .zero }
+        return target.visibleRect.intersection(target.convert(view.interactionRect, from: view))
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var transcriptHoverRegion: TranscriptHoverRegion? = nil
+}
+
+extension View {
+    func transcriptHoverViewport() -> some View { modifier(TranscriptViewport()) }
+    func onTranscriptHover(_ changed: @escaping (Bool) -> Void) -> some View {
+        modifier(TranscriptHover(changed: changed))
+    }
+}
+
+private struct TranscriptViewport: ViewModifier {
+    @State private var region = TranscriptHoverRegion()
+
+    func body(content: Content) -> some View {
+        content.environment(\.transcriptHoverRegion, region)
+            .background {
+                GeometryReader { _ in
+                    TranscriptViewportProbe(region: region)
+                }
+                .accessibilityHidden(true)
+            }
+    }
+}
+
+private struct TranscriptHover: ViewModifier {
+    @Environment(\.transcriptHoverRegion) private var region
+    @State private var inside = false
+    let changed: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content.onHover { inside = $0 }
+            .onChange(of: inside && (region?.containsPointer ?? true)) { _, active in changed(active) }
+            .onDisappear { if inside { inside = false; changed(false) } }
+    }
+}
+
+private struct TranscriptViewportProbe: NSViewRepresentable {
+    let region: TranscriptHoverRegion
+
+    func makeNSView(context: Context) -> TranscriptViewportView {
+        let view = TranscriptViewportView()
+        view.region = region
+        region.view = view
+        return view
+    }
+
+    func updateNSView(_ view: TranscriptViewportView, context: Context) {}
+}
+
+private final class TranscriptViewportView: WindowPointerRegionView {
+    weak var region: TranscriptHoverRegion?
+    private var pointerOnScreen: NSPoint?
+
+    var interactionRect: NSRect {
+        guard let window else { return .zero }
+        // The background is already laid out within SwiftUI's bar and composer insets.
+        // Full-size windows can extend that frame into AppKit's native toolbar.
+        let exposed = bounds.intersection(visibleRect).intersection(convert(window.contentLayoutRect, from: nil))
+        return exposed.isEmpty ? .zero : exposed
+    }
+
+    override func windowPointerMoved(to point: NSPoint?) {
+        pointerOnScreen = point.flatMap { window?.convertPoint(toScreen: $0) }
+        guard let region else { return }
+        let inside = point.map { interactionRect.contains(convert($0, from: nil)) } ?? false
+        if region.containsPointer != inside { region.containsPointer = inside }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateRegion()
+    }
+
+    override func layout() {
+        super.layout()
+        updateRegion()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        updateRegion()
+    }
+
+    private func updateRegion() {
+        let rect = interactionRect
+        // Layout can expose or cover a stationary pointer without generating a mouse event.
+        // Publish after the current SwiftUI layout pass.
+        guard region?.frameInWindow != convert(rect, to: nil) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let region, region.view === self else { return }
+            let rect = interactionRect
+            region.frameInWindow = convert(rect, to: nil)
+            if let window {
+                let point = pointerOnScreen.map(window.convertPoint(fromScreen:))
+                    ?? (window.isKeyWindow ? window.mouseLocationOutsideOfEventStream : nil)
+                region.containsPointer = point.map { rect.contains(convert($0, from: nil)) } ?? false
+            } else { region.containsPointer = false }
+        }
+    }
+}

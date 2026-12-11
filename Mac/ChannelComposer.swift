@@ -267,12 +267,19 @@ private struct ComposerEditor: NSViewRepresentable {
         var wantsFocus = false
         var needsFocus = false
         func focusWhenAttached() {
-            guard wantsFocus, needsFocus, window != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.wantsFocus, self.needsFocus, let window = self.window else { return }
-                self.needsFocus = false
-                window.makeFirstResponder(self)
+            guard wantsFocus, needsFocus, isEditable, let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window, self.wantsFocus, self.needsFocus, self.isEditable else { return }
+                if window.firstResponder === self || window.makeFirstResponder(self) {
+                    self.needsFocus = false
+                }
             }
+        }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            // Replacing a loading transcript can temporarily detach the focused editor.
+            // Only restore focus if the composer still owned it when removed.
+            if let window, newWindow !== window, window.firstResponder === self { needsFocus = wantsFocus }
+            super.viewWillMove(toWindow: newWindow)
         }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); focusWhenAttached() }
         var submit: (() -> Void)?
@@ -339,13 +346,13 @@ private struct ComposerEditor: NSViewRepresentable {
         if editor.wantsFocus != autofocus || changedMode {
             editor.wantsFocus = autofocus
             editor.needsFocus = autofocus
-            editor.focusWhenAttached()
         }
         editor.editLast = editLast
         editor.cancelEdit = editingPostID == nil ? nil : cancelEdit
         editor.submit = submit
         editor.pasteFiles = pasteFiles
         if editor.isEditable != context.environment.isEnabled { editor.isEditable = context.environment.isEnabled }
+        editor.focusWhenAttached()
         editor.setAccessibilityLabel(accessibleName)
         if editor.string != text {
             editor.string = text

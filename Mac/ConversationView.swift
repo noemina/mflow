@@ -6,7 +6,7 @@ enum JumpRoute: Codable, Hashable {
     case inbox, threads, files, drafts, saved
     case channel(String)
     case message(channelID: String, postID: String)
-    case thread(channelID: String, rootID: String)
+    case thread(channelID: String, rootID: String, replyID: String? = nil)
     case file(channelID: String, postID: String, fileID: String)
 
     static func thread(containing post: MMPost) -> Self {
@@ -143,6 +143,58 @@ struct MarkMessageUnreadButton: View {
     }
 }
 
+struct MarkConversationReadButton: View {
+    let store: ChatStore
+    let channel: MMChannel
+    var thread: MMFollowedThread?
+
+    var body: some View {
+        Button(thread == nil ? "Mark Conversation as Read" : "Mark Thread as Read", systemImage: "envelope.open") {
+            Task {
+                let result = await store.inbox.markRead(channel: channel, rootID: thread?.id,
+                                                        through: thread?.lastReplyAt ?? channel.lastPostAt)
+                if case .failure(let error) = result, !(error is CancellationError) { store.showError(error) }
+            }
+        }.disabled(store.isOffline)
+    }
+}
+
+/// The row uses the same activity for its weight, badges, tooltip, and VoiceOver value.
+struct SidebarChannelActivity: Equatable {
+    let messages: Int
+    let mentions: Int
+    let threadReplies: Int
+    let markedUnread: Bool
+    let showsMentionBadge: Bool
+    var emphasized: Bool { messages > 0 || threadReplies > 0 }
+    var hasActivity: Bool { emphasized || mentions > 0 }
+
+    init(unread: Int, mentions: Int, threadReplies: Int, markedUnread: Bool, level: FollowLevel, isDM: Bool) {
+        let muted = !isDM && level == .muted
+        let quiet = !isDM && level == .quiet
+        messages = max(markedUnread ? 1 : 0, muted || quiet ? 0 : unread)
+        self.mentions = muted ? 0 : mentions
+        self.threadReplies = muted || quiet ? 0 : threadReplies
+        self.markedUnread = markedUnread
+        showsMentionBadge = self.mentions > 0 && (messages == 0 || (!isDM && level != .everything))
+    }
+
+    @MainActor init(channel: MMChannel, inbox: InboxStore) {
+        self.init(unread: inbox.unread(in: channel), mentions: inbox.mentions(in: channel),
+                  threadReplies: inbox.unreadThreadReplies(in: channel), markedUnread: inbox.snapshot.keptUnread?.contains(channel.id) == true,
+                  level: inbox.level(for: channel), isDM: channel.isDM)
+    }
+
+    var description: Text? {
+        var parts = [Text]()
+        if messages > 0 { parts.append(Text("^[\(messages) unread message](inflect: true)")) }
+        if threadReplies > 0 { parts.append(Text("^[\(threadReplies) unread thread reply](inflect: true)")) }
+        if mentions > 0 { parts.append(Text("^[\(mentions) unread mention](inflect: true)")) }
+        guard let first = parts.first else { return nil }
+        return parts.dropFirst().reduce(first) { Text("\($0) · \($1)") }
+    }
+}
+
 struct ConversationView: View {
     let store: ChatStore
     @Environment(\.openWindow) private var openWindow
@@ -209,7 +261,8 @@ struct ConversationView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .modifier(ConversationToolbar(store: store, route: currentPlace.route, thread: $inspectedThread,
-                                      offersNewWindow: true, showFiles: { id in scopedFiles = id; store.navigate(.files) }))
+                                      offersNewWindow: true, showFiles: { id in scopedFiles = id; store.navigate(.files) },
+                                      open: { open($0, .current) }))
         .navigationHistory(at: currentPlace) { place in
             open(place.route, .current)
             scopedFiles = place.filesChannelID
@@ -400,17 +453,12 @@ struct ConversationView: View {
     private func visibleDirect(_ direct: [MMChannel]) -> [MMChannel] {
         if showAllDirect { return direct }
         return direct.enumerated().filter { index, channel in
-            index < 6 || store.inbox.unread(in: channel) > 0 || store.navigation == .channel(channel.id)
+            index < 6 || store.navigation == .channel(channel.id) || SidebarChannelActivity(channel: channel, inbox: store.inbox).hasActivity
         }.map(\.element)
     }
     /// Channels with nothing new, folded away unless one of them is open.
     private func isQuiet(_ channel: MMChannel) -> Bool {
-        if store.navigation == .channel(channel.id) { return false }
-        if store.inbox.snapshot.keptUnread?.contains(channel.id) == true { return false }
-        let level = store.inbox.level(for: channel)
-        if level == .muted { return true }
-        if store.inbox.mentions(in: channel) > 0 { return false }
-        return level == .quiet || store.inbox.unread(in: channel) == 0
+        store.navigation != .channel(channel.id) && !SidebarChannelActivity(channel: channel, inbox: store.inbox).hasActivity
     }
     private func disclosure(_ title: LocalizedStringKey, open: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -422,34 +470,55 @@ struct ConversationView: View {
         }.buttonStyle(.plain)
     }
     private func shortcut(_ title: String, _ symbol: String, _ route: WorkspaceDestination, _ count: Int = 0) -> some View {
-        HStack { Label(title, systemImage: symbol); Spacer(); if count > 0 { Text(count.formatted()).monospacedDigit().font(.caption.weight(.semibold)) } }
-            .sidebarRoute(route, current: store.navigation)
+        HStack {
+            Label(title, systemImage: symbol)
+            Spacer()
+            if count > 0 {
+                switch route {
+                case .threads: UnreadBadge(.reply, count: count)
+                case .inbox: UnreadBadge(.message, count: count)
+                default: Text(count.formatted()).monospacedDigit().font(.caption.weight(.semibold))
+                }
+            }
+        }.sidebarRoute(route, current: store.navigation)
     }
     private func channelRow(_ channel: MMChannel, teamBadge: WorkspaceTeam? = nil) -> some View {
-        let level = store.inbox.level(for: channel)
-        let unread = store.inbox.unread(in: channel)
-        let mentions = store.inbox.mentions(in: channel)
-        let counted = channel.isDM || level == .everything
-        let muted = !channel.isDM && level == .muted
-        let keptUnread = store.inbox.snapshot.keptUnread?.contains(channel.id) == true
+        let muted = !channel.isDM && store.inbox.level(for: channel) == .muted
+        let activity = SidebarChannelActivity(channel: channel, inbox: store.inbox)
+        let reason = activity.description
         return HStack(spacing: 7) {
             if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: store.user.flatMap { channel.directPartnerID(for: $0.id) }) }
             else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
-            Text(verbatim: channel.workspaceTitle).lineLimit(1).fontWeight(keptUnread || (unread > 0 && !muted && level != .quiet) ? .semibold : .regular)
+            Text(verbatim: channel.workspaceTitle).lineLimit(1).fontWeight(activity.emphasized ? .semibold : .regular)
             Spacer(minLength: 0)
-            if counted && unread > 0 { Text(unread.formatted()).font(.caption.weight(.semibold)).monospacedDigit() }
-            else if !muted && mentions > 0 { Text(mentions.formatted()).font(.caption2.bold()).foregroundStyle(.white).padding(.horizontal, 5).padding(.vertical, 2).background(.orange, in: Capsule()) }
-            else if keptUnread { Circle().fill(Color.accentColor).frame(width: 7, height: 7).accessibilityLabel("Marked unread") }
+            ChannelUnreadButton(store: store, channel: channel, reason: reason, open: { open($0, .current) }) {
+                HStack(spacing: 4) {
+                    if activity.showsMentionBadge {
+                        UnreadBadge(.mention, count: activity.mentions)
+                    } else if activity.messages > 0 {
+                        UnreadBadge(.message, count: activity.messages)
+                    }
+                    if activity.threadReplies > 0 {
+                        UnreadBadge(.reply, count: activity.threadReplies)
+                    }
+                }.fixedSize()
+                    .frame(minWidth: activity.hasActivity ? 20 : 0, minHeight: activity.hasActivity ? 18 : 0)
+                    .contentShape(Rectangle())
+            }
+            .frame(width: activity.hasActivity ? nil : 0)
+            .accessibilityHidden(!activity.hasActivity)
             if let teamBadge { TeamIcon(team: teamBadge, size: 19).help(Text(verbatim: teamBadge.name)) }
         }.opacity(muted ? 0.50 : 1)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(Text(verbatim: channel.workspaceTitle))
+            .accessibilityValue(reason ?? Text(verbatim: ""))
+            .help(reason ?? Text(verbatim: channel.workspaceTitle))
             .sidebarRoute(.channel(channel.id), current: store.navigation)
             .accessibilityHint(Text(verbatim: teamBadge?.name ?? ""))
             .contextMenu {
                 MarkMessageUnreadButton(store: store, channel: channel)
-                if unread > 0 {
-                    Button("Mark Conversation as Read", systemImage: "envelope.open") {
-                        Task { await store.inbox.markRead(channel: channel, through: channel.lastPostAt) }
-                    }.disabled(store.isOffline)
+                if store.inbox.unread(in: channel) > 0 {
+                    MarkConversationReadButton(store: store, channel: channel)
                 }
                 Divider()
                 OpenConversationWindowButton(route: .channel(channel.id))
@@ -524,10 +593,10 @@ struct ConversationView: View {
         case .saved: store.navigate(.saved)
         case let .channel(id): store.navigate(.channel(id))
         case let .message(channelID, postID): store.jump(channelID: channelID, postID: postID)
-        case let .thread(channelID, rootID):
+        case let .thread(channelID, rootID, replyID):
             guard store.channels.contains(where: { $0.id == channelID }) else { return }
             inspectedThread = rootID
-            store.jump(channelID: channelID, postID: rootID)
+            store.jump(channelID: channelID, postID: replyID ?? rootID)
         case let .file(channelID, postID, _):
             guard store.channels.contains(where: { $0.id == channelID }) else { return }
             fileToPreview = PendingRoute(route: route)
