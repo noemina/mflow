@@ -3,6 +3,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 install_dir := "/Applications"
 cli_dir := env("HOME") / ".local/bin"
 
+alias g := generate
+alias o := open
+
 generate:
     xcodegen generate
 
