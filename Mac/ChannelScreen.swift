@@ -131,9 +131,11 @@ struct ChannelScreen: View {
     }
 
     @ViewBuilder private var timeline: some View {
-        if posts.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
+        // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
+        let timelinePosts = posts
+        if timelinePosts.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
             ProgressView("Loading messages…").frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if posts.isEmpty {
+        } else if timelinePosts.isEmpty {
             ContentUnavailableView("No messages yet", systemImage: "bubble.left.and.bubble.right")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -149,8 +151,8 @@ struct ChannelScreen: View {
                                 }
                             }.buttonStyle(.borderless).frame(maxWidth: .infinity).padding(.vertical, 12)
                         }
-                        ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
-                            let prior = index > 0 ? posts[index - 1] : nil
+                        ForEach(Array(timelinePosts.enumerated()), id: \.element.id) { index, post in
+                            let prior = index > 0 ? timelinePosts[index - 1] : nil
                             let day = prior.map { !Calendar.current.isDate($0.createdAt, inSameDayAs: post.createdAt) } ?? true
                             let lastViewed = firstUnreadBoundary
                             let unread = lastViewed.map { boundary in
@@ -161,7 +163,7 @@ struct ChannelScreen: View {
                             VStack(alignment: .leading, spacing: 0) {
                                 if day { timelineDivider(post.createdAt.formatted(date: .complete, time: .omitted), color: .secondary) }
                                 if unread { timelineDivider("New since you were last here", color: .red) }
-                                ChannelMessageRow(post: post, channel: channel, context: posts, store: store, grouped: grouped,
+                                ChannelMessageRow(post: post, channel: channel, context: timelinePosts, store: store, grouped: grouped,
                                                   saved: savedIDs.contains(post.id), openThread: { showPins = false; thread.wrappedValue = post.rootID.isEmpty ? post.id : post.rootID },
                                                   react: { name, add in react(name, add: add, post: post) },
                                                   save: { toggleSave(post) }, pin: { togglePin(post) },
