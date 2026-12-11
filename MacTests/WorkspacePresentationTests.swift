@@ -183,8 +183,9 @@ final class WorkspacePresentationTests: XCTestCase {
                                                       windowNumber: otherThread.windowNumber, context: nil, characters: "\u{f703}",
                                                       charactersIgnoringModifiers: "\u{f703}", isARepeat: false, keyCode: 124))
         otherThread.sendEvent(openItem)
-        try await waitFor { scene.route == .channel("direct") }
-        XCTAssertEqual(scene.route, .channel("direct"), "Navigation inside the pop-out must update the scene value")
+        let firstDirectMessage = JumpRoute.message(channelID: "direct", postID: "directone")
+        try await waitFor { scene.route == firstDirectMessage }
+        XCTAssertEqual(scene.route, firstDirectMessage, "Navigation inside the pop-out must update the scene value")
         XCTAssertEqual(store.selectedID, "software")
         XCTAssertEqual(store.navigation, .channel("software"))
 
@@ -195,7 +196,7 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(composers(in: main).first?.string, "Private reply")
         XCTAssertEqual(composers(in: dm).first?.string, "Private reply")
         XCTAssertEqual(composers(in: thread).first?.string, "Continue on the first root")
-        XCTAssertEqual(scene.route, .channel("direct"))
+        XCTAssertEqual(scene.route, firstDirectMessage)
     }
 
     func testInlineMathMixedWithMarkdown() throws {

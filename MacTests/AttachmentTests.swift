@@ -148,6 +148,30 @@ final class AttachmentTests: XCTestCase {
     }
 
     @MainActor
+    func testPinnedPlotResolvesItsOriginalReplyOfflineAndHonorsRemoval() async throws {
+        let dir = try tempDirectory()
+        let store = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        store.configure(client: nil, accountID: "user")
+        let data = Data("""
+            {"id":"reply","channel_id":"channel","user_id":"peer","root_id":"root","message":"Latest fit","create_at":2,
+             "metadata":{"files":[{"id":"plot","name":"Fit.pdf","mime_type":"application/pdf","extension":"pdf","size":1000}]}}
+            """.utf8)
+        let reply = try JSONDecoder().decode(MMPost.self, from: data)
+        let file = try XCTUnwrap(reply.files.first)
+        store.ingest([reply])
+        let route = try await store.originalMessage(for: file)
+        XCTAssertEqual(route, .message(channelID: "channel", postID: "reply"))
+
+        store.removeAttachments(forPostID: reply.id)
+        do {
+            _ = try await store.originalMessage(for: file)
+            XCTFail("A removed post must no longer be reachable from its plot.")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "The original message is unavailable.")
+        }
+    }
+
+    @MainActor
     func testPreviewSelectionAndNavigationAreWindowScoped() {
         let store = AttachmentStore()
         let first = AttachmentWindowState()
@@ -202,22 +226,43 @@ final class AttachmentTests: XCTestCase {
         window.isReleasedWhenClosed = false
         let responder = AttachmentPanelResponder(store: store)
         window.contentView = responder
-        window.makeKeyAndOrderFront(nil)
         let panel = try XCTUnwrap(QLPreviewPanel.shared())
         let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+        var manualControl = false
         defer {
-            if locked { responder.endPreviewPanelControl(panel) }
+            if manualControl { responder.endPreviewPanelControl(panel) }
             panel.orderOut(nil); window.close()
         }
+        func waitFor(_ condition: () -> Bool) async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            return condition()
+        }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        var foreground = false
+        if !locked { foreground = try await waitFor { NSApp.isActive } }
+        if foreground {
+            window.makeKeyAndOrderFront(nil)
+            let sourceIsKey = try await waitFor { NSApp.keyWindow === window }
+            guard sourceIsKey else { return XCTFail("The test host could not focus the source window") }
+        }
         responder.present(AttachmentStore.PreviewRequest(file: files[1], files: files, window: window))
-        // WindowServer withholds the foreground responder chain on a locked CI desktop.
-        // Deliver its lifecycle callback explicitly there. An interactive desktop exercises normal acquisition.
-        if locked { responder.beginPreviewPanelControl(panel) }
-        else {
-            try await Task.sleep(for: .milliseconds(350))
-            XCTAssertTrue(panel.currentController as? AttachmentPanelResponder === responder)
+        if foreground {
+            let acquired = try await waitFor { panel.currentController as? AttachmentPanelResponder === responder }
+            XCTAssertTrue(acquired, "Quick Look did not acquire the focused window’s responder")
+        } else {
+            // WindowServer can withhold foreground even when the desktop is unlocked.
+            // Exercise the native panel data source and navigation via its normal lifecycle callback.
+            XCTAssertTrue(responder.acceptsPreviewPanelControl(panel))
+            if panel.currentController as? AttachmentPanelResponder !== responder {
+                manualControl = true
+                responder.beginPreviewPanelControl(panel)
+            }
         }
         XCTAssertTrue(panel.isVisible)
+        XCTAssertTrue(panel.dataSource === responder)
+        XCTAssertTrue(panel.delegate === responder)
         XCTAssertEqual(responder.numberOfPreviewItems(in: panel), 3)
         XCTAssertEqual(panel.currentPreviewItemIndex, 1)
         XCTAssertEqual(panel.currentPreviewItem?.previewItemURL?.lastPathComponent, "second.pdf")
@@ -230,8 +275,8 @@ final class AttachmentTests: XCTestCase {
                                                     windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53))
         XCTAssertTrue(responder.previewPanel(panel, handle: escape))
         if !locked {
-            try await Task.sleep(for: .milliseconds(350))
-            XCTAssertFalse(panel.isVisible)
+            let dismissed = try await waitFor { !panel.isVisible }
+            XCTAssertTrue(dismissed)
         }
     }
 }

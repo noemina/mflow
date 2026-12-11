@@ -264,7 +264,7 @@ struct WorkspaceSecondaryView: View {
     private var destination: some View {
         Group {
             switch currentRoute {
-            case .inbox: InboxView(store: store, openChannel: { navigate(.channel($0)) }, openThread: { navigate(.thread(containing: $0)) }, receivesExternalFocus: false)
+            case .inbox: InboxView(store: store, open: navigate, receivesExternalFocus: false)
             case .threads: InboxThreadsView(store: store, openThread: { navigate(.thread(containing: $0)) })
             case .files:
                 AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles,

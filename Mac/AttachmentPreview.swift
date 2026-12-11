@@ -8,6 +8,38 @@ extension EnvironmentValues {
     @Entry var attachmentSpaceOwner: UUID? = nil
 }
 
+struct PinnedPlot: View {
+    let image: CGImage
+    let name: String
+    let showOriginal: @MainActor () async throws -> Void
+    @State private var opening = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Image(image, scale: 1, label: Text(verbatim: name))
+                .resizable().scaledToFit()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            HStack {
+                if let failure {
+                    Text(verbatim: failure).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Show Original Message") {
+                    opening = true
+                    failure = nil
+                    Task {
+                        defer { opening = false }
+                        do { try await showOriginal() }
+                        catch { failure = error.localizedDescription }
+                    }
+                }.disabled(opening)
+            }.padding(.horizontal, 10).padding(.vertical, 6)
+        }
+    }
+}
+
 private struct AttachmentPresentation: ViewModifier {
     let store: AttachmentStore
     @State private var state = AttachmentWindowState()

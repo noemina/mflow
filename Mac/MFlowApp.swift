@@ -24,6 +24,9 @@ struct MFlowApp: App {
                     .keyboardShortcut("n", modifiers: [.command, .option])
                     .disabled(store.user == nil)
                 }
+                CommandGroup(after: .sidebar) {
+                    TeamReadMenu(store: store)
+                }
             }
         Settings { InboxSettingsView(store: store.inbox) }
     }
@@ -53,6 +56,30 @@ struct MFlowApp: App {
         }
         .defaultSize(width: 880, height: 690)
         .defaultLaunchBehavior(.suppressed)
+    }
+}
+
+extension WorkspaceTeam {
+    var markReadCommandTitle: String { "Mark \(name) as Read…" }
+}
+
+private struct TeamReadMenu: View {
+    let store: ChatStore
+
+    var body: some View {
+        let teams = store.workspaceTeams
+        Group {
+            if teams.count == 1, let team = teams.first {
+                Button(team.markReadCommandTitle) { store.requestTeamRead(team) }
+            } else {
+                Menu("Mark Team as Read") {
+                    ForEach(teams, id: \.id) { team in
+                        Button("\(team.name)…") { store.requestTeamRead(team) }
+                    }
+                }
+            }
+        }
+        .disabled(teams.isEmpty || store.isOffline || store.markingTeamRead)
     }
 }
 

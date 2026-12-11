@@ -161,7 +161,7 @@ struct ChannelScreen: View {
                             VStack(alignment: .leading, spacing: 0) {
                                 if day { timelineDivider(post.createdAt.formatted(date: .complete, time: .omitted), color: .secondary) }
                                 if unread { timelineDivider("New since you were last here", color: .red) }
-                                ChannelMessageRow(post: post, context: posts, store: store, grouped: grouped,
+                                ChannelMessageRow(post: post, channel: channel, context: posts, store: store, grouped: grouped,
                                                   saved: savedIDs.contains(post.id), openThread: { showPins = false; thread.wrappedValue = post.rootID.isEmpty ? post.id : post.rootID },
                                                   react: { name, add in react(name, add: add, post: post) },
                                                   save: { toggleSave(post) }, pin: { togglePin(post) },

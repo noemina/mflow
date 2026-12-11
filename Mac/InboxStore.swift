@@ -12,6 +12,8 @@ struct InboxItem: Identifiable, Codable, Hashable, Sendable {
     let posts: [MMPost]
     let root: MMPost?
     let omittedCount: Int
+    /// Earliest unread post before the Inbox's mention and author filters.
+    var firstUnreadPostID: String?
     var id: String { root.map { "thread-" + $0.id } ?? channel.id }
     var unreadCount: Int { posts.count }
     var title: String {
@@ -19,6 +21,11 @@ struct InboxItem: Identifiable, Codable, Hashable, Sendable {
         return channel.displayName.isEmpty ? channel.name : channel.displayName
     }
     var since: Date { posts.first?.createdAt ?? .distantFuture }
+    var openRoute: JumpRoute {
+        if let root { return .thread(containing: root) }
+        if let first = posts.first { return .message(channelID: channel.id, postID: first.id) }
+        return .channel(channel.id)
+    }
 }
 
 enum InboxFocusMode: String, Codable, CaseIterable, Sendable {
@@ -50,6 +57,22 @@ struct InboxSnapshot: Codable, Sendable {
 @MainActor
 @Observable
 final class InboxStore {
+    private struct ReadUndo {
+        let order: Int
+        let item: InboxItem
+        let member: MMMembership?
+        let thread: MMFollowedThread?
+        let wasKeptUnread: Bool
+    }
+    private var lastRead: ReadUndo?
+    @ObservationIgnored private var nextReadOrder = 0
+    @ObservationIgnored private var lastRecordedOrder = 0
+    var lastReadItem: InboxItem? { lastRead?.item }
+
+    func discardReadUndo(forTeamID teamID: String) {
+        guard let channel = lastRead?.item.channel, channel.teamID == teamID, !Self.isDirect(channel) else { return }
+        lastRead = nil
+    }
     private(set) var snapshot = InboxSnapshot()
     private(set) var errorMessage: String?
     private(set) var busy = false
@@ -121,6 +144,7 @@ final class InboxStore {
         me = nil; client = nil; channels = []; snapshot = InboxSnapshot()
         settings = InboxSettings(); keywords = ""; focusedItemID = nil
         mutations = []; replyIDs = [:]; errorMessage = nil; loadIssue = nil
+        lastRead = nil
         busy = false; refreshInProgress = false; refreshAgain = false
     }
     func dismissError() { errorMessage = nil }
@@ -136,6 +160,7 @@ final class InboxStore {
             refreshInProgress = false
             profileCheckedAt = .distantPast
             mutations.removeAll()
+            lastRead = nil
         }
         if me == nil {
             me = snapshot.authors[user.id] ?? user
@@ -301,14 +326,18 @@ final class InboxStore {
                             return (job, nil, error.localizedDescription)
                         }
                         guard let cached = old[job.id] else { return (job, nil, error.localizedDescription) }
-                        let fallback: InboxItem?
+                        var fallback: InboxItem?
+                        let sameBoundary: Bool
                         switch job {
                         case let .channel(c, m):
+                            sameBoundary = previous.memberships[c.id]?.lastViewedAt == m.lastViewedAt
                             fallback = Self.channelItem(channel: c, member: m, posts: cached.posts, user: user,
                                                         keys: keywords, followedThreadIDs: followed)
                         case let .thread(c, t):
+                            sameBoundary = previous.threads[t.id]?.lastViewedAt == t.lastViewedAt
                             fallback = Self.threadItem(channel: c, thread: t, posts: cached.posts, userID: user.id)
                         }
+                        if sameBoundary, let first = cached.firstUnreadPostID { fallback?.firstUnreadPostID = first }
                         return (job, fallback, error.localizedDescription)
                     }
                 }
@@ -350,14 +379,20 @@ final class InboxStore {
             kind != .mentions || match.matches(p.message)
         }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         guard !selected.isEmpty else { return nil }
-        return InboxItem(channel: channel, kind: kind, posts: selected, root: nil, omittedCount: unread.count - selected.count)
+        let first = posts.filter { $0.channelID == channel.id && $0.createdAt > member.lastViewedAt }
+            .min { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+        return InboxItem(channel: channel, kind: kind, posts: selected, root: nil,
+                         omittedCount: unread.count - selected.count, firstUnreadPostID: first?.id)
     }
 
     nonisolated static func threadItem(channel: MMChannel, thread: MMFollowedThread, posts: [MMPost], userID: String) -> InboxItem? {
         let replies = posts.filter { $0.channelID == channel.id && $0.rootID == thread.id && $0.userID != userID && $0.createdAt > thread.lastViewedAt }
             .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         guard !replies.isEmpty else { return nil }
-        return InboxItem(channel: channel, kind: .thread, posts: replies, root: thread.post, omittedCount: 0)
+        let first = posts.filter { $0.channelID == channel.id && $0.rootID == thread.id && $0.createdAt > thread.lastViewedAt }
+            .min { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+        return InboxItem(channel: channel, kind: .thread, posts: replies, root: thread.post, omittedCount: 0,
+                         firstUnreadPostID: first?.id)
     }
 
     func setLevel(_ level: FollowLevel, for channel: MMChannel) async {
@@ -388,9 +423,9 @@ final class InboxStore {
         } catch { if self.client === client { errorMessage = error.localizedDescription } }
     }
 
-    func markRead(_ item: InboxItem) async {
+    func markRead(_ item: InboxItem, allowUndo: Bool = true) async {
         guard let through = item.posts.last?.createdAt else { return }
-        await markRead(channel: item.channel, rootID: item.root?.id, through: through)
+        await markRead(channel: item.channel, rootID: item.root?.id, through: through, recordUndo: allowUndo)
     }
 
     func markPast(_ item: InboxItem) async {
@@ -410,10 +445,15 @@ final class InboxStore {
         await markRead(channel: channel, rootID: rootID, through: date)
     }
 
-    private func markRead(channel: MMChannel, rootID: String?, through date: Date) async {
+    private func markRead(channel: MMChannel, rootID: String?, through date: Date, recordUndo: Bool = false) async {
         let key = rootID.map { "thread-" + $0 } ?? channel.id
         guard let client, let me, mutations.insert(key).inserted else { return }
         defer { if self.client === client { mutations.remove(key) } }
+        nextReadOrder += 1
+        let undo = recordUndo ? snapshot.items.first(where: { $0.id == key }).map {
+            ReadUndo(order: nextReadOrder, item: $0, member: memberships[channel.id], thread: rootID.flatMap { snapshot.threads[$0] },
+                     wasKeptUnread: snapshot.keptUnread?.contains(key) == true)
+        } : nil
         do {
             var through = date
             if let rootID {
@@ -423,6 +463,12 @@ final class InboxStore {
                 through = try await client.viewChannel(channel.id, userID: me.id, collapsed: snapshot.collapsed) ?? date
             }
             guard self.client === client else { return }
+            if let undo, undo.order > lastRecordedOrder {
+                lastRecordedOrder = undo.order
+                lastRead = undo
+            } else if !recordUndo, lastRead?.item.id == key {
+                lastRead = nil
+            }
             snapshot.keptUnread?.remove(key)
             var remaining: [MMPost] = []
             if let index = snapshot.items.firstIndex(where: { $0.id == key }) {
@@ -449,21 +495,56 @@ final class InboxStore {
     }
 
     func keepUnread(_ item: InboxItem) async {
-        guard let client, let me, let first = item.posts.first, mutations.insert(item.id).inserted else { return }
+        guard let first = item.posts.first else { return }
+        _ = await markUnread(item, from: first.id)
+    }
+
+    func undoLastRead() async -> InboxItem? {
+        guard let undo = lastRead, let first = undo.item.firstUnreadPostID ?? undo.item.posts.first?.id else { return nil }
+        return await markUnread(undo.item, from: first, restoring: undo) ? undo.item : nil
+    }
+
+    private func markUnread(_ item: InboxItem, from postID: String, restoring undo: ReadUndo? = nil) async -> Bool {
+        guard let client, let me, mutations.insert(item.id).inserted else { return false }
         defer { if self.client === client { mutations.remove(item.id) } }
         do {
             if let root = item.root {
-                guard let team = snapshot.threadTeams[root.id] else { return }
-                try await client.markThreadUnread(root.id, teamID: team, userID: me.id, from: first.id)
+                guard let team = snapshot.threadTeams[root.id] else { return false }
+                try await client.markThreadUnread(root.id, teamID: team, userID: me.id, from: postID)
             } else {
-                try await client.markChannelUnread(from: first.id, userID: me.id, collapsed: snapshot.collapsed)
+                try await client.markChannelUnread(from: postID, userID: me.id, collapsed: snapshot.collapsed)
             }
-            guard self.client === client else { return }
-            snapshot.keptUnread = (snapshot.keptUnread ?? []).union([item.id])
+            guard self.client === client else { return false }
+            if let undo {
+                if lastRead?.order == undo.order { lastRead = nil }
+                if let index = snapshot.items.firstIndex(where: { $0.id == item.id }) {
+                    let current = snapshot.items[index]
+                    let posts = Dictionary((item.posts + current.posts).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                        .values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+                    snapshot.items[index] = InboxItem(channel: current.channel, kind: current.kind, posts: posts, root: current.root,
+                                                      omittedCount: item.omittedCount, firstUnreadPostID: postID)
+                } else { snapshot.items.append(item) }
+                if let thread = undo.thread {
+                    let restoredCount = snapshot.items.first { $0.id == item.id }?.unreadCount ?? thread.unreadReplies
+                    snapshot.threads[thread.id]?.lastViewedAt = thread.lastViewedAt
+                    snapshot.threads[thread.id]?.unreadReplies = restoredCount
+                } else if var member = undo.member {
+                    member.notifyProps = memberships[item.channel.id]?.notifyProps ?? member.notifyProps
+                    snapshot.memberships[item.channel.id] = member
+                }
+            }
+            if undo?.wasKeptUnread != false { snapshot.keptUnread = (snapshot.keptUnread ?? []).union([item.id]) }
             revision += 1
             refreshAgain = true
             onChange?()
-        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+            if undo != nil {
+                await refresh(client: client, user: me, channels: channels)
+            }
+            return self.client === client
+        } catch {
+            if self.client === client { errorMessage = error.localizedDescription }
+            return false
+        }
     }
 
     func remind(_ item: InboxItem) async {
@@ -492,7 +573,7 @@ final class InboxStore {
             else { return false }
             guard generation == account else { return false }
             replyIDs[item.id] = nil
-            if markRead && post.id != post.pendingPostID { await self.markRead(item) }
+            if markRead && post.id != post.pendingPostID { await self.markRead(item, allowUndo: false) }
             return true
         } catch { if generation == account { errorMessage = error.localizedDescription }; return false }
     }
@@ -501,7 +582,7 @@ final class InboxStore {
         let original = items
         for item in original {
             guard !Task.isCancelled, self.snapshot.items.contains(where: { $0.id == item.id }) else { continue }
-            await markRead(item)
+            await markRead(item, allowUndo: false)
         }
     }
 

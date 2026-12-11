@@ -3,7 +3,7 @@ import XCTest
 @testable import MFlowCore
 
 final class MattermostClientTests: XCTestCase {
-    private func client(token: String = "fixture") throws -> MattermostClient {
+    func client(token: String = "fixture") throws -> MattermostClient {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MattermostFixture.self]
         return try MattermostClient(
@@ -117,7 +117,10 @@ private final class MattermostFixture: URLProtocol {
             return (200, [alex, me])
         case ("GET", "/chat/api/v4/users/sam/teams"):
             if token == "Bearer limited" { return (503, ["message": "Teams unavailable"]) }
-            return (200, [["id": "team", "display_name": "CERN Operations"]])
+            return (200, [
+                ["id": "other", "display_name": "CERN Operations", "name": "different-team"],
+                ["id": "team", "display_name": "CERN Operations", "name": "ops"]
+            ])
         case ("GET", "/chat/api/v4/channels/direct/posts"):
             let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
             XCTAssertTrue(query.contains(.init(name: "per_page", value: "60")))

@@ -2,6 +2,7 @@ import AppKit
 import CoreSpotlight
 import MFlowCore
 import Observation
+import SwiftUI
 import UniformTypeIdentifiers
 
 struct AttachmentRecord: Codable, Hashable, Identifiable, Sendable {
@@ -409,24 +410,48 @@ final class AttachmentStore {
     }
 
     func pin(_ file: MMFile) {
-        Task {
+        let current = generation
+        Task { [self] in
             do {
                 let fileURL = try await url(for: file)
-                guard let cg = await AttachmentRenderer.shared.image(fileURL, pdf: file.isPDF, pixelWidth: 1800) else { return }
-                let image = NSImageView()
-                image.image = NSImage(cgImage: cg, size: .zero)
-                image.imageScaling = .scaleProportionallyUpOrDown
-                let size = NSSize(width: 430, height: min(600, max(130, 430 / Double(cg.width) * Double(cg.height))))
+                guard let cg = await AttachmentRenderer.shared.image(fileURL, pdf: file.isPDF, pixelWidth: 1800),
+                      current == generation, !revokedFiles.contains(file.id) else { return }
+                let size = NSSize(width: 430, height: min(600, max(130, 430 / Double(cg.width) * Double(cg.height))) + 36)
                 let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .utilityWindow],
                                     backing: .buffered, defer: false)
                 panel.isReleasedWhenClosed = false
                 panel.level = .floating
                 panel.identifier = NSUserInterfaceItemIdentifier(file.id)
-                panel.title = file.name; panel.contentView = image
+                panel.title = file.name
+                let plot = PinnedPlot(image: cg, name: file.name) { [weak self] in
+                    guard let self, self.generation == current else { throw CancellationError() }
+                    let route = try await self.originalMessage(for: file)
+                    WorkspaceIntegration.shared.reveal(route)
+                }
+                panel.contentView = NSHostingView(rootView: plot)
                 panel.center(); panel.orderFront(nil)
                 pinned.removeAll { !$0.isVisible }; pinned.append(panel)
-            } catch { message = error.localizedDescription }
+            } catch { if current == generation { message = error.localizedDescription } }
         }
+    }
+
+    func originalMessage(for file: MMFile) async throws -> JumpRoute {
+        let record = records[file.id]
+        let postID = record?.postID ?? file.postID ?? ""
+        guard !postID.isEmpty else {
+            throw TransferFailure("The original message is unavailable.")
+        }
+        var channelID = record?.channelID ?? file.channelID ?? ""
+        if channelID.isEmpty {
+            guard let client else { throw URLError(.notConnectedToInternet) }
+            let current = generation
+            channelID = try await client.singlePost(postID).channelID
+            guard current == generation else { throw CancellationError() }
+        }
+        guard !channelID.isEmpty, canRead(post: postID, channel: channelID), !revokedFiles.contains(file.id) else {
+            throw TransferFailure("The original message is unavailable.")
+        }
+        return .message(channelID: channelID, postID: postID)
     }
 
     var stagingKeys: [String] { staging.compactMap { $0.value.isEmpty ? nil : $0.key } }

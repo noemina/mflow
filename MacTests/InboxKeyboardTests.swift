@@ -1,10 +1,54 @@
 import AppKit
 import SwiftUI
 import XCTest
-import MFlowCore
+@testable import MFlowCore
 @testable import MFlow
 
 final class InboxKeyboardTests: XCTestCase {
+    @MainActor
+    private func press(_ text: String, _ code: UInt16, modifiers: NSEvent.ModifierFlags = [], in window: NSWindow) {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                     context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!
+        if !modifiers.contains(.command) || !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+    }
+
+    @MainActor
+    func testUndoKeyboardRestoresFocusAfterMarkRead() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let me = try decoder.decode(MMUser.self, from: Data(#"{"id":"keyboardtest","username":"sam"}"#.utf8))
+        let channels: [MMChannel] = try ["direct", "following"].map { id in
+            let values: [String: Any] = ["id": id, "name": id, "display_name": id, "team_id": "team",
+                                         "type": id == "direct" ? "D" : "O", "last_post_at": 9000, "total_msg_count": 14]
+            return try decoder.decode(MMChannel.self, from: JSONSerialization.data(withJSONObject: values))
+        }
+        let store = ChatStore()
+        await store.inbox.refresh(client: client, user: me, channels: channels)
+        XCTAssertNil(store.inbox.errorMessage)
+        XCTAssertEqual(store.inbox.items.map(\.id), ["direct", "following"])
+        var opened: JumpRoute?
+        let window = NSWindow(contentViewController: NSHostingController(rootView: InboxView(store: store, open: { opened = $0 })))
+        window.setContentSize(.init(width: 960, height: 720))
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        press("e", 14, in: window)
+        for _ in 0..<100 where store.inbox.lastReadItem == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(store.inbox.lastReadItem?.id, "direct")
+        press("z", 6, modifiers: .command, in: window)
+        for _ in 0..<100 where store.inbox.lastReadItem != nil || store.inbox.busy { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(store.inbox.lastReadItem)
+        press("\u{f703}", 124, in: window)
+        XCTAssertEqual(opened, .message(channelID: "direct", postID: "p6000"))
+    }
+
     @MainActor
     func testInboxReceivesTriageKeysAndHonorsTextEntry() async throws {
         _ = NSApplication.shared
@@ -25,8 +69,8 @@ final class InboxKeyboardTests: XCTestCase {
             sent = (text, channel)
             return MMPost(pendingID: "queued", channelID: channel, userID: "me", message: text, rootID: root, createdAt: .now)
         }
-        var opened: String?
-        let controller = NSHostingController(rootView: InboxView(store: store, openChannel: { opened = $0 }, openThread: { _ in }))
+        var opened: JumpRoute?
+        let controller = NSHostingController(rootView: InboxView(store: store, open: { opened = $0 }))
         let window = NSWindow(contentViewController: controller)
         window.setContentSize(.init(width: 920, height: 620))
         window.isReleasedWhenClosed = false
@@ -34,31 +78,27 @@ final class InboxKeyboardTests: XCTestCase {
         defer { window.close() }
         try await Task.sleep(for: .milliseconds(250))
         func press(_ text: String, _ code: UInt16, modifiers: NSEvent.ModifierFlags = [], in target: NSWindow? = nil) {
-            let recipient = target ?? window
-            let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
-                                 windowNumber: recipient.windowNumber, context: nil, characters: text,
-                                 charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!
-            if !modifiers.contains(.command) || !recipient.performKeyEquivalent(with: e) { recipient.sendEvent(e) }
+            self.press(text, code, modifiers: modifiers, in: target ?? window)
         }
         press("j", 38)
         try await Task.sleep(for: .milliseconds(90))
         press("\u{f703}", 124)
-        XCTAssertEqual(opened, "bravo", "Default focus should receive J without a preceding click")
-        var secondaryOpened: String?
+        XCTAssertEqual(opened, .message(channelID: "bravo", postID: "bravo"), "Default focus should receive J without a preceding click")
+        var secondaryOpened: JumpRoute?
         let second = NSWindow(contentViewController: NSHostingController(rootView: InboxView(
-            store: store, openChannel: { secondaryOpened = $0 }, openThread: { _ in }, receivesExternalFocus: false)))
+            store: store, open: { secondaryOpened = $0 }, receivesExternalFocus: false)))
         second.setContentSize(.init(width: 740, height: 520))
         second.isReleasedWhenClosed = false
         second.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(150))
         press("\u{f703}", 124, in: second)
-        XCTAssertEqual(secondaryOpened, "alpha", "The second Inbox starts with its own selection")
+        XCTAssertEqual(secondaryOpened, .message(channelID: "alpha", postID: "alpha"), "The second Inbox starts with its own selection")
         second.close()
         window.makeKeyAndOrderFront(nil)
         press("k", 40)
         try await Task.sleep(for: .milliseconds(60))
         press("\u{f703}", 124)
-        XCTAssertEqual(opened, "alpha")
+        XCTAssertEqual(opened, .message(channelID: "alpha", postID: "alpha"))
         press("r", 15)
         try await Task.sleep(for: .milliseconds(90))
         press("j", 38)
@@ -73,6 +113,6 @@ final class InboxKeyboardTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(60))
         press("\u{f703}", 124)
         try await Task.sleep(for: .milliseconds(60))
-        XCTAssertEqual(opened, "alpha")
+        XCTAssertEqual(opened, .message(channelID: "alpha", postID: "alpha"))
     }
 }

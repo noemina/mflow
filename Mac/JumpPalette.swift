@@ -44,15 +44,20 @@ struct JumpQuery: Equatable {
 }
 
 private enum JumpSection: String, CaseIterable { case conversations = "Conversations", files = "Files", messages = "Messages", commands = "Commands" }
+private enum JumpAction {
+    case open(JumpRoute)
+    case follow(MMChannel)
+    case markTeamRead(WorkspaceTeam)
+}
 private struct JumpHit: Identifiable {
     let id: String
     let section: JumpSection
     let title: String
     var detail = ""
     let icon: String
-    let route: JumpRoute
+    let action: JumpAction
     var file: MMFile?
-    var followChannel: MMChannel?
+    var enabled = true
 }
 
 struct JumpOverlay: View {
@@ -94,7 +99,7 @@ struct JumpPalette: View {
                     matches(ch.workspaceTitle + " " + ch.name) && (q.channel.map { $0.isEmpty || ch.name.localizedCaseInsensitiveContains($0) } ?? true)
                 }
                 list += channels.prefix(12).map { .init(id: "c" + $0.id, section: .conversations, title: $0.workspaceTitle,
-                                                        detail: $0.teamDisplayName ?? "", icon: $0.channelSymbol, route: .channel($0.id)) }
+                                                        detail: $0.teamDisplayName ?? "", icon: $0.channelSymbol, action: .open(.channel($0.id))) }
             }
             let fileMatches = store.attachments.records.values.filter { entry in
                 let f = entry.file
@@ -107,7 +112,7 @@ struct JumpPalette: View {
             list += fileMatches.prefix(12).map { entry in
                 .init(id: "f" + entry.id, section: .files, title: entry.file.name,
                       detail: store.channels.first(where: { $0.id == entry.channelID })?.workspaceTitle ?? "",
-                      icon: entry.file.isImage ? "photo" : "doc", route: .file(channelID: entry.channelID, postID: entry.postID, fileID: entry.id), file: entry.file)
+                      icon: entry.file.isImage ? "photo" : "doc", action: .open(.file(channelID: entry.channelID, postID: entry.postID, fileID: entry.id)), file: entry.file)
             }
             let local = q.serverTerms.isEmpty && q.fileKind == nil ? [] : store.channels.flatMap { store.cachedPosts(in: $0.id) }
             let known = (local + remotePosts).sorted { $0.createdAt > $1.createdAt }
@@ -123,25 +128,42 @@ struct JumpPalette: View {
                 if q.fileKind == "plot" && !post.files.contains(where: { $0.isImage || store.attachments.info(for: $0)?.isPlot == true }) { continue }
                 list.append(.init(id: "p" + post.id, section: .messages, title: post.message.isEmpty ? "Attachment" : post.message,
                                   detail: store.users[post.userID]?.displayName ?? "Member", icon: "bubble.left",
-                                  route: .message(channelID: post.channelID, postID: post.id)))
+                                  action: .open(.message(channelID: post.channelID, postID: post.id))))
             }
         }
         let destinations: [(String, String, JumpRoute)] = [("Inbox", "tray", .inbox), ("Files", "paperclip", .files), ("Threads", "bubble.left.and.bubble.right", .threads),
                                                            ("Drafts", "square.and.pencil", .drafts), ("Saved", "bookmark", .saved)]
         if q.channel == nil && q.author == nil && q.fileKind == nil && q.before == nil {
             for (name, symbol, route) in destinations where matches("Go to " + name) {
-                list.append(.init(id: "go" + name, section: .commands, title: "Go to " + name, icon: symbol, route: route))
+                list.append(.init(id: "go" + name, section: .commands, title: "Go to " + name, icon: symbol, action: .open(route)))
             }
             if let ch = store.channels.first(where: { !$0.isDM && (q.text.isEmpty ? $0.id == store.selectedID : matches("Follow everything in " + $0.workspaceTitle)) }) {
-                list.append(.init(id: "follow" + ch.id, section: .commands, title: "Follow everything in #\(ch.workspaceTitle)", icon: "bell", route: .channel(ch.id), followChannel: ch))
+                list.append(.init(id: "follow" + ch.id, section: .commands, title: "Follow everything in #\(ch.workspaceTitle)", icon: "bell", action: .follow(ch)))
+            }
+            let words = terms.split(whereSeparator: \.isWhitespace)
+            for team in store.workspaceTeams {
+                let title = team.markReadCommandTitle
+                let searchable = title + " team"
+                guard words.allSatisfy({ searchable.localizedCaseInsensitiveContains(String($0)) }) else { continue }
+                let detail = store.isOffline ? "Available when online" : store.markingTeamRead ? "Marking a team as read…" : ""
+                list.append(.init(id: "readteam" + team.id, section: .commands, title: title, detail: detail, icon: "checkmark.circle",
+                                  action: .markTeamRead(team), enabled: !store.isOffline && !store.markingTeamRead))
             }
         }
         return list.filter { section == nil || $0.section == section }
     }
     private var selected: JumpHit? { hits.first { $0.id == chosen } ?? hits.first }
+
+    private func keyboardHints(for item: JumpHit?) -> String {
+        switch item?.action {
+        case .markTeamRead: "↑ ↓ move     ↩ review     Tab narrow"
+        default: "↑ ↓ move     ↩ open     ⌘↩ new window     ⌥↩ beside     Tab narrow"
+        }
+    }
+
     var body: some View {
         let options = hits
-        let activeID = options.first(where: { $0.id == chosen })?.id ?? options.first?.id
+        let active = options.first(where: { $0.id == chosen }) ?? options.first
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -168,7 +190,7 @@ struct JumpPalette: View {
                             if !entries.isEmpty {
                                 Text(s.rawValue).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                                     .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 3)
-                                ForEach(entries) { hit in row(hit, active: activeID == hit.id).id(hit.id) }
+                                ForEach(entries) { hit in row(hit, active: active?.id == hit.id).id(hit.id) }
                             }
                         }
                         if options.isEmpty && !searching { Text(errorText ?? "No results").foregroundStyle(.secondary).padding(16) }
@@ -176,7 +198,7 @@ struct JumpPalette: View {
                 }.frame(maxHeight: 440).onChange(of: chosen) { _, id in if let id { reader.scrollTo(id) } }
             }
             Divider()
-            Text("↑ ↓ move     ↩ open     ⌘↩ new window     ⌥↩ beside     Tab narrow")
+            Text(keyboardHints(for: active))
                 .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.vertical, 7)
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.94), in: .rect(cornerRadius: 18))
@@ -186,7 +208,7 @@ struct JumpPalette: View {
     private func row(_ item: JumpHit, active: Bool) -> some View {
         return Button {
             chosen = item.id
-            activate(.current)
+            activate(item, at: .current)
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: item.icon).frame(width: 22)
@@ -199,7 +221,7 @@ struct JumpPalette: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5).padding(.horizontal, 9)
                 .contentShape(Rectangle()).foregroundStyle(active ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
                 .background(active ? Color.accentColor : .clear, in: .rect(cornerRadius: 7))
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).disabled(!item.enabled)
     }
     private func qualifies(_ q: JumpQuery, channelID: String, userID: String, date: Date, remote: Bool) -> Bool {
         if let name = q.channel, !name.isEmpty {
@@ -215,9 +237,19 @@ struct JumpPalette: View {
         return true
     }
     private func activate(_ location: OpenLocation) {
-        guard let hit = selected else { return }
-        if let ch = hit.followChannel { Task { await store.inbox.setLevel(.everything, for: ch) } }
-        open(hit.route, location)
+        if let selected { activate(selected, at: location) }
+    }
+    private func activate(_ hit: JumpHit, at location: OpenLocation) {
+        guard hit.enabled else { return }
+        switch hit.action {
+        case .open(let route): open(route, location)
+        case .follow(let channel):
+            Task { await store.inbox.setLevel(.everything, for: channel) }
+            open(.channel(channel.id), location)
+        case .markTeamRead(let team):
+            close()
+            store.requestTeamRead(team)
+        }
     }
     private func preview() -> Bool {
         guard chosen != nil || input.isEmpty, let file = selected?.file else { return false }

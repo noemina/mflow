@@ -20,6 +20,7 @@ struct CompactPost: View {
 
 struct ChannelMessageRow: View {
     let post: MMPost
+    let channel: MMChannel
     let context: [MMPost]
     let store: ChatStore
     let grouped: Bool
@@ -104,14 +105,26 @@ struct ChannelMessageRow: View {
         Button("Add Reaction", systemImage: "face.smiling") { hovered = true; emojiPicker = true }
         Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark", action: save)
         Button(post.isPinned ? "Unpin" : "Pin to Conversation", systemImage: "pin", action: pin)
-        Button("Copy Link", systemImage: "link") {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents(); pasteboard.setString("mflow://message/\(post.channelID)/\(post.id)", forType: .string)
-        }
+        CopyMessageLink(channel: channel, postID: post.id)
         if post.userID == store.user?.id {
             Divider()
             Button("Edit Message…", systemImage: "pencil", action: edit)
             Button("Delete Message…", systemImage: "trash", role: .destructive, action: delete)
+        }
+    }
+}
+
+struct CopyMessageLink: View {
+    let channel: MMChannel
+    let postID: String
+
+    var body: some View {
+        Button("Copy Link", systemImage: "link") {
+            let link = channel.permalink(to: postID, on: DesktopLogin.server).absoluteString
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(link, forType: .string)
+            pasteboard.setString(link, forType: .URL)
         }
     }
 }

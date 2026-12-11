@@ -65,6 +65,16 @@ private struct InboxPostPage: Decodable {
     }
 }
 
+public struct MMTeamReadPlan: Sendable {
+    public let teamID: String
+    public let userID: String
+    fileprivate let channels: [String]
+    fileprivate let threads: [MMFollowedThread]
+    public var channelCount: Int { channels.count }
+    public var threadCount: Int { threads.count }
+    public var isEmpty: Bool { channels.isEmpty && threads.isEmpty }
+}
+
 extension MattermostClient {
     public func teamIDs(userID: String) async throws -> [String] {
         struct Team: Decodable { let id: String }
@@ -203,6 +213,37 @@ extension MattermostClient {
     public func markThreadRead(_ rootID: String, teamID: String, userID: String, through date: Date) async throws {
         let timestamp = String(Int64((date.timeIntervalSince1970 * 1000).rounded()))
         _ = try await request(["users", userID, "teams", teamID, "threads", rootID, "read", timestamp], method: "PUT")
+    }
+
+    public func prepareTeamRead(_ teamID: String, userID: String) async throws -> MMTeamReadPlan {
+        let path = ["users", userID, "teams", teamID, "channels"]
+        async let joined: [MMChannel] = get(path)
+        async let memberships: [MMMembership] = get(path + ["members"])
+        async let followed = followedThreads(userID: userID, teamID: teamID, unreadOnly: true)
+        let (channels, members, threads) = try await (joined, memberships, followed)
+
+        // Mattermost includes shared direct and group conversations in team queries.
+        let owned = channels.filter { $0.teamID == teamID && ($0.type == "O" || $0.type == "P") }
+        let channelIDs = Set(owned.map(\.id))
+        let byChannel = Dictionary(members.map { ($0.channelID, $0) }, uniquingKeysWith: { first, _ in first })
+        let unread = owned.filter { channel in
+            guard let member = byChannel[channel.id] else { return false }
+            return member.unread(in: channel, collapsed: false) > 0 || member.mentionCount > 0 ||
+                member.unread(in: channel, collapsed: true) > 0 || (member.mentionCountRoot ?? 0) > 0
+        }
+        return MMTeamReadPlan(teamID: teamID, userID: userID, channels: unread.map(\.id),
+                              threads: threads.filter { channelIDs.contains($0.post.channelID) })
+    }
+
+    public func markTeamRead(_ plan: MMTeamReadPlan, collapsed: Bool) async throws {
+        for channelID in plan.channels {
+            try Task.checkCancellation()
+            try await viewChannel(channelID, userID: plan.userID, collapsed: collapsed)
+        }
+        for thread in plan.threads {
+            try Task.checkCancellation()
+            try await markThreadRead(thread.id, teamID: plan.teamID, userID: plan.userID, through: thread.lastReplyAt)
+        }
     }
 
     public func markThreadUnread(_ rootID: String, teamID: String, userID: String, from postID: String) async throws {

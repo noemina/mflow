@@ -3,8 +3,7 @@ import SwiftUI
 
 struct InboxView: View {
     let store: ChatStore
-    var openChannel: (String) -> Void
-    var openThread: (MMPost) -> Void
+    var open: (JumpRoute) -> Void
     var receivesExternalFocus = true
     @State private var selection = InboxSelection()
     @State private var editingID: String?
@@ -15,6 +14,7 @@ struct InboxView: View {
     @State private var expanded: Set<String> = []
     @State private var showSkim = false
     @State private var userScrolling = false
+    @State private var pauseScrollReads = false
     @State private var visible: Set<String> = []
     @State private var wideToolbar = false
 
@@ -32,7 +32,7 @@ struct InboxView: View {
                 return 0
             } action: { position in
                 if position == 0 { visible.insert(item.id) }
-                else if visible.remove(item.id) != nil, position == -1, userScrolling, editingID != item.id {
+                else if visible.remove(item.id) != nil, position == -1, userScrolling, !pauseScrollReads, editingID != item.id {
                     Task { await inbox.markPast(item) }
                 }
             }
@@ -58,7 +58,10 @@ struct InboxView: View {
                 }.padding(18).frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .coordinateSpace(name: "inbox-scroll")
-            .onScrollPhaseChange { _, phase in userScrolling = phase == .interacting || phase == .decelerating }
+            .onScrollPhaseChange { _, phase in
+                userScrolling = phase == .interacting || phase == .decelerating
+                if phase == .interacting { pauseScrollReads = false }
+            }
             .onChange(of: selection.focusedID) { _, id in
                 if let id, !visible.contains(id) { reader.scrollTo(id, anchor: .top) }
             }
@@ -69,6 +72,16 @@ struct InboxView: View {
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     if let error = inbox.errorMessage { errorBanner(error) }
+                    if let item = inbox.lastReadItem {
+                        HStack {
+                            Text("Marked \(item.title) read").lineLimit(1)
+                            Spacer()
+                            Button("Undo") { undoRead() }
+                                .help("Restore unread messages (⌘Z)")
+                        }
+                        .font(.callout).padding(.horizontal, 14).padding(.vertical, 6)
+                        .background(.bar)
+                    }
                     timeline(height: geo.size.height)
                 }
                 if geo.size.width >= 820 {
@@ -122,7 +135,7 @@ struct InboxView: View {
                 } else { filters.pickerStyle(.menu) }
             }
             ToolbarItem {
-                Button("Mark all read", systemImage: "checkmark.circle") { Task { await inbox.markAllRead() } }
+                Button("Mark Inbox as Read", systemImage: "checkmark.circle") { Task { await inbox.markAllRead() } }
                     .keyboardShortcut("a", modifiers: [.shift, .command]).disabled(inbox.items.isEmpty)
             }
         }
@@ -130,7 +143,7 @@ struct InboxView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Channels with new messages").font(.title2.bold())
                 List(inbox.skimChannels) { channel in
-                    Button { showSkim = false; openChannel(channel.id) } label: {
+                    Button { showSkim = false; open(.channel(channel.id)) } label: {
                         HStack { Label(channel.displayName, systemImage: channel.type == "P" ? "lock" : "number"); Spacer()
                             Text("\(inbox.unread(in: channel))").foregroundStyle(.secondary) }
                     }.buttonStyle(.plain)
@@ -177,7 +190,12 @@ struct InboxView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(verbatim: username).font(.callout.weight(.semibold))
-                            Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
+                            Button { open(.message(channelID: post.channelID, postID: post.id)) } label: {
+                                Text(post.createdAt, style: .time).font(.caption)
+                            }
+                            .buttonStyle(.link)
+                            .accessibilityLabel("Open message from \(username) in context")
+                            .help("Open this message in context")
                         }
                         if !post.message.isEmpty {
                             ChannelMarkdown(text: post.message)
@@ -212,8 +230,8 @@ struct InboxView: View {
         .contentShape(RoundedRectangle(cornerRadius: 15))
         .simultaneousGesture(TapGesture().onEnded { selection.focusedID = item.id })
         .contextMenu {
-            Button("Open conversation") { navigate(item) }
-            OpenConversationWindowButton(route: item.root.map { .thread(containing: $0) } ?? .channel(item.channel.id))
+            Button(item.root == nil ? "Open first unread message" : "Open thread") { open(item.openRoute) }
+            OpenConversationWindowButton(route: item.openRoute)
             Button("Reply inline") { beginEditing(item) }
             Button("Keep unread") { Task { await inbox.keepUnread(item) } }
             Button("Remind me in an hour") { Task { await inbox.remind(item) } }
@@ -240,7 +258,8 @@ struct InboxView: View {
     }
     private func actions(_ item: InboxItem) -> some View {
         HStack(spacing: 10) {
-            Button { navigate(item) } label: { Image(systemName: "arrow.up.right") }.buttonStyle(.borderless).help("Open conversation")
+            Button { open(item.openRoute) } label: { Image(systemName: "arrow.up.right") }.buttonStyle(.borderless)
+                .help(item.root == nil ? "Open first unread message" : "Open thread")
             Button("Mark read") { Task { await inbox.markRead(item) } }.controlSize(.small)
         }
     }
@@ -270,7 +289,7 @@ struct InboxView: View {
                 Text("Keyboard").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 12)
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                     ForEach([("J / K","Next / previous"),("E","Mark read and advance"),("R","Reply inline"),("U","Keep unread"),
-                             ("H","Remind in an hour"),("→","Open conversation"),("Space","Quick Look attachment")], id: \.0) { keys, title in
+                             ("⌘Z","Undo mark read"),("H","Remind in an hour"),("→","Open in context"),("Space","Quick Look attachment")], id: \.0) { keys, title in
                         GridRow { Text(keys).fontWeight(.semibold); Text(title).foregroundStyle(.secondary) }
                     }
                 }.font(.caption)
@@ -283,7 +302,15 @@ struct InboxView: View {
             Spacer(); Button("Dismiss", systemImage: "xmark", action: inbox.dismissError).labelStyle(.iconOnly)
         }.buttonStyle(.borderless).padding(8).background(.orange.opacity(0.09))
     }
-    private func navigate(_ item: InboxItem) { if let root = item.root { openThread(root) } else { openChannel(item.channel.id) } }
+    private func undoRead() {
+        pauseScrollReads = true
+        Task {
+            guard let restored = await inbox.undoLastRead() else { return }
+            if let filter = selection.filter, filter != restored.kind { selection.filter = nil }
+            selection.focusedID = restored.id
+            endEditing()
+        }
+    }
     private func send(_ item: InboxItem, read: Bool) {
         let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
         let text = store.draftText(in: key)
@@ -316,6 +343,10 @@ struct InboxView: View {
             if press.key == .escape { endEditing(); return .handled }
             return .ignored
         }
+        if press.modifiers == .command, press.characters.lowercased() == "z", inbox.lastReadItem != nil {
+            undoRead()
+            return .handled
+        }
         guard press.modifiers.isDisjoint(with: [.command, .control, .option]), let item = active else { return .ignored }
         let list = filtered
         switch press.characters.lowercased() {
@@ -334,7 +365,7 @@ struct InboxView: View {
         case "h": Task { await inbox.remind(item) }
         case "r": beginEditing(item)
         default:
-            if press.key == .rightArrow { navigate(item) }
+            if press.key == .rightArrow { open(item.openRoute) }
             else if press.key == .space {
                 let files = item.posts.flatMap { store.attachments.files(for: $0) }
                 guard let f = InboxSelection.previewFile(in: files, hovered: attachmentWindow?.hoveredID,

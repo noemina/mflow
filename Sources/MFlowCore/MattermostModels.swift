@@ -33,6 +33,7 @@ public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
     public let id: String
     public let teamID: String
     public internal(set) var teamDisplayName: String?
+    public internal(set) var teamSlug: String?
     public let type: String
     public let name: String
     public internal(set) var displayName: String
@@ -44,7 +45,7 @@ public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
     public var totalMsgCount: Int { messageCount ?? 0 }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, type, teamDisplayName
+        case id, name, type, teamDisplayName, teamSlug
         case channelHeader = "header"
         case messageCount = "total_msg_count"
         case totalMsgCountRoot = "total_msg_count_root"
@@ -58,6 +59,14 @@ public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
         let pair = name.components(separatedBy: "__")
         guard pair.count == 2, pair.contains(userID), !pair.contains("") else { return nil }
         return pair[0] == userID ? pair[1] : pair[0]
+    }
+
+    public func permalink(to postID: String, on server: URL) -> URL {
+        // Teamless conversations and older cached channels use Mattermost's redirect route.
+        let team = teamSlug.flatMap { $0.isEmpty ? nil : $0 } ?? "_redirect"
+        return server.appending(component: team, directoryHint: .isDirectory)
+            .appending(component: "pl", directoryHint: .isDirectory)
+            .appending(component: postID, directoryHint: .notDirectory)
     }
 }
 

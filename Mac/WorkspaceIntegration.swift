@@ -90,8 +90,12 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func reveal(_ route: JumpRoute) {
-        popover.performClose(nil)
         pendingRoute = PendingRoute(route: route)
+        showWorkspace()
+    }
+
+    func showWorkspace() {
+        popover.performClose(nil)
         openInbox?()
         NSApp.activate()
     }

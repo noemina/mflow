@@ -10,6 +10,9 @@ struct ChannelThread: View {
     @Environment(\.controlActiveState) private var windowState
     @Environment(\.isEnabled) private var enabled
     @State private var bottomVisible = false
+    @State private var nearBottom = false
+    @State private var showNewReplies = false
+    @State private var scrollToReplyID: String?
     @State private var posts: [MMPost] = []
     @State private var sending = false
     @State private var loading = true
@@ -66,12 +69,29 @@ struct ChannelThread: View {
                                         if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
                                         if !post.fileIDs.isEmpty || !post.files.isEmpty { PostAttachments(post: post, context: posts, store: store.attachments) }
                                     }
-                                }.id(post.id)
+                                }.contextMenu { CopyMessageLink(channel: channel, postID: post.id) }
+                                .id(post.id)
                                 if post.id == rootID { Divider() }
                             }
-                            Color.clear.frame(height: 2).onScrollVisibilityChange { bottomVisible = $0 }
+                            Color.clear.frame(height: 2).id("thread-bottom")
+                                .onScrollVisibilityChange { bottomVisible = $0 }
                         }.padding(12)
-                    }.onChange(of: posts.last?.id) { old, new in if old != nil, let new { proxy.scrollTo(new, anchor: .bottom) } }
+                    }
+                    .onScrollGeometryChange(for: Bool.self, of: { geometry in
+                        geometry.contentSize.height - geometry.visibleRect.maxY < 85
+                    }) { _, atBottom in
+                        nearBottom = atBottom
+                        if atBottom { showNewReplies = false }
+                    }
+                    .onChange(of: scrollToReplyID) { _, _ in
+                        proxy.scrollTo("thread-bottom", anchor: .bottom)
+                    }
+                    .overlay(alignment: .bottom) {
+                        if showNewReplies {
+                            Button("New replies ↓") { proxy.scrollTo("thread-bottom", anchor: .bottom) }
+                                .buttonStyle(.borderedProminent).padding(8)
+                        }
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -104,7 +124,14 @@ struct ChannelThread: View {
             let fetched = try await client.thread(rootID)
             try Task.checkCancellation()
             guard store.client === client else { return }
-            posts = fetched.filter { $0.channelID == channel.id }
+            let refreshed = fetched.filter { $0.channelID == channel.id }
+            if let prior = posts.last, let latest = refreshed.last,
+               (prior.createdAt, prior.id) < (latest.createdAt, latest.id) {
+                // Use the scroll position before the appended replies change the content height.
+                if nearBottom || bottomVisible { scrollToReplyID = latest.id }
+                else { showNewReplies = true }
+            }
+            posts = refreshed
             loadedLatest = true
             await store.resolveAuthors(posts)
             errorText = nil

@@ -56,13 +56,15 @@ public final class MattermostClient: Sendable {
         let partnerIDs = channels.compactMap { $0.directPartnerID(for: userID) }
         async let fetchPartners = optionalNames { try await self.users(ids: partnerIDs) }
         async let fetchTeams = optionalNames {
-            guard channels.contains(where: { !$0.teamID.isEmpty }) else { return [String: String]() }
-            return try await self.teamNames(for: userID)
+            guard channels.contains(where: { !$0.teamID.isEmpty }) else { return [String: Team]() }
+            return try await self.teams(for: userID)
         }
         let (partners, teams) = try await (fetchPartners, fetchTeams)
         return channels.map { channel in
             var channel = channel
-            channel.teamDisplayName = teams[channel.teamID]
+            let team = teams[channel.teamID]
+            channel.teamDisplayName = team?.displayName
+            channel.teamSlug = team?.name
             if let partnerID = channel.directPartnerID(for: userID) {
                 channel.displayName = partners[partnerID]?.displayName ?? "Member \(partnerID.prefix(8))"
             } else if channel.displayName.isEmpty {
@@ -75,16 +77,18 @@ public final class MattermostClient: Sendable {
         }
     }
 
-    private func teamNames(for userID: String) async throws -> [String: String] {
-        struct Team: Decodable {
-            let id: String
-            let displayName: String
-            enum CodingKeys: String, CodingKey {
-                case id, displayName = "display_name"
-            }
+    private struct Team: Decodable, Sendable {
+        let id: String
+        let name: String?
+        let displayName: String
+        enum CodingKeys: String, CodingKey {
+            case id, name, displayName = "display_name"
         }
+    }
+
+    private func teams(for userID: String) async throws -> [String: Team] {
         let teams: [Team] = try await get(["users", userID, "teams"])
-        return Dictionary(teams.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        return Dictionary(teams.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     // A directory outage should not prevent opening a channel whose membership

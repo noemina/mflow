@@ -2,6 +2,11 @@ import Foundation
 import MFlowCore
 import Observation
 
+struct WorkspaceTeam: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
 @MainActor
 @Observable
 final class ChatStore {
@@ -16,6 +21,24 @@ final class ChatStore {
     private var channelRevisions: [String: Int] = [:]
     func revision(in channelID: String) -> Int { channelRevisions[channelID, default: 0] }
     private var confirmedMemberships = false
+    private var teamReadTask: Task<Void, Error>?
+    var markingTeamRead: Bool { teamReadTask != nil }
+    var teamReadRequest: WorkspaceTeam?
+    var teamReadStatus: String?
+    private(set) var retryTeamRead: WorkspaceTeam?
+    var workspaceTeams: [WorkspaceTeam] {
+        let owned = channels.filter { !$0.teamID.isEmpty && !$0.isDM }
+        let teams = Dictionary(owned.map { ($0.teamID, $0) }, uniquingKeysWith: { first, _ in first })
+        func name(_ channel: MMChannel) -> String {
+            channel.teamDisplayName ?? channel.teamSlug ?? "Team …\(channel.teamID.suffix(6))"
+        }
+        let byName = Dictionary(grouping: teams.values, by: name)
+        return teams.map { id, channel in
+            let title = name(channel)
+            let ambiguous = byName[title, default: []].count > 1
+            return WorkspaceTeam(id: id, name: ambiguous ? "\(title) (\(channel.teamSlug ?? id))" : title)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
     private(set) var queuedMessages: [QueuedMessage] = []
     var queuedCount: Int { queuedMessages.count }
     var unsentSummary: String? {
@@ -82,7 +105,9 @@ final class ChatStore {
     private(set) var isLoadingPosts = false
     private(set) var isLoadingOlder = false
     private(set) var canLoadOlder = false
-    private(set) var errorMessage: String?
+    private(set) var errorMessage: String? {
+        didSet { retryTeamRead = nil }
+    }
 
     private var drafts: [String: MessageDraft] = [:]
     private var sending: Set<String> = []
@@ -156,6 +181,11 @@ final class ChatStore {
     func dismissError() { errorMessage = nil }
 
     private func clearSession(preserveUnsent: Bool = false) async {
+        teamReadTask?.cancel()
+        teamReadTask = nil
+        teamReadRequest = nil
+        teamReadStatus = nil
+        retryTeamRead = nil
         socketTask?.cancel()
         socket?.close()
         socket = nil
@@ -266,6 +296,38 @@ final class ChatStore {
         await reloadChannels()
         await reloadPosts()
         if started { await reloadInbox() }
+    }
+
+    func requestTeamRead(_ team: WorkspaceTeam) {
+        guard !isOffline, !markingTeamRead, workspaceTeams.contains(where: { $0.id == team.id }) else { return }
+        teamReadRequest = team
+        WorkspaceIntegration.shared.showWorkspace()
+    }
+
+    func markTeamRead(_ plan: MMTeamReadPlan, team: WorkspaceTeam, using client: MattermostClient) async {
+        guard !markingTeamRead, !isOffline, self.client === client, user?.id == plan.userID,
+              team.id == plan.teamID, workspaceTeams.contains(where: { $0.id == team.id }) else { return }
+        dismissError()
+        teamReadStatus = "Marking \(team.name) as read…"
+        let collapsed = inbox.snapshot.collapsed
+        let task = Task { try await client.markTeamRead(plan, collapsed: collapsed) }
+        teamReadTask = task
+        defer { if self.client === client { teamReadTask = nil } }
+        let result = await task.result
+        guard self.client === client, !task.isCancelled else { return }
+        if case .success = result { inbox.discardReadUndo(forTeamID: team.id) }
+        // A failed batch may already have updated some channels on the server.
+        await reloadChannels()
+        guard self.client === client else { return }
+        await reloadInbox()
+        guard self.client === client else { return }
+        if case let .failure(error) = result {
+            teamReadStatus = nil
+            await report(error, from: client, context: "Couldn’t finish marking \(team.name) as read.")
+            if self.client === client { retryTeamRead = team }
+        } else {
+            teamReadStatus = "\(team.name) marked as read"
+        }
     }
 
     func reloadChannels() async {
@@ -493,6 +555,10 @@ extension ChatStore {
     }
 
     private func activate(_ client: MattermostClient, user me: MMUser) {
+        if self.client !== client {
+            teamReadTask?.cancel()
+            teamReadTask = nil; teamReadRequest = nil; teamReadStatus = nil; retryTeamRead = nil
+        }
         self.client = client
         users[me.id] = me
         user = me

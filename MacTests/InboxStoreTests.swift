@@ -63,6 +63,55 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(item.posts.map(\.id), ["reply"])
         XCTAssertEqual(item.id, "thread-root")
         XCTAssertEqual(item.title, "Root")
+        XCTAssertEqual(item.openRoute, .thread(channelID: "c", rootID: "root"))
+    }
+
+    @MainActor
+    func testUndoRestoresOriginalChannelAndThreadBoundaries() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        InboxTransport.state.withLock { $0[host, default: .init()].hasUndoFixture = true }
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let store = InboxStore()
+        let me = try user()
+        await store.refresh(client: client, user: me, channels: [try channel("following")])
+
+        let mention = try XCTUnwrap(store.items.first { $0.kind == .mentions })
+        XCTAssertEqual(mention.openRoute, .message(channelID: "following", postID: "p4000"))
+        XCTAssertEqual(mention.firstUnreadPostID, "p3000")
+        await store.markPast(mention)
+        XCTAssertFalse(store.items.contains { $0.id == mention.id })
+        XCTAssertEqual(store.lastReadItem?.id, mention.id)
+        InboxTransport.state.withLock { $0[host, default: .init()].failUnread = true }
+        let failed = await store.undoLastRead()
+        XCTAssertNil(failed)
+        XCTAssertEqual(store.lastReadItem?.id, mention.id, "Retry should still be available")
+        InboxTransport.state.withLock { $0[host, default: .init()].failUnread = false }
+        let restored = await store.undoLastRead()
+        XCTAssertEqual(restored?.id, mention.id)
+        XCTAssertNil(store.lastReadItem)
+        XCTAssertTrue(store.items.contains { $0.id == mention.id })
+        XCTAssertFalse(store.snapshot.keptUnread?.contains(mention.id) == true, "Undo should preserve the previous scroll-to-read behavior")
+
+        let thread = try XCTUnwrap(store.items.first { $0.kind == .thread })
+        await store.keepUnread(thread)
+        await store.markRead(thread)
+        XCTAssertEqual(store.lastReadItem?.id, thread.id)
+        let restoredThread = await store.undoLastRead()
+        XCTAssertEqual(restoredThread?.id, thread.id)
+        XCTAssertTrue(store.snapshot.keptUnread?.contains(thread.id) == true)
+        XCTAssertTrue(store.items.contains { $0.id == thread.id })
+        let requests = InboxTransport.state.withLock { $0[host]?.unreadPaths ?? [] }
+        XCTAssertEqual(requests.map { $0.components(separatedBy: "/api/v4/").last! },
+                       ["users/self/posts/p3000/set_unread", "users/self/posts/p3000/set_unread",
+                        "users/self/teams/team/threads/root/set_unread/reply", "users/self/teams/team/threads/root/set_unread/reply"])
+        await store.markRead(mention)
+        store.discardReadUndo(forTeamID: "elsewhere")
+        XCTAssertNotNil(store.lastReadItem)
+        store.discardReadUndo(forTeamID: "team")
+        XCTAssertNil(store.lastReadItem)
     }
 
     func testQuickLookAlwaysUsesTheFocusedConversation() {
@@ -175,8 +224,13 @@ final class InboxStoreTests: XCTestCase {
     }
 }
 
-private final class InboxTransport: URLProtocol {
-    struct State { var failFollowing = false; var actions: [String] = []; var delayFirstPage = false; var pages = 0 }
+final class InboxTransport: URLProtocol {
+    struct State {
+        var failFollowing = false; var actions: [String] = []; var delayFirstPage = false; var pages = 0
+        var hasUndoFixture = false
+        var failUnread = false
+        var unreadPaths: [String] = []
+    }
     static let state = OSAllocatedUnfairLock(initialState: [String: State]())
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -184,13 +238,23 @@ private final class InboxTransport: URLProtocol {
     override func startLoading() {
         let url = request.url!
         let path = url.pathComponents
+        let undoFixture = Self.state.withLock { $0[url.host!]?.hasUndoFixture == true }
         var status = 200
         var json: Any = ["status": "OK"]
         if request.httpMethod == "POST", url.lastPathComponent != "ids" {
             Self.state.withLock { $0[url.host!, default: .init()].actions.append(url.lastPathComponent) }
+            if path.contains("set_unread") {
+                let fail = Self.state.withLock { states in
+                    states[url.host!, default: .init()].unreadPaths.append(url.path)
+                    return states[url.host!]?.failUnread == true
+                }
+                if fail { status = 503; json = ["message": "Try again"] }
+            }
             if url.lastPathComponent == "view" {
                 json = ["status": "OK", "last_viewed_at_times": ["following": 12000, "skim": 11000]]
             }
+        } else if request.httpMethod == "PUT", path.contains("read") {
+            json = ["status": "OK"]
         } else {
             switch url.lastPathComponent {
             case "channel_members":
@@ -200,10 +264,17 @@ private final class InboxTransport: URLProtocol {
                 }
                 if delay { Thread.sleep(forTimeInterval: 0.1) }
                 json = [InboxStoreTests.membershipJSON("direct", level: .muted),
-                        InboxStoreTests.membershipJSON("following", level: .everything),
+                        InboxStoreTests.membershipJSON("following", level: undoFixture ? .mentions : .everything),
                         InboxStoreTests.membershipJSON("skim", level: .mentions, mentions: 0)]
             case "preferences": json = []
-            case "threads": json = ["threads": []]
+            case "threads":
+                let root: [String: Any] = ["id": "root", "channel_id": "following", "user_id": "peer", "create_at": 1000, "message": "Root"]
+                let threads: [[String: Any]] = undoFixture ? [["id": "root", "post": root, "last_viewed_at": 2000, "last_reply_at": 5000, "unread_replies": 1]] : []
+                json = ["threads": threads]
+            case "thread":
+                let reply: [String: Any] = ["id": "reply", "channel_id": "following", "user_id": "peer", "root_id": "root",
+                                            "create_at": 5000, "message": "Reply"]
+                json = ["order": ["reply"], "posts": ["reply": reply]]
             case "ids": json = [["id": "peer", "username": "alex"]]
             case "unread":
                 let channel = path[path.count - 3]
@@ -213,7 +284,7 @@ private final class InboxTransport: URLProtocol {
                     let times = channel == "direct" ? [6000] : [3000, 4000]
                     let ids = times.map { "p" + String($0) }
                     let posts: [[String: Any]] = zip(times, ids).map { time, id in
-                        ["channel_id": channel, "id": id, "create_at": time, "message": "Message", "user_id": "peer"]
+                        ["channel_id": channel, "id": id, "create_at": time, "message": undoFixture && time == 4000 ? "Hi @sam" : "Message", "user_id": "peer"]
                     }
                     json = ["order": ids, "posts": Dictionary(uniqueKeysWithValues: zip(ids, posts))]
                 }

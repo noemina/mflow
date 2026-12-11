@@ -1,3 +1,4 @@
+import Accessibility
 import MFlowCore
 import SwiftUI
 
@@ -69,6 +70,10 @@ struct ConversationView: View {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                         Text(verbatim: message).textSelection(.enabled)
                         Spacer()
+                        if let team = store.retryTeamRead {
+                            Button("Retry") { store.requestTeamRead(team) }
+                                .disabled(store.isOffline || store.markingTeamRead)
+                        }
                         Button("Dismiss", systemImage: "xmark", action: store.dismissError).labelStyle(.iconOnly)
                     }
                     .buttonStyle(.borderless).padding(10).background(.orange.opacity(0.10))
@@ -105,6 +110,9 @@ struct ConversationView: View {
             Text("Signing out removes " + (store.unsentSummary ?? "your unsent work") + " from this Mac.")
         }
         .sheet(isPresented: $composing) { NewDirectMessage(store: store) { id in open(.channel(id), .current) } }
+        .sheet(item: Binding(get: { store.teamReadRequest }, set: { store.teamReadRequest = $0 })) { team in
+            TeamReadConfirmation(store: store, team: team)
+        }
         .sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.url) }
         .onReceive(NotificationCenter.default.publisher(for: .mflowShowJumpPalette)) { _ in palette.toggle() }
         .onReceive(NotificationCenter.default.publisher(for: .mflowCompose)) { _ in composing = true }
@@ -126,7 +134,19 @@ struct ConversationView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("CERN Mattermost").font(.headline).lineLimit(1)
+                Menu {
+                    if store.isOffline { Text("Team actions unavailable offline") }
+                    if store.workspaceTeams.isEmpty { Text("No teams available") }
+                    ForEach(store.workspaceTeams) { team in
+                        Button(team.markReadCommandTitle) { store.requestTeamRead(team) }
+                            .disabled(store.isOffline || store.markingTeamRead)
+                    }
+                } label: {
+                    Text("CERN Mattermost").font(.headline).lineLimit(1)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
+                .accessibilityLabel("Workspace actions").accessibilityValue("CERN Mattermost")
+                .help("Workspace actions")
                 Spacer()
                 Button("New direct message", systemImage: "square.and.pencil") { composing = true }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
@@ -172,7 +192,13 @@ struct ConversationView: View {
                         WorkspaceAvatar(name: user.displayName, id: user.id, size: 30)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(verbatim: user.displayName).fontWeight(.medium).lineLimit(1)
-                            Text(connectionDescription).font(.caption).foregroundStyle(.secondary)
+                            Text(store.teamReadStatus ?? connectionDescription).font(.caption).foregroundStyle(.secondary)
+                                .task(id: store.teamReadStatus) {
+                                    guard let status = store.teamReadStatus else { return }
+                                    AccessibilityNotification.Announcement(status).post()
+                                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                                    if !store.markingTeamRead, store.teamReadStatus == status { store.teamReadStatus = nil }
+                                }
                         }
                         Spacer()
                         Menu {
@@ -240,7 +266,7 @@ struct ConversationView: View {
     @ViewBuilder private var destination: some View {
         switch store.navigation {
         case .inbox:
-            InboxView(store: store, openChannel: { open(.channel($0), .current) }, openThread: openThread)
+            InboxView(store: store, open: { open($0, .current) })
         case .threads:
             InboxThreadsView(store: store, openThread: openThread)
         case .files:
@@ -299,6 +325,57 @@ struct ConversationView: View {
             guard store.channels.contains(where: { $0.id == channelID }) else { return }
             fileToPreview = PendingRoute(route: route)
             store.jump(channelID: channelID, postID: postID)
+        }
+    }
+}
+
+private struct TeamReadConfirmation: View {
+    let store: ChatStore
+    let team: WorkspaceTeam
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview: (plan: MMTeamReadPlan, client: MattermostClient)?
+    @State private var failure: String?
+    @State private var attempt = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Mark \(team.name) as read?").font(.headline)
+            if let preview {
+                let plan = preview.plan
+                if plan.isEmpty { Text("This team is already caught up.") }
+                else {
+                    Text("^[\(plan.channelCount) unread channel](inflect: true) and ^[\(plan.threadCount) unread followed thread](inflect: true).")
+                    Text("This marks the whole team as read on your devices, including muted channels and items you kept unread. Direct and group messages keep their own read state.")
+                        .foregroundStyle(.secondary)
+                }
+            } else if let failure {
+                Text(verbatim: failure).textSelection(.enabled)
+                Button("Retry") { self.failure = nil; attempt += 1 }
+            } else { ProgressView("Checking unread activity…").controlSize(.small) }
+            HStack {
+                Spacer()
+                Button(preview?.plan.isEmpty == true ? "Done" : "Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                if let preview, !preview.plan.isEmpty {
+                    Button("Mark as Read") {
+                        dismiss()
+                        Task { await store.markTeamRead(preview.plan, team: team, using: preview.client) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(store.isOffline || store.client !== preview.client)
+                }
+            }
+        }
+        .padding(20).frame(width: 400)
+        .task(id: attempt) {
+            guard let client = store.client, let user = store.user else { dismiss(); return }
+            do {
+                let plan = try await client.prepareTeamRead(team.id, userID: user.id)
+                guard !Task.isCancelled, store.client === client else { return }
+                preview = (plan, client)
+            } catch {
+                if !Task.isCancelled, store.client === client { failure = error.localizedDescription }
+            }
         }
     }
 }

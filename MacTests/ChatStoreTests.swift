@@ -19,6 +19,30 @@ final class ChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testTeamActionsDisambiguateTeamsAndKeepTheCurrentConversation() throws {
+        let decoder = JSONDecoder()
+        let me = try decoder.decode(MMUser.self, from: Data(#"{"id":"me","username":"sam"}"#.utf8))
+        func channel(_ id: String, team: String, slug: String, type: String = "O") throws -> MMChannel {
+            let values: [String: Any] = ["id": id, "team_id": team, "teamDisplayName": "Physics",
+                                         "teamSlug": slug, "type": type, "name": id,
+                                         "display_name": "General", "last_post_at": 0]
+            return try decoder.decode(MMChannel.self, from: JSONSerialization.data(withJSONObject: values))
+        }
+        let store = ChatStore()
+        let channels = try [channel("one", team: "a", slug: "atlas"), channel("two", team: "b", slug: "cms"),
+                            channel("three", team: "a", slug: "atlas"), channel("dm", team: "", slug: "", type: "D")]
+        store.apply(WorkspaceSnapshot(user: me, channels: channels), client: try client(steps: []))
+        store.select("two")
+        XCTAssertEqual(store.workspaceTeams, [WorkspaceTeam(id: "a", name: "Physics (atlas)"),
+                                               WorkspaceTeam(id: "b", name: "Physics (cms)")])
+        let team = try XCTUnwrap(store.workspaceTeams.first)
+        store.requestTeamRead(team)
+        XCTAssertEqual(store.teamReadRequest, team)
+        XCTAssertEqual(store.navigation, .channel("two"))
+        XCTAssertFalse(store.markingTeamRead)
+    }
+
+    @MainActor
     func testBrowseSendReceiveAndExpire() async throws {
         let store = ChatStore()
         let me = ["id": "me", "username": "sam"]
