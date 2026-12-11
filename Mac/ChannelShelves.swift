@@ -137,7 +137,7 @@ struct NewDirectMessage: View {
                         } catch { errorText = error.localizedDescription }
                     }
                 } label: {
-                    HStack { WorkspaceAvatar(name: user.displayName, id: user.id, size: 28)
+                    HStack { WorkspaceAvatar(name: user.displayName, id: user.id, size: 28, user: user.id)
                         Text(verbatim: user.displayName).fontWeight(.medium)
                         Text("@\(user.username)").foregroundStyle(.secondary)
                     }

@@ -25,10 +25,28 @@ struct MFlowApp: App {
                     .disabled(store.user == nil)
                 }
                 CommandGroup(after: .sidebar) {
+                    // Places that no longer have a sidebar row stay one keystroke away.
+                    Button("Threads") { go(.threads) }.keyboardShortcut("2")
+                    Button("Files") { go(.files) }.keyboardShortcut("3")
+                    Button("Saved") { go(.saved) }.keyboardShortcut("4")
+                    Button("Drafts") { go(.drafts) }.keyboardShortcut("5")
+                    Divider()
                     TeamReadMenu(store: store)
+                }
+                CommandGroup(after: .appSettings) {
+                    Button("Sign Out…") {
+                        openWindow(id: "inbox")
+                        NotificationCenter.default.post(name: .mflowSignOut, object: nil)
+                    }.disabled(store.user == nil)
                 }
             }
         Settings { InboxSettingsView(store: store.inbox) }
+    }
+
+    private func go(_ destination: WorkspaceDestination) {
+        guard store.user != nil else { return }
+        openWindow(id: "inbox")
+        store.navigate(destination)
     }
 
     @SceneBuilder private var workspaceWindows: some Scene {
@@ -49,6 +67,7 @@ struct MFlowApp: App {
                 if store.user != nil {
                     WorkspaceSecondaryView(store: store, route: route.wrappedValue ?? .inbox, windowRoute: route)
                         .attachmentPreview(store.attachments)
+                        .environment(store.avatars)
                 } else { SignInView(store: store) }
             }
             .frame(minWidth: 440, minHeight: 420)
@@ -109,6 +128,7 @@ private struct WorkspaceRoot: View {
         }
         .frame(minWidth: 720, minHeight: 480)
         .attachmentPreview(store.attachments)
+        .environment(store.avatars)
         .task(id: store.selectedID) { if store.selectedID != nil { await store.reloadPosts() } }
         .sheet(isPresented: Binding(get: { integration.showShare && store.user != nil },
                                     set: { integration.showShare = $0 })) {

@@ -10,6 +10,28 @@ private struct ChannelPostList: Decodable {
 }
 
 extension MattermostClient {
+    /// The picture a person uploaded. Ask only when `MMUser.hasProfilePicture`; otherwise the server draws initials.
+    public func profileImage(userID: String) async throws -> Data {
+        try await image(["users", userID, "image"])
+    }
+
+    /// The team's icon, or nil when the team has none.
+    public func teamIcon(teamID: String) async throws -> Data? {
+        do { return try await image(["teams", teamID, "image"]) }
+        catch let error as MattermostError {
+            if case .http(status: 404, message: _) = error { return nil }
+            throw error
+        }
+    }
+
+    private func image(_ path: [String]) async throws -> Data {
+        var request = try authenticatedRequest(path)
+        request.setValue("image/*", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: request)
+        try validate(response, data: data)
+        return data
+    }
+
     public func singlePost(_ postID: String) async throws -> MMPost {
         try await get(["posts", postID])
     }

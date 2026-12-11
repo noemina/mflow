@@ -25,6 +25,8 @@ struct ChannelMessageRow: View {
     let store: ChatStore
     let grouped: Bool
     let saved: Bool
+    var thread: ThreadSummary? = nil
+    var threadOpen = false
     var openThread: () -> Void
     var react: (String, Bool) -> Void
     var save: () -> Void
@@ -38,7 +40,7 @@ struct ChannelMessageRow: View {
         HStack(alignment: .top, spacing: 9) {
             if grouped { Color.clear.frame(width: 30, height: 1) }
             else {
-                WorkspaceAvatar(name: author, id: post.userID, size: 30)
+                WorkspaceAvatar(name: author, id: post.userID, size: 30, user: post.userID)
             }
             VStack(alignment: .leading, spacing: 4) {
                 if !grouped {
@@ -58,26 +60,26 @@ struct ChannelMessageRow: View {
                         ScrollView(.horizontal) { HStack(spacing: 4) { reactionButtons } }.scrollIndicators(.hidden)
                     }
                 }
-                if post.replyCount > 0 || !post.rootID.isEmpty {
-                    Button { openThread() } label: {
-                        Label(post.replyCount > 0 ? "\(post.replyCount) \(post.replyCount == 1 ? "reply" : "replies")" : "View thread", systemImage: "bubble.left.and.bubble.right")
-                            .font(.caption.weight(.semibold)).padding(.horizontal, 7).padding(.vertical, 3)
-                    }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
-                        .background(Color.accentColor.opacity(0.09), in: Capsule())
-                }
+                if let thread { ThreadChip(summary: thread, store: store, open: openThread) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, grouped ? 3 : 8)
+        .padding(.vertical, grouped ? 3 : 7).padding(.horizontal, 10)
+        .background(threadOpen ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.primary.opacity(hovered ? 0.035 : 0)),
+                    in: RoundedRectangle(cornerRadius: 12))
         .contentShape(Rectangle()).onHover { hovered = $0 }
         .overlay(alignment: .topTrailing) {
             if hovered || emojiPicker {
                 HStack(spacing: 6) {
                     Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
-                    Button("Reply in thread", systemImage: "bubble.left.and.bubble.right", action: openThread).help("Reply in thread")
+                    Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
+                    Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark", action: save)
+                        .help(saved ? "Remove from Saved" : "Save message")
                     Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
                         .menuStyle(.borderlessButton).fixedSize().help("More actions")
-                }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 8).padding(.vertical, 5)
+                }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, 5)
                     .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
+                    .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+                    .offset(x: -10, y: -12)
                     .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
                         emojiPicker = false
                         let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }
@@ -111,6 +113,72 @@ struct ChannelMessageRow: View {
             Button("Edit Message…", systemImage: "pencil", action: edit)
             Button("Delete Message…", systemImage: "trash", role: .destructive, action: delete)
         }
+    }
+}
+
+/// What the channel timeline shows of a thread: who replied, how much, and the latest line.
+struct ThreadSummary: Equatable {
+    let count: Int
+    let unread: Int
+    let participants: [String]
+    let latest: MMPost?
+
+    /// Replies stay out of the timeline, so a row is drawn only for posts that start a conversation.
+    static func roots(in posts: [MMPost]) -> [MMPost] { posts.filter { $0.rootID.isEmpty } }
+
+    static func summaries(in posts: [MMPost], unread: (String) -> Int) -> [String: ThreadSummary] {
+        let replies = Dictionary(grouping: posts.filter { !$0.rootID.isEmpty }, by: \.rootID)
+        var result: [String: ThreadSummary] = [:]
+        for root in posts where root.rootID.isEmpty {
+            let loaded = replies[root.id] ?? []
+            let count = max(root.replyCount, loaded.count)
+            guard count > 0 else { continue }
+            var people: [String] = []
+            for reply in loaded.reversed() where !people.contains(reply.userID) { people.append(reply.userID) }
+            result[root.id] = ThreadSummary(count: count, unread: unread(root.id), participants: Array(people.prefix(3).reversed()),
+                                            latest: loaded.last)
+        }
+        return result
+    }
+}
+
+struct ThreadChip: View {
+    let summary: ThreadSummary
+    let store: ChatStore
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 7) {
+                if !summary.participants.isEmpty {
+                    HStack(spacing: -5) {
+                        ForEach(summary.participants, id: \.self) { id in
+                            WorkspaceAvatar(name: store.users[id]?.displayName ?? "Member", id: id, size: 18, user: id)
+                                .overlay { Circle().strokeBorder(.background, lineWidth: 1.5) }
+                        }
+                    }
+                }
+                Text("^[\(summary.count) reply](inflect: true)").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                if summary.unread > 0 {
+                    Text("\(summary.unread) new").font(.caption2.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor, in: Capsule())
+                }
+                if let latest = summary.latest {
+                    let name = store.users[latest.userID]?.displayName.split(separator: " ").first.map(String.init) ?? "Member"
+                    let line = latest.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? (latest.files.first?.name ?? "Attachment")
+                    Text(verbatim: name + ": " + line).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(latest.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary).layoutPriority(1)
+                }
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.leading, summary.participants.isEmpty ? 10 : 5).padding(.trailing, 9).padding(.vertical, 4)
+            .background(.background.opacity(0.65), in: Capsule())
+            .overlay { Capsule().strokeBorder(.quaternary) }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("Open thread, ^[\(summary.count) reply](inflect: true)"))
+        .help("Open thread")
     }
 }
 

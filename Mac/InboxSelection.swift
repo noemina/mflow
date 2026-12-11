@@ -5,8 +5,12 @@ struct InboxSelection {
     var focusedID: String?
     var filter: InboxKind?
 
+    /// The groups of the Inbox list, top to bottom.
+    static let order: [InboxKind] = [.direct, .mentions, .thread, .following]
+
+    /// Items in the order the list shows them: grouped by kind, each group in the store's order.
     func filtered(_ items: [InboxItem]) -> [InboxItem] {
-        items.filter { filter == nil || $0.kind == filter }
+        Self.order.filter { filter == nil || $0 == filter }.flatMap { kind in items.filter { $0.kind == kind } }
     }
     func active(_ items: [InboxItem]) -> InboxItem? {
         let displayed = filtered(items)

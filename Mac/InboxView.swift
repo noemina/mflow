@@ -12,86 +12,46 @@ struct InboxView: View {
     @FocusState private var listFocus: Bool
     @Environment(\.attachmentWindow) private var attachmentWindow
     @State private var expanded: Set<String> = []
-    @State private var showSkim = false
-    @State private var userScrolling = false
-    @State private var pauseScrollReads = false
-    @State private var visible: Set<String> = []
-    @State private var wideToolbar = false
+    @State private var showQuiet = false
+    @State private var allQuiet = false
 
     private var inbox: InboxStore { store.inbox }
     private var filtered: [InboxItem] { selection.filtered(inbox.items) }
     private var active: InboxItem? { selection.active(inbox.items) }
+    private var loading: Bool { inbox.busy && !inbox.snapshot.hasLoadedMemberships }
 
-    private func observedCard(_ item: InboxItem, height: CGFloat) -> some View {
-        card(item)
-            .id(item.id)
-            .onGeometryChange(for: Int.self) { proxy in
-                let frame = proxy.frame(in: .named("inbox-scroll"))
-                if frame.maxY <= 0 { return -1 }
-                if frame.minY >= height { return 1 }
-                return 0
-            } action: { position in
-                if position == 0 { visible.insert(item.id) }
-                else if visible.remove(item.id) != nil, position == -1, userScrolling, !pauseScrollReads, editingID != item.id {
-                    Task { await inbox.markPast(item) }
-                }
-            }
-            .onDisappear { visible.remove(item.id) }
-    }
-
-    @ViewBuilder private var emptyState: some View {
-        if inbox.busy && !inbox.snapshot.hasLoadedMemberships {
-            ProgressView("Loading Inbox…").padding(40).frame(maxWidth: .infinity)
-        } else {
-            let title = selection.filter.map { "No unread " + $0.rawValue.lowercased() } ?? "You’re all caught up"
-            ContentUnavailableView(title, systemImage: "tray", description: Text("New messages that match your follow settings appear here."))
-        }
-    }
-
-    private func timeline(height: CGFloat) -> some View {
-        ScrollViewReader { reader in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if filtered.isEmpty { emptyState }
-                    ForEach(filtered) { item in observedCard(item, height: height) }
-                    if !inbox.skimChannels.isEmpty && selection.filter == nil { skim }
-                }.padding(18).frame(maxWidth: .infinity, alignment: .topLeading)
-            }
-            .coordinateSpace(name: "inbox-scroll")
-            .onScrollPhaseChange { _, phase in
-                userScrolling = phase == .interacting || phase == .decelerating
-                if phase == .interacting { pauseScrollReads = false }
-            }
-            .onChange(of: selection.focusedID) { _, id in
-                if let id, !visible.contains(id) { reader.scrollTo(id, anchor: .top) }
-            }
-        }
-    }
     private var layout: some View {
         GeometryReader { geo in
-            HStack(alignment: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    if let error = inbox.errorMessage { errorBanner(error) }
-                    if let item = inbox.lastReadItem {
-                        HStack {
-                            Text("Marked \(item.title) read").lineLimit(1)
-                            Spacer()
-                            Button("Undo") { undoRead() }
-                                .help("Restore unread messages (⌘Z)")
-                        }
-                        .font(.callout).padding(.horizontal, 14).padding(.vertical, 6)
-                        .background(.bar)
+            VStack(spacing: 0) {
+                if let error = inbox.errorMessage { errorBanner(error) }
+                if let item = inbox.lastReadItem {
+                    HStack {
+                        Text("Marked \(item.title) read").lineLimit(1)
+                        Spacer()
+                        Button("Undo") { undoRead() }
+                            .help("Restore unread messages (⌘Z)")
                     }
-                    timeline(height: geo.size.height)
+                    .font(.callout).padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(.bar)
                 }
-                if geo.size.width >= 820 {
-                    Divider()
-                    queue.frame(width: min(240, geo.size.width * 0.23))
+                if inbox.items.isEmpty {
+                    if loading { ProgressView("Loading Inbox…").frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    else { caughtUp }
+                } else {
+                    HStack(spacing: 0) {
+                        list.frame(width: min(360, max(240, geo.size.width * 0.38)))
+                        Divider()
+                        Group {
+                            if showQuiet { quietPane }
+                            else if let item = active { pane(item).id(item.id) }
+                            else { ContentUnavailableView("Nothing selected", systemImage: "tray") }
+                        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
-            .onChange(of: geo.size.width >= 760, initial: true) { _, wide in wideToolbar = wide }
         }
     }
+
     var body: some View {
         layout
         .background {
@@ -120,182 +80,331 @@ struct InboxView: View {
             }
             if let editingID, editingID != id { endEditing() }
         }
-        .onChange(of: selection.filter) { _, _ in
-            visible.removeAll()
-        }
         .onChange(of: filtered.map(\.id)) { old, current in selection.reconcile(previous: old, current: current); consumeExternalFocus() }
         .onChange(of: inbox.focusedItemID) { _, _ in consumeExternalFocus() }
+        .onChange(of: inbox.skimChannels.isEmpty) { _, empty in if empty { showQuiet = false } }
         .onKeyPress(phases: [.down]) { press in handle(press) }
         .navigationTitle("Inbox")
-        .navigationSubtitle("\(inbox.totalUnread) unread in \(inbox.items.count) conversations")
+        .navigationSubtitle(inbox.items.isEmpty ? Text("Nothing unread")
+                            : Text("\(inbox.totalUnread) unread in ^[\(inbox.items.count) conversation](inflect: true)"))
         .toolbar {
-            ToolbarItem {
-                if wideToolbar {
-                    filters.pickerStyle(.segmented).labelsHidden().fixedSize()
-                } else { filters.pickerStyle(.menu) }
-            }
             ToolbarItem {
                 Button("Mark Inbox as Read", systemImage: "checkmark.circle") { Task { await inbox.markAllRead() } }
                     .keyboardShortcut("a", modifiers: [.shift, .command]).disabled(inbox.items.isEmpty)
-            }
-        }
-        .sheet(isPresented: $showSkim) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Channels with new messages").font(.title2.bold())
-                List(inbox.skimChannels) { channel in
-                    Button { showSkim = false; open(.channel(channel.id)) } label: {
-                        HStack { Label(channel.displayName, systemImage: channel.type == "P" ? "lock" : "number"); Spacer()
-                            Text("\(inbox.unread(in: channel))").foregroundStyle(.secondary) }
-                    }.buttonStyle(.plain)
-                }
-                HStack { Spacer(); Button("Done") { showSkim = false }.keyboardShortcut(.cancelAction) }
-            }.padding(20).frame(minWidth: 370, minHeight: 330)
-        }
-    }
-
-    private var filters: some View {
-        Picker("Filter Inbox", selection: Binding(get: { selection.filter }, set: {
-            selection.filter = $0
-            selection.focusedID = filtered.first?.id
-        })) {
-            Text("All \(inbox.totalUnread)").tag(nil as InboxKind?)
-            ForEach(InboxKind.allCases, id: \.self) { kind in
-                Text("\(kind.rawValue) \(inbox.count(for: kind))").tag(Optional(kind))
+                    .help("Mark everything in the Inbox as read (⇧⌘A)")
             }
         }
     }
 
-    private func card(_ item: InboxItem) -> some View {
-        let selected = active?.id == item.id
-        let collapsed = inbox.settings.collapseThreshold > 0 && item.posts.count > inbox.settings.collapseThreshold && !expanded.contains(item.id)
-        let posts = collapsed ? Array(item.posts.suffix(3)) : item.posts
-        return VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack { cardTitle(item); Spacer(minLength: 8); actions(item) }
-                VStack(alignment: .leading, spacing: 6) { cardTitle(item); actions(item) }
-            }
-            if collapsed {
-                Button("Show \(item.posts.count - posts.count) earlier messages") { expanded.insert(item.id) }
-                    .buttonStyle(.link).font(.callout)
-            }
-            if let root = item.root {
-                MessageInline.text(root.message).lineLimit(2).font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 7))
-            }
-            ForEach(posts) { post in
-                let username = inbox.authors[post.userID]?.displayName ?? store.users[post.userID]?.displayName ?? "Member"
-                HStack(alignment: .top, spacing: 8) {
-                    WorkspaceAvatar(name: username, id: post.userID, size: 28)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(verbatim: username).font(.callout.weight(.semibold))
-                            Button { open(.message(channelID: post.channelID, postID: post.id)) } label: {
-                                Text(post.createdAt, style: .time).font(.caption)
-                            }
-                            .buttonStyle(.link)
-                            .accessibilityLabel("Open message from \(username) in context")
-                            .help("Open this message in context")
-                        }
-                        if !post.message.isEmpty {
-                            ChannelMarkdown(text: post.message)
-                        }
-                        if !post.fileIDs.isEmpty || !post.files.isEmpty {
-                            PostAttachments(post: post, context: item.posts, store: store.attachments)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            if selected {
-                let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
-                HStack {
-                    InboxReplyField(text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
-                                    placeholder: "Reply to \(item.title)…",
-                                    focusRequest: editingID == item.id ? focusRequest : nil,
-                                    onBegin: { editingID = item.id },
-                                    onEnd: { if editingID == item.id { editingID = nil } },
-                                    escape: endEditing,
-                                    submit: { read in send(item, read: read) })
-                    Button("Send", systemImage: "arrow.up.circle.fill") { send(item, read: false) }
-                        .labelStyle(.iconOnly).buttonStyle(.borderless)
-                        .disabled(store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .help("Return to send · ⌘Return to send and mark read")
+    // MARK: List
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    filterPill("All", nil)
+                    ForEach(InboxSelection.order.filter { inbox.count(for: $0) > 0 || selection.filter == $0 }, id: \.self) { filterPill($0.short, $0) }
                 }.padding(.horizontal, 12).padding(.vertical, 8)
-                    .glassEffect(.regular, in: Capsule())
+            }.scrollIndicators(.hidden)
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        let items = filtered
+                        if items.isEmpty {
+                            Text("No unread " + (selection.filter?.rawValue.lowercased() ?? "messages"))
+                                .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 30)
+                        }
+                        ForEach(InboxSelection.order, id: \.self) { kind in
+                            let group = items.filter { $0.kind == kind }
+                            if !group.isEmpty {
+                                Text(kind.rawValue).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
+                                    .accessibilityAddTraits(.isHeader)
+                                ForEach(group) { item in row(item).id(item.id) }
+                            }
+                        }
+                        if !inbox.skimChannels.isEmpty && selection.filter == nil { quietRow }
+                        if inbox.snoozedCount > 0 { snoozedNote.padding(.horizontal, 12).padding(.top, 10) }
+                    }.padding(.horizontal, 8).padding(.bottom, 10)
+                }
+                .onChange(of: selection.focusedID) { _, id in
+                    if let id { reader.scrollTo(id) }
+                }
             }
+            Text("J K move · E done · R reply · → open")
+                .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                .padding(.horizontal, 18).padding(.vertical, 7)
         }
-        .padding(15).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 15))
-        .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(selected ? Color.accentColor : Color.secondary.opacity(0.22), lineWidth: selected ? 2 : 1) }
-        .contentShape(RoundedRectangle(cornerRadius: 15))
-        .simultaneousGesture(TapGesture().onEnded { selection.focusedID = item.id })
+    }
+
+    private func filterPill(_ title: String, _ kind: InboxKind?) -> some View {
+        let on = selection.filter == kind
+        return Button {
+            selection.filter = kind
+            selection.focusedID = filtered.first?.id
+            showQuiet = false
+        } label: {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(on ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(on ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary.opacity(0.7)), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func author(_ post: MMPost) -> String {
+        inbox.authors[post.userID]?.displayName ?? store.users[post.userID]?.displayName ?? "Member"
+    }
+
+    @ViewBuilder private func lead(_ item: InboxItem) -> some View {
+        if item.root == nil, item.channel.type == "D" {
+            WorkspaceAvatar(name: item.title, id: item.channel.id, size: 32, user: store.user.flatMap { item.channel.directPartnerID(for: $0.id) })
+        } else {
+            let symbol = item.root != nil ? "bubble.left" : item.channel.type == "G" ? "person.2" : item.channel.type == "P" ? "lock" : "number"
+            Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor)
+                .frame(width: 32, height: 32).background(Color.accentColor.opacity(0.11), in: Circle())
+        }
+    }
+
+    private func row(_ item: InboxItem) -> some View {
+        let selected = !showQuiet && active?.id == item.id
+        let mention = item.kind == .mentions
+        return Button {
+            showQuiet = false
+            selection.focusedID = item.id
+            endEditing()
+        } label: {
+            HStack(spacing: 10) {
+                lead(item)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: item.title).fontWeight(.semibold).lineLimit(1)
+                        if item.root == nil, !InboxStore.isDirect(item.channel), let team = item.channel.teamDisplayName {
+                            Text(verbatim: team).font(.caption2).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1)
+                        }
+                        Spacer(minLength: 4)
+                        if let last = item.posts.last { Text(last.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary) }
+                    }
+                    HStack(spacing: 8) {
+                        Group {
+                            if let last = item.posts.last {
+                                let line = last.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? (last.files.first?.name ?? "Attachment")
+                                let name = author(last).split(separator: " ").first.map(String.init) ?? ""
+                                Text(verbatim: item.channel.type == "D" && item.root == nil ? line : name + ": " + line)
+                            } else { Text("No preview") }
+                        }.font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(verbatim: (mention ? "@ " : "") + item.unreadCount.formatted()).font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(mention ? AnyShapeStyle(.orange) : AnyShapeStyle(Color.accentColor), in: Capsule())
+                    }
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu {
             Button(item.root == nil ? "Open first unread message" : "Open thread") { open(item.openRoute) }
             OpenConversationWindowButton(route: item.openRoute)
-            Button("Reply inline") { beginEditing(item) }
+            Button("Reply") { beginEditing(item) }
+            Button("Mark read") { Task { await inbox.markRead(item) } }
             Button("Keep unread") { Task { await inbox.keepUnread(item) } }
             Button("Remind me in an hour") { Task { await inbox.remind(item) } }
         }
     }
 
-    private func cardTitle(_ item: InboxItem) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                if item.channel.type == "P" { Image(systemName: "lock.fill").font(.caption) }
-                else if item.channel.type == "O" && item.root == nil { Image(systemName: "number").font(.caption) }
-                Text(verbatim: item.title).font(.headline).lineLimit(1)
-                Text(item.kind.badge).font(.caption2.weight(.semibold))
-                    .foregroundStyle(item.kind == .mentions ? Color.orange : .accentColor)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background((item.kind == .mentions ? Color.orange : .accentColor).opacity(0.11), in: RoundedRectangle(cornerRadius: 4))
+    private var snoozedNote: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "clock").foregroundStyle(.secondary)
+            Text("^[\(inbox.snoozedCount) conversation](inflect: true) waiting for a reminder").foregroundStyle(.secondary)
+            Button("Show now") { inbox.showSnoozed() }.buttonStyle(.link)
+        }.font(.callout)
+    }
+
+    private var quietRow: some View {
+        Button { showQuiet = true; endEditing() } label: {
+            HStack {
+                Text("^[\(inbox.skimChannels.count) quiet channel](inflect: true) with news")
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
             }
-            HStack(spacing: 3) {
-                Text("\(item.unreadCount) new")
-                if item.omittedCount > 0 { Text("· \(item.omittedCount) other messages left out") }
-                else { Text("· since"); Text(item.since, style: .time) }
-            }.font(.caption).foregroundStyle(.secondary)
+            .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 9)
+            .background(showQuiet ? AnyShapeStyle(Color.accentColor.opacity(0.14)) : AnyShapeStyle(.quaternary.opacity(0.5)), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).padding(.top, 10)
+    }
+
+    // MARK: Reading pane
+
+    private func subtitle(_ item: InboxItem) -> Text {
+        let place = (InboxStore.isDirect(item.channel) ? "" : "# ") + (item.channel.displayName.isEmpty ? item.channel.name : item.channel.displayName)
+        switch item.kind {
+        case .thread: return Text("Thread in \(place) · ^[\(item.unreadCount) new reply](inflect: true)")
+        case .direct: return Text("\(item.channel.type == "G" ? "Group message" : "Direct message") · \(item.unreadCount) new")
+        case .mentions:
+            return item.omittedCount > 0
+                ? Text("^[\(item.unreadCount) mention](inflect: true) · ^[\(item.omittedCount) other message](inflect: true) left out")
+                : Text("^[\(item.unreadCount) mention](inflect: true)")
+        case .following: return Text("\([item.channel.teamDisplayName, "\(item.unreadCount) new"].compactMap { $0 }.joined(separator: " · "))")
         }
     }
-    private func actions(_ item: InboxItem) -> some View {
-        HStack(spacing: 10) {
-            Button { open(item.openRoute) } label: { Image(systemName: "arrow.up.right") }.buttonStyle(.borderless)
-                .help(item.root == nil ? "Open first unread message" : "Open thread")
-            Button("Mark read") { Task { await inbox.markRead(item) } }.controlSize(.small)
-        }
-    }
-    private var skim: some View {
-        HStack {
-            Text("\(inbox.skimChannels.count) more channels have new messages.").foregroundStyle(.secondary)
-            Spacer(); Button("Skim them") { showSkim = true }.buttonStyle(.link)
-        }.font(.callout).padding(12)
-            .overlay { RoundedRectangle(cornerRadius: 10).stroke(.secondary.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4])) }
-    }
-    private var queue: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Up next").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                ForEach(filtered) { item in
-                    Button {
-                        selection.focusedID = item.id; endEditing()
-                    } label: {
-                        HStack {
-                            Image(systemName: item.kind.symbol).font(.caption).foregroundStyle(.secondary)
-                            Text(verbatim: item.title).lineLimit(1); Spacer()
-                            Text("\(item.unreadCount)").monospacedDigit().foregroundStyle(.secondary) }
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(active?.id == item.id ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 6))
-                    }.buttonStyle(.plain)
-                }
-                Text("Keyboard").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 12)
-                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                    ForEach([("J / K","Next / previous"),("E","Mark read and advance"),("R","Reply inline"),("U","Keep unread"),
-                             ("⌘Z","Undo mark read"),("H","Remind in an hour"),("→","Open in context"),("Space","Quick Look attachment")], id: \.0) { keys, title in
-                        GridRow { Text(keys).fontWeight(.semibold); Text(title).foregroundStyle(.secondary) }
+
+    private func pane(_ item: InboxItem) -> some View {
+        let collapsed = inbox.settings.collapseThreshold > 0 && item.posts.count > inbox.settings.collapseThreshold && !expanded.contains(item.id)
+        let posts = collapsed ? Array(item.posts.suffix(3)) : item.posts
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        if item.root == nil, item.channel.type == "P" { Image(systemName: "lock.fill").font(.caption) }
+                        else if item.root == nil, item.channel.type == "O" { Image(systemName: "number").font(.caption) }
+                        Text(verbatim: item.title).font(.headline).lineLimit(1)
                     }
-                }.font(.caption)
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    subtitle(item).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button("Remind me in an hour", systemImage: "clock") { Task { await inbox.remind(item) } }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).help("Remind me in an hour (H)")
+                Button(item.root == nil ? "Open in channel" : "Open thread", systemImage: "arrow.up.right") { open(item.openRoute) }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).help(item.root == nil ? "Open in its channel (→)" : "Open the thread (→)")
+                Button { Task { await inbox.markRead(item) } } label: { Label("Done", systemImage: "checkmark") }
+                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small)
+                    .help("Mark read and move on (E)")
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let root = item.root {
+                        message(root, context: [root] + item.posts)
+                        let earlier = root.replyCount - item.posts.count
+                        if earlier > 0 {
+                            Button { open(item.openRoute) } label: { Text("^[\(earlier) earlier reply](inflect: true)") }
+                                .buttonStyle(.link).font(.callout).padding(.leading, 42)
+                        }
+                    }
+                    if collapsed {
+                        Button("Show \(item.posts.count - posts.count) earlier messages") { expanded.insert(item.id) }
+                            .buttonStyle(.link).font(.callout).padding(.leading, 42)
+                    }
+                    HStack(spacing: 8) {
+                        Rectangle().fill(Color.accentColor.opacity(0.45)).frame(height: 1)
+                        Text("New").font(.caption.bold()).foregroundStyle(Color.accentColor)
+                    }.accessibilityElement(children: .ignore).accessibilityLabel("New messages")
+                    ForEach(posts) { message($0, context: item.posts) }
+                }
+                .padding(18).frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) { replyField(item) }
         }
     }
+
+    private func message(_ post: MMPost, context: [MMPost]) -> some View {
+        let username = author(post)
+        return HStack(alignment: .top, spacing: 10) {
+            WorkspaceAvatar(name: username, id: post.userID, size: 32, user: post.userID)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(verbatim: username).fontWeight(.semibold)
+                    Button { open(.message(channelID: post.channelID, postID: post.id)) } label: {
+                        Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open message from \(username) in context")
+                    .help("Open this message in context")
+                }
+                if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
+                if !post.fileIDs.isEmpty || !post.files.isEmpty {
+                    PostAttachments(post: post, context: context, store: store.attachments)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func replyField(_ item: InboxItem) -> some View {
+        let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
+        return HStack(spacing: 8) {
+            InboxReplyField(text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
+                            placeholder: item.root == nil ? "Reply to \(item.title)…" : "Reply in thread…",
+                            focusRequest: editingID == item.id ? focusRequest : nil,
+                            onBegin: { editingID = item.id },
+                            onEnd: { if editingID == item.id { editingID = nil } },
+                            escape: endEditing,
+                            submit: { read in send(item, read: read) })
+            let empty = store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Button { send(item, read: false) } label: {
+                Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(empty ? AnyShapeStyle(.quaternary) : AnyShapeStyle(Color.accentColor), in: Circle()).contentShape(Circle())
+            }
+            .buttonStyle(.plain).disabled(empty).accessibilityLabel("Send")
+            .help("Return to send · ⌘Return to send and mark read")
+        }
+        .padding(.leading, 16).padding(.trailing, 7).padding(.vertical, 7)
+        .glassEffect(.regular, in: Capsule())
+        .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
+    }
+
+    // MARK: Quiet channels and the caught-up state
+
+    private func quietCard(limit: Int?) -> some View {
+        let channels = inbox.skimChannels
+        let shown = limit.map { Array(channels.prefix($0)) } ?? channels
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Quiet channels with news").font(.headline)
+                Text("^[\(channels.count) channel](inflect: true) you do not follow closely. Nothing here needs you.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }.padding(.horizontal, 14).padding(.vertical, 11)
+            ForEach(shown) { channel in
+                Divider()
+                Button { open(.channel(channel.id)) } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 16)
+                        Text(verbatim: channel.displayName.isEmpty ? channel.name : channel.displayName).fontWeight(.medium).lineLimit(1)
+                        if let team = channel.teamDisplayName { Text(verbatim: team).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                        Spacer(minLength: 8)
+                        Text(inbox.unread(in: channel).formatted()).font(.callout.weight(.semibold)).monospacedDigit().foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                    }.padding(.horizontal, 14).frame(height: 38).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            if shown.count < channels.count {
+                Divider()
+                Button("Show all \(channels.count)") { allQuiet = true }
+                    .buttonStyle(.link).font(.callout.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 36)
+            }
+        }
+        .background(.background, in: RoundedRectangle(cornerRadius: 14))
+        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary) }
+    }
+
+    private var quietPane: some View {
+        ScrollView { quietCard(limit: nil).frame(maxWidth: 620).padding(18).frame(maxWidth: .infinity) }
+    }
+
+    private var caughtUp: some View {
+        ScrollView {
+            VStack(spacing: 32) {
+                VStack(spacing: 10) {
+                    Image(systemName: "checkmark").font(.system(size: 26, weight: .semibold)).foregroundStyle(Color.accentColor)
+                        .frame(width: 64, height: 64).background(Color.accentColor.opacity(0.12), in: Circle())
+                        .accessibilityHidden(true)
+                    Text("You’re all caught up").font(.title2.bold()).padding(.top, 4)
+                    Text("No unread direct messages, mentions, threads or followed channels.")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 380)
+                    if inbox.snoozedCount > 0 { snoozedNote.padding(.top, 4) }
+                }
+                if !inbox.skimChannels.isEmpty { quietCard(limit: allQuiet ? nil : 5).frame(maxWidth: 620) }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 48).frame(maxWidth: .infinity)
+        }
+        .defaultScrollAnchor(.center)
+    }
+
     private func errorBanner(_ text: String) -> some View {
         HStack {
             Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange); Text(verbatim: text).lineLimit(2)
@@ -303,7 +412,6 @@ struct InboxView: View {
         }.buttonStyle(.borderless).padding(8).background(.orange.opacity(0.09))
     }
     private func undoRead() {
-        pauseScrollReads = true
         Task {
             guard let restored = await inbox.undoLastRead() else { return }
             if let filter = selection.filter, filter != restored.kind { selection.filter = nil }
@@ -329,6 +437,7 @@ struct InboxView: View {
     }
 
     private func beginEditing(_ item: InboxItem) {
+        showQuiet = false
         selection.focusedID = item.id
         focusRequest += 1
         editingID = item.id
@@ -354,6 +463,7 @@ struct InboxView: View {
             guard let i = list.firstIndex(where: { $0.id == item.id }) else { return .ignored }
             let j = max(0, min(list.count-1, i + (press.characters.lowercased() == "j" ? 1 : -1)))
             if i != j { attachmentWindow?.resetFocus() }
+            showQuiet = false
             selection.focusedID = list[j].id
         case "e": Task { await inbox.markRead(item) }
         case "u":
@@ -378,11 +488,8 @@ struct InboxView: View {
 }
 
 private extension InboxKind {
-    var badge: String {
-        switch self { case .direct: "Direct message"; case .following: "Following · all messages"; case .thread: "Thread"; case .mentions: "Mention" }
-    }
-    var symbol: String {
-        switch self { case .direct: "person.2"; case .following: "bell"; case .thread: "bubble.left.and.bubble.right"; case .mentions: "at" }
+    var short: String {
+        switch self { case .direct: "Direct"; case .following: "Following"; case .thread: "Threads"; case .mentions: "Mentions" }
     }
 }
 

@@ -94,7 +94,6 @@ struct InboxSettingsView: View {
                 Picker("Order", selection: $store.settings.directFirst) {
                     Text("Direct first, then oldest unread").tag(true); Text("Oldest unread first").tag(false)
                 }
-                Toggle("Mark as read while I scroll past", isOn: $store.settings.markOnScroll)
                 Picker("Collapse long conversations", selection: $store.settings.collapseThreshold) {
                     Text("After 10 new messages").tag(10); Text("After 25 new messages").tag(25); Text("Never").tag(0)
                 }

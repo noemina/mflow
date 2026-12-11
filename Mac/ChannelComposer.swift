@@ -12,9 +12,10 @@ struct ChannelComposer: View {
     let isSending: Bool
     let send: () async -> Void
     @State private var suggestions: [MMUser] = []
+    @State private var editorHeight: CGFloat = 32
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             StagedAttachmentStrip(store: store.attachments, key: key)
             if !suggestions.isEmpty {
                 ScrollView(.horizontal) {
@@ -26,29 +27,36 @@ struct ChannelComposer: View {
                                 }
                             }.buttonStyle(.borderless)
                         }
-                    }
+                    }.padding(.horizontal, 6)
                 }.scrollIndicators(.hidden)
             }
-            ZStack(alignment: .topLeading) {
-                if text.isEmpty { Text(placeholder).foregroundStyle(.secondary).padding(.top, 4).allowsHitTesting(false) }
-                ComposerEditor(text: $text, accessibleName: placeholder, submit: {
-                    if canSend { Task { await send() } }
-                }, pasteFiles: { store.attachments.pasteFiles(for: key) })
-                .frame(minHeight: 32, maxHeight: min(112, max(32, CGFloat(text.filter { $0 == "\n" }.count + 1) * 18 + 8)))
-            }
-            HStack(spacing: 10) {
-                Button { store.attachments.pickFiles(for: key) } label: { Label("Attach files", systemImage: "paperclip").labelStyle(.iconOnly) }
-                    .buttonStyle(.borderless).help("Attach files")
-                Button { NSApp.orderFrontCharacterPalette(nil) } label: { Label("Emoji", systemImage: "face.smiling").labelStyle(.iconOnly) }
-                    .buttonStyle(.borderless).help("Insert emoji")
-                Spacer(minLength: 2)
-                if isSending { ProgressView().controlSize(.small) }
+            HStack(alignment: .bottom, spacing: 6) {
+                Button { store.attachments.pickFiles(for: key) } label: {
+                    Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
+                        .frame(width: 28, height: 28).background(.quaternary, in: Circle()).contentShape(Circle())
+                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files").help("Attach files")
+                ZStack(alignment: .topLeading) {
+                    if text.isEmpty { Text(placeholder).foregroundStyle(.secondary).lineLimit(1).padding(.top, 3).allowsHitTesting(false) }
+                    ComposerEditor(text: $text, height: $editorHeight, accessibleName: placeholder, submit: {
+                        if canSend { Task { await send() } }
+                    }, pasteFiles: { store.attachments.pasteFiles(for: key) })
+                    // Grow with the wrapped text for about nine lines, then scroll.
+                    .frame(height: min(160, max(22, editorHeight)))
+                }.padding(.vertical, 3)
+                Button { NSApp.orderFrontCharacterPalette(nil) } label: {
+                    Image(systemName: "face.smiling").font(.system(size: 15)).frame(width: 26, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Insert emoji").help("Insert emoji")
                 Button { Task { await send() } } label: {
-                    Label("Send", systemImage: "return").labelStyle(.titleAndIcon).fontWeight(.semibold)
-                }.buttonStyle(.borderedProminent).controlSize(.small).disabled(!canSend)
+                    ZStack {
+                        if isSending { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(.white) }
+                    }
+                    .frame(width: 28, height: 28)
+                    .background(canSend ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary), in: Circle()).contentShape(Circle())
+                }.buttonStyle(.plain).disabled(!canSend).accessibilityLabel("Send").help("Send (Return)")
             }
-        }.padding(.horizontal, 13).padding(.vertical, 9)
-            .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        }.padding(.horizontal, 8).padding(.vertical, 7)
+            .glassEffect(.regular, in: .rect(cornerRadius: 21))
             .task(id: mentionQuery) {
                 suggestions = []
                 guard let term = mentionQuery, let client = store.client else { return }
@@ -72,6 +80,7 @@ struct ChannelComposer: View {
 
 private struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
+    @Binding var height: CGFloat
     let accessibleName: String
     let submit: () -> Void
     let pasteFiles: () -> Void
@@ -88,6 +97,25 @@ private struct ComposerEditor: NSViewRepresentable {
     final class Editor: NSTextView {
         var submit: (() -> Void)?
         var pasteFiles: (() -> Void)?
+        var heightChanged: ((CGFloat) -> Void)?
+        private var reportedHeight: CGFloat = 0
+
+        /// Height of the text as wrapped at the current width, including the insets.
+        func reportHeight() {
+            let width = bounds.width - textContainerInset.width * 2
+            guard width > 0, let font else { return }
+            // A trailing newline starts a line that the measurement would otherwise leave out.
+            let measured = string.isEmpty || string.hasSuffix("\n") ? string + " " : string
+            let rect = NSAttributedString(string: measured, attributes: [.font: font])
+                .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
+                              options: [.usesLineFragmentOrigin, .usesFontLeading])
+            let height = ceil(rect.height) + textContainerInset.height * 2
+            guard height != reportedHeight else { return }
+            reportedHeight = height
+            heightChanged?(height)
+        }
+        override func didChangeText() { super.didChangeText(); reportHeight() }
+        override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); reportHeight() }
         override func keyDown(with event: NSEvent) {
             if [36, 76].contains(event.keyCode), !event.modifierFlags.contains(.shift), !hasMarkedText() {
                 submit?()
@@ -129,10 +157,15 @@ private struct ComposerEditor: NSViewRepresentable {
         context.coordinator.parent = self
         editor.submit = submit
         editor.pasteFiles = pasteFiles
+        editor.heightChanged = { value in
+            // Reported during layout or a view update, so apply it afterwards.
+            DispatchQueue.main.async { if height != value { height = value } }
+        }
         editor.setAccessibilityLabel(accessibleName)
         if editor.string != text {
             editor.string = text
             editor.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
         }
+        editor.reportHeight()
     }
 }

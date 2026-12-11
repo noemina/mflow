@@ -49,6 +49,10 @@ struct ConversationView: View {
     @State private var fileToPreview: PendingRoute?
     @Binding private var requestedRoute: PendingRoute?
     @State private var forwarding: ForwardFile?
+    @AppStorage("sidebarTeam") private var teamID = ""
+    @State private var switching = false
+    @State private var showAllDirect = false
+    @State private var showQuiet = false
 
     init(store: ChatStore, threadID: String? = nil, fileID: String? = nil, requestedRoute: Binding<PendingRoute?> = .constant(nil)) {
         self.store = store
@@ -60,8 +64,7 @@ struct ConversationView: View {
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 180, ideal: 235, max: 320)
-                .navigationTitle("CERN Mattermost")
+                .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 320)
 
         } detail: {
             VStack(spacing: 0) {
@@ -116,11 +119,14 @@ struct ConversationView: View {
         .sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.url) }
         .onReceive(NotificationCenter.default.publisher(for: .mflowShowJumpPalette)) { _ in palette.toggle() }
         .onReceive(NotificationCenter.default.publisher(for: .mflowCompose)) { _ in composing = true }
+        .onReceive(NotificationCenter.default.publisher(for: .mflowSignOut)) { _ in requestSignOut() }
         .background {
             Group {
                 Button("Jump to", action: { palette.toggle() }).keyboardShortcut("k")
                 Button("Inbox") { open(.inbox, .current) }.keyboardShortcut("1")
                 Button("Refresh") { Task { await store.refresh() } }.keyboardShortcut("r")
+                Button("Switch Team") { switching.toggle() }.keyboardShortcut("t", modifiers: [.command, .shift])
+                Button("All Teams") { teamID = "" }.keyboardShortcut("0")
             }.frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .onChange(of: requestedRoute, initial: true) { consumeRequestedRoute() }
@@ -133,30 +139,17 @@ struct ConversationView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Menu {
-                    if store.isOffline { Text("Team actions unavailable offline") }
-                    if store.workspaceTeams.isEmpty { Text("No teams available") }
-                    ForEach(store.workspaceTeams) { team in
-                        Button(team.markReadCommandTitle) { store.requestTeamRead(team) }
-                            .disabled(store.isOffline || store.markingTeamRead)
-                    }
-                } label: {
-                    Text("CERN Mattermost").font(.headline).lineLimit(1)
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
-                .accessibilityLabel("Workspace actions").accessibilityValue("CERN Mattermost")
-                .help("Workspace actions")
-                Spacer()
+            HStack(spacing: 4) {
+                teamButton
                 Button("New direct message", systemImage: "square.and.pencil") { composing = true }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
                     .help("New direct message")
-            }.padding(.horizontal, 16).padding(.top, 11)
+            }.padding(.leading, 8).padding(.trailing, 14).padding(.top, 8)
             Button { palette = true } label: {
                 HStack { Image(systemName: "magnifyingglass"); Text("Jump to…"); Spacer(); Text("⌘K").font(.caption) }
-                    .foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 8))
-            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 9).padding(.bottom, 4)
+                    .foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(.quaternary.opacity(0.55), in: Capsule())
+            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 4)
             List(selection: Binding<WorkspaceDestination?>(
                 get: { store.navigation },
                 set: { value in
@@ -170,48 +163,90 @@ struct ConversationView: View {
                     shortcut("Inbox", "tray", .inbox, store.inbox.totalUnread)
                     shortcut("Threads", "bubble.left.and.bubble.right", .threads,
                              store.inbox.count(for: .thread))
-                    shortcut("Files", "paperclip", .files)
-                    shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)
-                    shortcut("Saved", "bookmark", .saved)
+                    // Drafts earn a row only while there is something in them.
+                    if !store.draftChannelIDs.isEmpty || store.navigation == .drafts {
+                        shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)
+                    }
                 }
                 if !followed.isEmpty {
                     Section("Following") { ForEach(followed) { channelRow($0) } }
                 }
                 if !direct.isEmpty {
-                    Section("Direct messages") { ForEach(direct) { channelRow($0) } }
+                    let shown = visibleDirect
+                    Section("Direct messages") {
+                        ForEach(shown) { channelRow($0) }
+                        if shown.count < direct.count || showAllDirect {
+                            disclosure(showAllDirect ? "Show fewer" : "\(direct.count - shown.count) more", open: showAllDirect) { showAllDirect.toggle() }
+                        }
+                    }
                 }
                 if !remaining.isEmpty {
-                    Section("Channels") { ForEach(remaining) { channelRow($0) } }
+                    let quiet = quietChannels
+                    Section("Channels") {
+                        ForEach(remaining.filter { channel in showQuiet || !quiet.contains { $0.id == channel.id } }) { channelRow($0) }
+                        if !quiet.isEmpty {
+                            disclosure(showQuiet ? "Hide quiet channels" : "^[\(quiet.count) quiet channel](inflect: true)", open: showQuiet) { showQuiet.toggle() }
+                        }
+                    }
                 }
             }.listStyle(.sidebar)
         }.safeAreaInset(edge: .bottom, spacing: 0) {
             if let user = store.user {
-                VStack(spacing: 0) {
-                    Divider()
-                    HStack {
-                        WorkspaceAvatar(name: user.displayName, id: user.id, size: 30)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: user.displayName).fontWeight(.medium).lineLimit(1)
-                            Text(store.teamReadStatus ?? connectionDescription).font(.caption).foregroundStyle(.secondary)
-                                .task(id: store.teamReadStatus) {
-                                    guard let status = store.teamReadStatus else { return }
-                                    AccessibilityNotification.Announcement(status).post()
-                                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                                    if !store.markingTeamRead, store.teamReadStatus == status { store.teamReadStatus = nil }
-                                }
-                        }
-                        Spacer()
-                        Menu {
-                            SettingsLink { Label("Settings", systemImage: "gearshape") }
-                            Button("Sign out") {
-                                if store.unsentSummary != nil { confirmSignOut = true }
-                                else { Task { await store.signOut() } }
+                HStack(spacing: 9) {
+                    WorkspaceAvatar(name: user.displayName, id: user.id, size: 26, user: user.id)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(verbatim: user.displayName).fontWeight(.medium).lineLimit(1)
+                        Text(store.teamReadStatus ?? connectionDescription).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .task(id: store.teamReadStatus) {
+                                guard let status = store.teamReadStatus else { return }
+                                AccessibilityNotification.Announcement(status).post()
+                                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                                if !store.markingTeamRead, store.teamReadStatus == status { store.teamReadStatus = nil }
                             }
-                        } label: { Image(systemName: "ellipsis.circle") }
-                            .menuStyle(.borderlessButton).fixedSize().help("Account and settings")
-                    }.padding(12)
-                }.background(.bar)
+                    }
+                    Spacer(minLength: 0)
+                    SettingsLink { Image(systemName: "gearshape") }
+                        .buttonStyle(.borderless).accessibilityLabel("Settings").help("Settings")
+                }
+                .padding(.horizontal, 14).padding(.vertical, 9).background(.bar)
+                .contextMenu { Button("Sign Out…", action: requestSignOut) }
             }
+        }
+    }
+
+    private func requestSignOut() {
+        if store.unsentSummary != nil { confirmSignOut = true }
+        else { Task { await store.signOut() } }
+    }
+
+    /// The team the sidebar is scoped to, or nil for all teams (also when a remembered team is gone).
+    private var team: WorkspaceTeam? { store.workspaceTeams.first { $0.id == teamID } }
+    private var teamButton: some View {
+        let current = team
+        let newsElsewhere = current != nil && store.workspaceTeams.contains { $0.id != current?.id && store.activity(inTeam: $0.id).hasNews }
+        return Button { switching = true } label: {
+            HStack(spacing: 8) {
+                if let current { TeamIcon(team: current, size: 24) }
+                else {
+                    Image(systemName: "square.grid.2x2").font(.system(size: 12, weight: .medium))
+                        .frame(width: 24, height: 24).background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                }
+                Text(verbatim: current?.name ?? String(localized: "All Teams")).font(.headline).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if newsElsewhere {
+                    Circle().fill(Color.accentColor).frame(width: 7, height: 7).accessibilityLabel("Other teams have news")
+                }
+            }
+            .padding(.horizontal, 7).padding(.vertical, 6)
+            .background(switching ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Switch team").accessibilityValue(current?.name ?? "All Teams")
+        .help("Switch team (⇧⌘T)")
+        .popover(isPresented: $switching, arrowEdge: .bottom) {
+            TeamSwitcher(store: store, selection: $teamID) { switching = false }
         }
     }
 
@@ -219,18 +254,49 @@ struct ConversationView: View {
         if store.queuedCount > 0 { return "\(store.isOffline ? "Offline" : "Syncing") · \(store.queuedCount) queued" }
         return store.isConnected ? "Live" : (store.isOffline ? "Offline" : "Connecting…")
     }
+    /// Channels of the selected team. Direct messages belong to no team and are always listed.
+    private var scoped: [MMChannel] {
+        guard let team else { return store.channels }
+        return store.channels.filter { $0.isDM || $0.teamID == team.id }
+    }
     private var followed: [MMChannel] {
-        store.channels.filter { !$0.isDM && store.inbox.level(for: $0) == .everything }.sorted(by: channelOrder)
+        scoped.filter { !$0.isDM && store.inbox.level(for: $0) == .everything }.sorted(by: channelOrder)
     }
     private var direct: [MMChannel] {
-        store.channels.filter(\.isDM).sorted { $0.lastPostAt > $1.lastPostAt }
+        scoped.filter(\.isDM).sorted { $0.lastPostAt > $1.lastPostAt }
+    }
+    /// The most recent conversations, plus any that are unread or open.
+    private var visibleDirect: [MMChannel] {
+        if showAllDirect { return direct }
+        return direct.enumerated().filter { index, channel in
+            index < 6 || store.inbox.unread(in: channel) > 0 || store.navigation == .channel(channel.id)
+        }.map(\.element)
     }
     private var remaining: [MMChannel] {
-        store.channels.filter { !$0.isDM && store.inbox.level(for: $0) != .everything }.sorted { a, b in
+        scoped.filter { !$0.isDM && store.inbox.level(for: $0) != .everything }.sorted { a, b in
             let mutedA = store.inbox.level(for: a) == .muted
             let mutedB = store.inbox.level(for: b) == .muted
             return mutedA == mutedB ? channelOrder(a, b) : !mutedA
         }
+    }
+    /// Channels with nothing new, folded away unless one of them is open.
+    private var quietChannels: [MMChannel] {
+        remaining.filter { channel in
+            if store.navigation == .channel(channel.id) { return false }
+            let level = store.inbox.level(for: channel)
+            if level == .muted { return true }
+            if store.inbox.mentions(in: channel) > 0 { return false }
+            return level == .quiet || store.inbox.unread(in: channel) == 0
+        }
+    }
+    private func disclosure(_ title: LocalizedStringKey, open: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: open ? "chevron.up" : "chevron.right").font(.caption2.weight(.semibold)).frame(width: 17)
+                Text(title)
+                Spacer(minLength: 0)
+            }.foregroundStyle(.secondary).contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
     private func channelOrder(_ a: MMChannel, _ b: MMChannel) -> Bool {
         a.workspaceTitle.localizedStandardCompare(b.workspaceTitle) == .orderedAscending
@@ -245,9 +311,9 @@ struct ConversationView: View {
         let mentions = store.inbox.mentions(in: channel)
         let counted = channel.isDM || level == .everything
         let muted = !channel.isDM && level == .muted
-        let duplicate = !channel.isDM && store.channels.contains { $0.id != channel.id && $0.workspaceTitle == channel.workspaceTitle }
+        let duplicate = !channel.isDM && scoped.contains { $0.id != channel.id && $0.workspaceTitle == channel.workspaceTitle }
         return HStack(spacing: 7) {
-            if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17) }
+            if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: store.user.flatMap { channel.directPartnerID(for: $0.id) }) }
             else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: channel.workspaceTitle).lineLimit(1).fontWeight(unread > 0 && !muted && level != .quiet ? .semibold : .regular)
@@ -401,20 +467,4 @@ extension MMChannel {
     var isDM: Bool { type == "D" || type == "G" }
     var workspaceTitle: String { displayName.isEmpty ? name : displayName }
     var channelSymbol: String { isDM ? "person.2" : (type == "P" ? "lock" : "number") }
-}
-
-struct WorkspaceAvatar: View {
-    let name: String
-    let id: String
-    let size: CGFloat
-    var body: some View {
-        let colors: [Color] = [.teal, .purple, .indigo, .blue, .pink, .brown]
-        let tint = colors[id.utf8.reduce(0) { ($0 + Int($1)) % colors.count }]
-        let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "," })
-        let initials = words.prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
-        Text(verbatim: initials.isEmpty ? "?" : initials)
-            .font(.system(size: size * 0.37, weight: .semibold, design: .rounded))
-            .foregroundStyle(.white).frame(width: size, height: size).background(tint, in: Circle())
-            .accessibilityHidden(true)
-    }
 }

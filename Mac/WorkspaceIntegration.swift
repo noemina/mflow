@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 extension Notification.Name {
     static let mflowShowJumpPalette = Notification.Name("MFlow.showJumpPalette")
     static let mflowCompose = Notification.Name("MFlow.compose")
+    static let mflowSignOut = Notification.Name("MFlow.signOut")
 }
 
 struct PendingRoute: Identifiable, Equatable {

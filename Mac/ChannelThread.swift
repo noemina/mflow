@@ -41,10 +41,18 @@ struct ChannelThread: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Thread").font(.title3.weight(.semibold)); Spacer()
-                Button(isFollowing ? "Following" : "Follow") { Task { await toggleFollow() } }
-                    .controlSize(.small).foregroundStyle(isFollowing ? Color.accentColor : .primary).disabled(updatingFollow || teamID == nil)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Thread").font(.headline)
+                    Text(verbatim: (channel.isDM ? "" : "# ") + channel.workspaceTitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Button(isFollowing ? "Stop following this thread" : "Follow this thread", systemImage: isFollowing ? "bell.fill" : "bell") {
+                    Task { await toggleFollow() }
+                }
+                .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(isFollowing ? Color.accentColor : .secondary)
+                .disabled(updatingFollow || teamID == nil)
+                .help(isFollowing ? "Following this thread. Click to stop." : "Follow this thread")
                 if close != nil || embedded {
                     OpenConversationWindowButton(route: .thread(channelID: channel.id, rootID: rootID), afterOpen: close)
                         .labelStyle(.iconOnly).buttonStyle(.borderless)
@@ -52,10 +60,10 @@ struct ChannelThread: View {
                 if let close {
                     Button("Close thread", systemImage: "xmark", action: close).labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
-            }.padding(12)
+            }.padding(.horizontal, 14).padding(.vertical, 10)
             Divider()
             if let errorText { Text(errorText).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 6) }
-            if loading && posts.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            if loading && posts.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).safeAreaInset(edge: .bottom, spacing: 0) { composer } }
             else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -63,7 +71,7 @@ struct ChannelThread: View {
                             ForEach(posts) { post in
                                 HStack(alignment: .top, spacing: 7) {
                                     let name = store.users[post.userID]?.displayName ?? "Member"
-                                    WorkspaceAvatar(name: name, id: post.userID, size: 24)
+                                    WorkspaceAvatar(name: name, id: post.userID, size: 26, user: post.userID)
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack { Text(verbatim: name).fontWeight(.semibold); Text(post.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary) }
                                         if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
@@ -71,12 +79,18 @@ struct ChannelThread: View {
                                     }
                                 }.contextMenu { CopyMessageLink(channel: channel, postID: post.id) }
                                 .id(post.id)
-                                if post.id == rootID { Divider() }
+                                if post.id == rootID {
+                                    HStack(spacing: 8) {
+                                        Text("^[\(max(0, posts.count - 1)) reply](inflect: true)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                        Rectangle().fill(.quaternary).frame(height: 1)
+                                    }
+                                }
                             }
                             Color.clear.frame(height: 2).id("thread-bottom")
                                 .onScrollVisibilityChange { bottomVisible = $0 }
-                        }.padding(12)
+                        }.padding(14)
                     }
+                    .safeAreaInset(edge: .bottom, spacing: 0) { composer }
                     .onScrollGeometryChange(for: Bool.self, of: { geometry in
                         geometry.contentSize.height - geometry.visibleRect.maxY < 85
                     }) { _, atBottom in
@@ -94,10 +108,6 @@ struct ChannelThread: View {
                     }
                 }
             }
-            Spacer(minLength: 0)
-            ChannelComposer(store: store, key: key, channelID: channel.id, rootID: rootID, placeholder: "Reply in thread…",
-                            text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }), isSending: sending || store.isSubmittingDraft(key), send: submit)
-                .padding(8)
         }.onAppear { store.openedThread(rootID, in: channel.id) }
             .task(id: store.revision(in: channel.id)) { await refresh() }
             .task(id: visibleLatestReply?.id) {
@@ -108,6 +118,12 @@ struct ChannelThread: View {
             }
             .onChange(of: store.inbox.isFollowing(thread: rootID)) { _, new in following = new }
             .attachmentDropTarget(store: store.attachments, key: key)
+    }
+    private var composer: some View {
+        ChannelComposer(store: store, key: key, channelID: channel.id, rootID: rootID, placeholder: "Reply in thread…",
+                        text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
+                        isSending: sending || store.isSubmittingDraft(key), send: submit)
+            .padding(.horizontal, 10).padding(.bottom, 10).padding(.top, 6)
     }
     private var visibleLatestReply: MMPost? {
         guard windowState == .key, enabled, bottomVisible, loadedLatest, !store.isOffline, errorText == nil else { return nil }

@@ -120,8 +120,20 @@ final class InboxStore {
         let user = me ?? authors[snapshot.userID]
         return FollowLevel(notifications: memberships[channel.id]?.notifyProps ?? [:], globalDesktop: user?.notifyProps?["desktop"])
     }
+    /// Unread messages shown beside a conversation. For conversations the Inbox lists in full (direct
+    /// messages and followed channels) this is exactly what the Inbox holds, so the two always agree.
+    /// The server's message counters also count replies in threads that were already read there.
     func unread(in channel: MMChannel) -> Int {
-        memberships[channel.id]?.unread(in: channel, collapsed: snapshot.collapsed && !Self.isDirect(channel)) ?? 0
+        if snapshot.hasLoadedMemberships, Self.isDirect(channel) || level(for: channel) == .everything {
+            return snapshot.items.filter { $0.channel.id == channel.id }.reduce(0) { $0 + $1.unreadCount }
+        }
+        return memberships[channel.id]?.unread(in: channel, collapsed: snapshot.collapsed && !Self.isDirect(channel)) ?? 0
+    }
+    /// Conversations hidden from the Inbox until their reminder is due. They still count as unread elsewhere.
+    var snoozedCount: Int { snapshot.items.count - items.count }
+    func showSnoozed() {
+        snapshot.snoozed = [:]
+        onChange?()
     }
     func mentions(in channel: MMChannel) -> Int {
         guard let m = memberships[channel.id] else { return 0 }

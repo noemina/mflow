@@ -66,21 +66,15 @@ struct ChannelScreen: View {
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: title).font(.headline).lineLimit(1)
-                    subtitle.font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }.frame(maxWidth: 370, alignment: .leading)
-            }
             if !channel.isDM {
-                ToolbarItem { FollowLevelPicker(store: store.inbox, channel: channel).labelStyle(.titleAndIcon) }
+                ToolbarItem { FollowLevelPicker(store: store.inbox, channel: channel).labelStyle(.iconOnly) }
             }
+            ToolbarItem { Button("Search", systemImage: "magnifyingglass") { search.toggle() }.keyboardShortcut("f").help("Search in conversation") }
+            ToolbarItem { Button("Pinned Messages", systemImage: showPins ? "pin.fill" : "pin") { thread.wrappedValue = nil; showPins.toggle() }.help("Pinned messages") }
+            ToolbarItem { Button("Files", systemImage: "paperclip", action: showFiles).help("Files in this conversation") }
             if !independent || embedded {
                 ToolbarItem { OpenConversationWindowButton(route: .channel(channel.id)).labelStyle(.iconOnly) }
             }
-            ToolbarItem { Button("Files", systemImage: "paperclip", action: showFiles).labelStyle(.titleAndIcon).help("Files in this conversation") }
-            ToolbarItem { Button("Pinned", systemImage: "pin") { thread.wrappedValue = nil; showPins.toggle() }.labelStyle(.titleAndIcon).help("Pinned messages") }
-            ToolbarItem { Button("Search", systemImage: "magnifyingglass") { search.toggle() }.keyboardShortcut("f").help("Search in conversation") }
         }
         .task(id: reloadID) {
             if independent { await refreshIndependent() }
@@ -132,7 +126,9 @@ struct ChannelScreen: View {
 
     @ViewBuilder private var timeline: some View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
-        let timelinePosts = posts
+        let allPosts = posts
+        let timelinePosts = ThreadSummary.roots(in: allPosts)
+        let threads = ThreadSummary.summaries(in: allPosts) { store.inbox.snapshot.threads[$0]?.unreadReplies ?? 0 }
         if timelinePosts.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
             ProgressView("Loading messages…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if timelinePosts.isEmpty {
@@ -161,10 +157,11 @@ struct ChannelScreen: View {
                             let grouped = !day && !unread && prior?.userID == post.userID &&
                                 post.createdAt.timeIntervalSince(prior?.createdAt ?? .distantPast) < 300
                             VStack(alignment: .leading, spacing: 0) {
-                                if day { timelineDivider(post.createdAt.formatted(date: .complete, time: .omitted), color: .secondary) }
-                                if unread { timelineDivider("New since you were last here", color: .red) }
-                                ChannelMessageRow(post: post, channel: channel, context: timelinePosts, store: store, grouped: grouped,
-                                                  saved: savedIDs.contains(post.id), openThread: { showPins = false; thread.wrappedValue = post.rootID.isEmpty ? post.id : post.rootID },
+                                if day { dayPill(post.createdAt) }
+                                if unread { newDivider }
+                                ChannelMessageRow(post: post, channel: channel, context: allPosts, store: store, grouped: grouped,
+                                                  saved: savedIDs.contains(post.id), thread: threads[post.id],
+                                                  threadOpen: thread.wrappedValue == post.id, openThread: { showPins = false; thread.wrappedValue = post.rootID.isEmpty ? post.id : post.rootID },
                                                   react: { name, add in react(name, add: add, post: post) },
                                                   save: { toggleSave(post) }, pin: { togglePin(post) },
                                                   edit: { editText = post.message; editPost = post },
@@ -173,23 +170,23 @@ struct ChannelScreen: View {
                         }
                         Color.clear.frame(height: 8).id("timeline-bottom")
                             .onScrollVisibilityChange { bottomVisible = $0 }
-                    }.padding(.horizontal, 18)
+                    }.padding(.horizontal, 8)
                 }
                 .onScrollGeometryChange(for: Bool.self, of: { geometry in
                     geometry.contentSize.height - geometry.visibleRect.maxY < 85
                 }) { _, atBottom in nearBottom = atBottom; if atBottom { showNew = false } }
                 .onChange(of: posts.last?.id, initial: true) { old, new in
                     guard new != nil else { return }
-                    if let anchor = selectedAnchor, posts.contains(where: { $0.id == anchor }) {
-                        reader.scrollTo(anchor, anchor: .center)
+                    if let anchor = selectedAnchor, let row = timelineRow(for: anchor) {
+                        reader.scrollTo(row, anchor: .center)
                         selectedAnchor = nil
                     } else if old == nil || old == new || nearBottom {
                         reader.scrollTo("timeline-bottom", anchor: .bottom)
                     } else { showNew = true }
                 }
                 .onChange(of: selectedAnchor) { _, id in
-                    if let id, posts.contains(where: { $0.id == id }) {
-                        reader.scrollTo(id, anchor: .center)
+                    if let id, let row = timelineRow(for: id) {
+                        reader.scrollTo(row, anchor: .center)
                         selectedAnchor = nil
                     }
                 }
@@ -217,16 +214,21 @@ struct ChannelScreen: View {
                 }.padding(8).foregroundStyle(.secondary)
             }
             if search { searchStrip }
-            timeline
-            let typing = store.typingUsers(in: channel.id)
-            if !typing.isEmpty {
-                Text(typing.joined(separator: ", ") + " typing…")
-                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
+            // The composer floats over the timeline, which scrolls underneath it.
+            timeline.safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(alignment: .leading, spacing: 3) {
+                    let typing = store.typingUsers(in: channel.id)
+                    if !typing.isEmpty {
+                        Text(typing.joined(separator: ", ") + " typing…")
+                            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 2)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
+                                    placeholder: "Message \(title)", text: composerText,
+                                    isSending: sending || store.isSubmittingDraft(draftKey), send: submit)
+                }
+                .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
             }
-            ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
-                            placeholder: "Message \(title)", text: composerText,
-                            isSending: sending || store.isSubmittingDraft(draftKey), send: submit)
-                .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 4)
         }
         .attachmentDropTarget(store: store.attachments, key: draftKey)
         .task(id: visibleLatestPost?.id) {
@@ -260,8 +262,32 @@ struct ChannelScreen: View {
                 .task(id: reloadID) { await refreshPins() }
         }
     }
-    private func timelineDivider(_ label: String, color: Color) -> some View {
-        HStack { Rectangle().fill(color.opacity(0.30)).frame(height: 1); Text(label).font(.caption.weight(.medium)).foregroundStyle(color); Rectangle().fill(color.opacity(0.30)).frame(height: 1) }.padding(.vertical, 9)
+    private func dayPill(_ date: Date) -> some View {
+        let calendar = Calendar.current
+        let label = calendar.isDateInToday(date) ? String(localized: "Today")
+            : calendar.isDateInYesterday(date) ? String(localized: "Yesterday")
+            : date.formatted(.dateTime.weekday(.wide).day().month(.wide).year())
+        return Text(label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 3)
+            .background(.regularMaterial, in: Capsule()).overlay { Capsule().strokeBorder(.quaternary) }
+            .frame(maxWidth: .infinity).padding(.vertical, 8)
+            .accessibilityAddTraits(.isHeader)
+    }
+    private var newDivider: some View {
+        HStack(spacing: 8) {
+            Rectangle().fill(Color.accentColor.opacity(0.45)).frame(height: 1)
+            Text("New").font(.caption.bold()).foregroundStyle(Color.accentColor)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .accessibilityElement(children: .ignore).accessibilityLabel("New since you were last here")
+    }
+    /// The timeline row that stands for a post. A reply is represented by its thread's first message, and its thread opens.
+    private func timelineRow(for id: String) -> String? {
+        guard let post = posts.first(where: { $0.id == id }) else { return nil }
+        guard !post.rootID.isEmpty else { return id }
+        showPins = false
+        thread.wrappedValue = post.rootID
+        return posts.contains { $0.id == post.rootID } ? post.rootID : nil
     }
     private var searchStrip: some View {
         VStack(spacing: 3) {

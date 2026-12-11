@@ -31,6 +31,33 @@ final class InboxStoreTests: XCTestCase {
                                  "notify_props": ["first_name": "true", "channel": "true"]])
     }
 
+    func testTimelineShowsThreadsAsOneRowWithASummary() {
+        let posts = [post("root", text: "Slides", time: 1), post("r1", text: "First", time: 2, root: "root", author: "lena"),
+                     post("plain", text: "Hello", time: 3), post("r2", text: "Second", time: 4, root: "root", author: "tomas"),
+                     post("r3", text: "Third", time: 5, root: "root", author: "lena"),
+                     post("orphan", text: "Reply to an older message", time: 6, root: "older")]
+        XCTAssertEqual(ThreadSummary.roots(in: posts).map(\.id), ["root", "plain"])
+        let summaries = ThreadSummary.summaries(in: posts) { $0 == "root" ? 2 : 0 }
+        XCTAssertEqual(Array(summaries.keys), ["root"])
+        let summary = summaries["root"]
+        XCTAssertEqual(summary?.count, 3)
+        XCTAssertEqual(summary?.unread, 2)
+        XCTAssertEqual(summary?.participants, ["tomas", "lena"])
+        XCTAssertEqual(summary?.latest?.id, "r3")
+    }
+
+    func testInboxListGroupsItemsByKindAndKeepsStoreOrderInsideAGroup() throws {
+        let c = try channel("c")
+        func item(_ id: String, _ kind: InboxKind) throws -> InboxItem {
+            InboxItem(channel: try channel(id), kind: kind, posts: [post(id, text: id, time: 1)], root: nil, omittedCount: 0)
+        }
+        _ = c
+        let items = [try item("f1", .following), try item("t", .thread), try item("d", .direct), try item("m", .mentions), try item("f2", .following)]
+        XCTAssertEqual(InboxSelection().filtered(items).map(\.id), ["d", "m", "t", "f1", "f2"])
+        XCTAssertEqual(InboxSelection(filter: .following).filtered(items).map(\.id), ["f1", "f2"])
+        XCTAssertEqual(InboxSelection().active(items)?.id, "d")
+    }
+
     func testChannelFilterKeepsExactMentionsAndThreadOwnership() throws {
         let posts = [post("plain", text: "Unrelated", time: 7), post("old", text: "@sam", time: 2),
                      post("keyword", text: "Detector LHCb is live.", time: 3),
@@ -178,8 +205,17 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertNil(store.errorMessage)
         XCTAssertFalse(store.lastRefreshFailed)
         let dm = try XCTUnwrap(store.items.first { $0.kind == .direct })
+        // The sidebar count for a direct message is what the Inbox holds for it, not the server's counter.
+        XCTAssertEqual(store.unread(in: dm.channel), dm.unreadCount)
         await store.remind(dm)
         XCTAssertEqual(store.totalUnread, 2)
+        // A snoozed conversation leaves the Inbox but is still unread, and the Inbox can say so.
+        XCTAssertEqual(store.unread(in: dm.channel), dm.unreadCount)
+        XCTAssertEqual(store.snoozedCount, 1)
+        store.showSnoozed()
+        XCTAssertEqual(store.snoozedCount, 0)
+        XCTAssertTrue(store.items.contains { $0.id == dm.id })
+        await store.remind(dm)
         var sentIn: String?
         store.sendReply = { text, channel, root in
             sentIn = channel
@@ -196,7 +232,7 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertTrue(store.skimChannels.isEmpty)
         await store.viewedLatest(channel: skim, through: Date(timeIntervalSince1970: 9))
         let paths = InboxTransport.state.withLock { $0[host]?.actions ?? [] }
-        XCTAssertEqual(paths, ["set_unread", "reminder", "view", "view"])
+        XCTAssertEqual(paths, ["set_unread", "reminder", "reminder", "view", "view"])
         store.reset()
         XCTAssertTrue(store.memberships.isEmpty)
     }

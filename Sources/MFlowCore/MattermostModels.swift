@@ -7,6 +7,10 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     private let lastName: String?
     private let nickname: String?
     public let notifyProps: [String: String]?
+    private let pictureUpdatedAt: Double?
+    /// Changes whenever the person uploads a new picture; zero when they never set one.
+    public var pictureVersion: Int { Int(pictureUpdatedAt ?? 0) }
+    public var hasProfilePicture: Bool { pictureVersion > 0 }
     public var mentionKeys: [String] {
         (notifyProps?["mention_keys"] ?? "").split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -26,6 +30,7 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
         case firstName = "first_name"
         case lastName = "last_name"
         case notifyProps = "notify_props"
+        case pictureUpdatedAt = "last_picture_update"
     }
 }
 
@@ -54,7 +59,7 @@ public struct MMChannel: Codable, Identifiable, Hashable, Sendable {
         case lastPostAt = "last_post_at"
     }
 
-    func directPartnerID(for userID: String) -> String? {
+    public func directPartnerID(for userID: String) -> String? {
         guard type == "D" else { return nil }
         let pair = name.components(separatedBy: "__")
         guard pair.count == 2, pair.contains(userID), !pair.contains("") else { return nil }

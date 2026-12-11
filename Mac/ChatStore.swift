@@ -12,6 +12,7 @@ struct WorkspaceTeam: Identifiable, Equatable {
 final class ChatStore {
     let inbox = InboxStore()
     let attachments: AttachmentStore
+    let avatars = AvatarStore()
     var navigation = WorkspaceDestination.inbox
     private(set) var jumpPostID: String?
     private(set) var isViewingHistory = false
@@ -93,6 +94,7 @@ final class ChatStore {
         self.keychain = keychain
         self.disk = disk
         self.attachments = attachments
+        avatars.knownUser = { [weak self] id in self?.users[id] ?? self?.inbox.authors[id] }
     }
 
     private(set) var user: MMUser?
@@ -198,6 +200,7 @@ final class ChatStore {
         let oldAccount = user?.id
         var eraseError: Error?
         client = nil
+        avatars.configure(client: nil)
         if let oldAccount, let disk {
             do {
                 if keepWork, let user {
@@ -563,6 +566,7 @@ extension ChatStore {
         users[me.id] = me
         user = me
         attachments.configure(client: client, accountID: me.id)
+        avatars.configure(client: client)
     }
 
     func apply(_ state: WorkspaceSnapshot, client: MattermostClient) {
