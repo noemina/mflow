@@ -258,7 +258,9 @@ struct WorkspaceSecondaryView: View {
 
     private var panes: some View {
         HSplitView {
-            destination.frame(minWidth: 270, maxWidth: .infinity, maxHeight: .infinity)
+            destination
+                .messageReferenceNavigation(store: store, open: navigate)
+                .frame(minWidth: 270, maxWidth: .infinity, maxHeight: .infinity)
             if let beside {
                 VStack(spacing: 0) {
                     HStack {

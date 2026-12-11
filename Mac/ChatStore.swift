@@ -93,6 +93,14 @@ final class ChatStore {
     func channel(withID id: String) -> MMChannel? { directory.byID[id] }
 
     private(set) var queuedMessages: [QueuedMessage] = []
+
+    func queuedPosts(in channelID: String, rootID: String?, excluding confirmed: [MMPost]) -> [QueuedMessage] {
+        let matching = queuedMessages.filter { $0.channelID == channelID && $0.rootID == rootID }
+        guard !matching.isEmpty else { return [] }
+        // A websocket echo can arrive before the POST response removes the outbox entry.
+        let confirmedIDs = Set(confirmed.compactMap(\.pendingPostID))
+        return matching.filter { !confirmedIDs.contains($0.id) }
+    }
     var queuedCount: Int { queuedMessages.count }
     var unsentSummary: String? {
         let staged = attachments.stagingKeys.reduce(0) { $0 + attachments.staged(for: $1).count }
@@ -180,6 +188,7 @@ final class ChatStore {
     private var sending: Set<String> = []
     private(set) var client: MattermostClient?
     private(set) var selectionVersion = 0
+    @ObservationIgnored private var selectedCacheRead: Task<Void, Never>?
     private var fetchingRecent = false
     @ObservationIgnored private var latestRequests: [String: Task<MMPostPage, Error>] = [:]
     private(set) var hasLoadedTimeline = false
@@ -330,17 +339,29 @@ final class ChatStore {
     }
 
     private func changeSelection(to channelID: String?) {
+        let cached = channelID.flatMap { openingTimeline(in: $0) }
+        let hasOlder = channelID.flatMap { historyHasOlder[$0] }
+        selectedCacheRead?.cancel()
+        selectedCacheRead = nil
         selectionVersion += 1
         selectedID = channelID
         jumpPostID = nil
         isViewingHistory = false
-        posts = channelID.flatMap { warmTimeline(in: $0) } ?? []
+        posts = cached ?? []
         fetchingRecent = false
         hasLoadedTimeline = false
-        isLoadingPosts = channelID != nil && posts.isEmpty
-        canLoadOlder = channelID.flatMap { historyHasOlder[$0] } ?? false
+        isLoadingPosts = channelID != nil && posts.isEmpty && (cached == nil || hasOlder != false)
+        canLoadOlder = hasOlder ?? false
         isLoadingOlder = false
         errorMessage = nil
+        if let channelID, cached == nil, hasOlder != nil {
+            // Start decoding a known disk page as soon as the sidebar selection changes.
+            let version = selectionVersion
+            selectedCacheRead = Task {
+                await restoreSelectedTimeline(in: channelID, version: version)
+                if selectionVersion == version { selectedCacheRead = nil }
+            }
+        }
     }
 
     func navigate(_ destination: WorkspaceDestination) {
@@ -560,6 +581,14 @@ final class ChatStore {
         retainPosts(merged(current, page.posts), in: first.channelID, hasOlder: page.hasOlder)
     }
 
+    private func restoreSelectedTimeline(in id: String, version: Int) async {
+        guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
+        let cached = await loadCachedTimeline(in: id)
+        guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
+        if !cached.isEmpty { posts = posts.isEmpty ? cached : merged(cached, posts) }
+        if !posts.isEmpty || historyHasOlder[id] == false { isLoadingPosts = false }
+    }
+
     func reloadPosts() async {
         guard let client, let id = selectedID, !isViewingHistory, !fetchingRecent else { return }
         let version = selectionVersion
@@ -568,14 +597,9 @@ final class ChatStore {
             if selectionVersion == version { fetchingRecent = false; isLoadingPosts = false }
         }
         do {
-            if posts.isEmpty {
-                let cached = await loadCachedTimeline(in: id)
-                guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
-                if !cached.isEmpty {
-                    posts = posts.isEmpty ? cached : merged(cached, posts)
-                    isLoadingPosts = false
-                }
-            }
+            if let selectedCacheRead { await selectedCacheRead.value }
+            else if posts.isEmpty { await restoreSelectedTimeline(in: id, version: version) }
+            guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
             let boundary = timelineBoundary(for: posts, in: id)
             let page = try await latestPage(in: id, using: client)
             guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
@@ -605,19 +629,21 @@ final class ChatStore {
         } catch { if selectionVersion == version { await report(error, from: client) } }
     }
 
-    func send() async {
-        guard let client, let id = selectedID, !sending.contains(id) else { return }
+    @discardableResult
+    func send() async -> MMPost? {
+        guard let client, let id = selectedID, !sending.contains(id) else { return nil }
         let submitted = drafts[id] ?? MessageDraft(text: "")
         let files = attachments.staged(for: id)
-        guard !submitted.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !submitted.fileIDs.isEmpty else { return }
+        guard !submitted.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !submitted.fileIDs.isEmpty else { return nil }
         sending.insert(id)
         defer { if self.client === client { sending.remove(id) } }
         errorMessage = nil
         do {
-            _ = try await submit(text: submitted.text, channelID: id, rootID: nil, key: id, id: submitted.pendingID)
+            return try await submit(text: submitted.text, channelID: id, rootID: nil, key: id, id: submitted.pendingID)
         } catch {
             let name = channels.first(where: { $0.id == id })?.displayName ?? "the conversation"
             await report(error, from: client, context: "Send to \(name) was not confirmed. Check the conversation before retrying.")
+            return nil
         }
     }
 
@@ -741,6 +767,13 @@ final class ChatStore {
         if let page = history[channelID] { return page }
         guard let disk, let user else { return nil }
         return disk.warmHistory(user.id, channelID: channelID)
+    }
+
+    /// Only read decoded rows here. Opening a popout can reuse the main window's current page.
+    func openingTimeline(in channelID: String) -> [MMPost]? {
+        guard directory.byID[channelID] != nil else { return nil }
+        if selectedID == channelID, !isViewingHistory, !posts.isEmpty { return posts }
+        return warmTimeline(in: channelID)
     }
 
     func loadCachedTimeline(in channelID: String) async -> [MMPost] {

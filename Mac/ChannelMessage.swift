@@ -55,21 +55,109 @@ struct CompactPost: View {
     }
 }
 
+struct QueuedTranscriptRow: View {
+    let entry: QueuedMessage
+    let store: ChatStore
+
+    var body: some View {
+        let name = store.user?.displayName ?? "You"
+        return HStack(alignment: .top, spacing: 10) {
+            WorkspaceAvatar(name: name, id: store.user?.id ?? "", size: 30, user: store.user?.id)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(verbatim: name).fontWeight(.semibold)
+                    Text(store.isDelivering(entry.id) ? "Sending…" : entry.failure ?? "Waiting to send")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !entry.text.isEmpty { ChannelMarkdown(text: entry.text) }
+                ForEach(entry.files) { file in Label(file.name, systemImage: "paperclip").font(.callout) }
+                if !entry.remoteFileIDs.isEmpty {
+                    Label("^[\(entry.remoteFileIDs.count) attachment](inflect: true)", systemImage: "paperclip").font(.callout)
+                }
+            }
+        }
+    }
+}
+
+private enum PostAction {
+    case react(String, add: Bool), save, pin, edit, delete
+}
+
+private struct PostActions {
+    let savedIDs: Set<String>
+    let perform: @MainActor (PostAction, MMPost) -> Void
+}
+
+private extension EnvironmentValues {
+    @Entry var postActions: PostActions? = nil
+}
+
+/// Present one editor and one confirmation dialog for the transcript, even when its rows are recycled.
+struct TranscriptActions: ViewModifier {
+    let store: ChatStore
+    let refresh: () async -> Void
+    let report: (String) -> Void
+    @State private var savedIDs: Set<String> = []
+    @State private var editing: MMPost?
+    @State private var deleting: MMPost?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.postActions, PostActions(savedIDs: savedIDs, perform: perform))
+            .task {
+                guard let client = store.client, let user = store.user,
+                      let ids = try? await client.savedPostIDs(userID: user.id),
+                      !Task.isCancelled, store.client === client else { return }
+                savedIDs = ids
+            }
+            .sheet(item: $editing) { EditMessageSheet(store: store, post: $0) }
+            .confirmationDialog("Delete this message?", isPresented: Binding(get: { deleting != nil },
+                set: { if !$0 { deleting = nil } }), presenting: deleting) { post in
+                Button("Delete", role: .destructive) { mutate { try await $0.deleteMessage(post.id) } }
+            }
+    }
+
+    private func perform(_ action: PostAction, on post: MMPost) {
+        guard let me = store.user else { return }
+        switch action {
+        case let .react(name, add):
+            mutate { try await $0.react(name, add: add, postID: post.id, userID: me.id) }
+        case .save:
+            mutate { client in
+                let saved = try await client.savedPostIDs(userID: me.id)
+                let add = !saved.contains(post.id)
+                try await client.setSaved(add, postID: post.id, userID: me.id)
+                if add { savedIDs.insert(post.id) } else { savedIDs.remove(post.id) }
+            }
+        case .pin: mutate { try await $0.setPinned(!post.isPinned, postID: post.id) }
+        case .edit: editing = post
+        case .delete: deleting = post
+        }
+    }
+
+    private func mutate(_ operation: @escaping @MainActor (MattermostClient) async throws -> Void) {
+        guard let client = store.client else { return }
+        Task {
+            do {
+                try await operation(client)
+                if store.client === client { await refresh() }
+            } catch { if store.client === client { report(error.localizedDescription) } }
+        }
+    }
+}
+
 struct ChannelMessageRow: View {
     let post: MMPost
     let channel: MMChannel
     let context: [MMPost]
     let store: ChatStore
     let grouped: Bool
-    let saved: Bool
     var thread: ThreadSummary? = nil
     var threadOpen = false
-    var openThread: () -> Void
-    var react: (String, Bool) -> Void
-    var save: () -> Void
-    var pin: () -> Void
-    var edit: () -> Void
-    var delete: () -> Void
+    var openThread: (() -> Void)? = nil
+    @Environment(\.postActions) private var actions
+    private var saved: Bool { actions?.savedIDs.contains(post.id) == true }
+    private func perform(_ action: PostAction) { actions?.perform(action, post) }
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
     @State private var hovered = false
     @State private var hasHovered = false
@@ -99,7 +187,7 @@ struct ChannelMessageRow: View {
                         ScrollView(.horizontal) { HStack(spacing: 4) { reactionButtons } }.scrollIndicators(.hidden)
                     }
                 }
-                if let thread { ThreadChip(summary: thread, store: store, open: openThread) }
+                if let thread, let openThread { ThreadChip(summary: thread, store: store, open: openThread) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, grouped ? 3 : 7).padding(.horizontal, 10)
@@ -120,8 +208,10 @@ struct ChannelMessageRow: View {
     private var actionBar: some View {
         HStack(spacing: 6) {
             Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
-            Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
-            Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark", action: save)
+            if let openThread {
+                Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
+            }
+            Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark") { perform(.save) }
                 .help(saved ? "Remove from Saved" : "Save message")
             Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
                 .menuStyle(.borderlessButton).fixedSize().help("More actions")
@@ -136,7 +226,7 @@ struct ChannelMessageRow: View {
             .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
                 emojiPicker = false
                 let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }
-                react(name, !selected)
+                perform(.react(name, add: !selected))
             } }
     }
 
@@ -146,7 +236,7 @@ struct ChannelMessageRow: View {
         ForEach(groups.keys.sorted(), id: \.self) { name in
             let reactions = groups[name] ?? []
             let selected = reactions.contains { $0.userID == store.user?.id }
-            Button { react(name, !selected) } label: {
+            Button { perform(.react(name, add: !selected)) } label: {
                 HStack(spacing: 3) {
                     if let symbol = EmojiChooser.unicode(for: name) { Text(verbatim: symbol) }
                     else if let artwork = emoji?.artwork(named: name) {
@@ -161,17 +251,19 @@ struct ChannelMessageRow: View {
         }
     }
     @ViewBuilder private var messageActions: some View {
-        Button("Reply in Thread", systemImage: "bubble.left.and.bubble.right", action: openThread)
-        OpenConversationWindowButton(route: .thread(containing: post))
+        if let openThread {
+            Button("Reply in Thread", systemImage: "bubble.left.and.bubble.right", action: openThread)
+            OpenConversationWindowButton(route: .thread(containing: post))
+        }
         Button("Add Reaction", systemImage: "face.smiling") { emojiPicker = true }
         MarkMessageUnreadButton(store: store, channel: channel, post: post)
-        Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark", action: save)
-        Button(post.isPinned ? "Unpin" : "Pin to Conversation", systemImage: "pin", action: pin)
+        Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark") { perform(.save) }
+        Button(post.isPinned ? "Unpin" : "Pin to Conversation", systemImage: "pin") { perform(.pin) }
         CopyMessageLink(channel: channel, postID: post.id)
         if post.userID == store.user?.id {
             Divider()
-            Button("Edit Message…", systemImage: "pencil", action: edit)
-            Button("Delete Message…", systemImage: "trash", role: .destructive, action: delete)
+            Button("Edit Message…", systemImage: "pencil") { perform(.edit) }
+            Button("Delete Message…", systemImage: "trash", role: .destructive) { perform(.delete) }
         }
     }
 }
@@ -206,6 +298,7 @@ struct ThreadChip: View {
     let summary: ThreadSummary
     let store: ChatStore
     let open: () -> Void
+    @State private var hovered = false
 
     var body: some View {
         Button(action: open) {
@@ -218,7 +311,8 @@ struct ThreadChip: View {
                         }
                     }
                 }
-                Text("^[\(summary.count) reply](inflect: true)").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                Text("^[\(summary.count) reply](inflect: true)").font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor).underline(hovered)
                 if summary.unread > 0 {
                     Text("\(summary.unread) new").font(.caption2.bold()).foregroundStyle(.white)
                         .padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor, in: Capsule())
@@ -226,17 +320,20 @@ struct ThreadChip: View {
                 if let latest = summary.latest {
                     let name = store.users[latest.userID]?.displayName.split(separator: " ").first.map(String.init) ?? "Member"
                     let line = latest.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? (latest.files.first?.name ?? "Attachment")
-                    MessageText(source: line, prefix: name + ": ").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    MessageText(source: line, prefix: name + ": ")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).allowsHitTesting(false)
                     Text(latest.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary).layoutPriority(1)
                 }
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
             }
             .padding(.leading, summary.participants.isEmpty ? 10 : 5).padding(.trailing, 9).padding(.vertical, 4)
-            .background(.background.opacity(0.65), in: Capsule())
-            .overlay { Capsule().strokeBorder(.quaternary) }
+            .background(hovered ? AnyShapeStyle(Color.accentColor.opacity(0.10)) : AnyShapeStyle(.background.opacity(0.65)), in: Capsule())
+            .overlay { Capsule().strokeBorder(hovered ? AnyShapeStyle(Color.accentColor.opacity(0.5)) : AnyShapeStyle(.quaternary)) }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointerStyle(.link)
         .accessibilityLabel(Text("Open thread, ^[\(summary.count) reply](inflect: true)"))
         .help("Open thread")
     }

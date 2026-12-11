@@ -70,6 +70,39 @@ private struct HistoryToolbar: ViewModifier {
     }
 }
 
+/// Keep AppKit's native sidebar selection and keyboard navigation. The row draws
+/// its own selection so focusing the composer doesn't recolor the active route.
+private struct SidebarSelectionAppearance: NSViewRepresentable {
+    final class Anchor: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            var ancestor = superview
+            while let view = ancestor {
+                if let table = view as? NSTableView {
+                    if table.selectionHighlightStyle != .none {
+                        table.selectionHighlightStyle = .none
+                    }
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+    }
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ nsView: Anchor, context: Context) {}
+}
+
+private extension View {
+    func sidebarRoute(_ route: WorkspaceDestination, current: WorkspaceDestination) -> some View {
+        padding(.horizontal, 7).padding(.vertical, 4)
+            .foregroundStyle(Color(nsColor: .labelColor))
+            .background(route == current ? Color.accentColor.opacity(0.17) : .clear,
+                        in: RoundedRectangle(cornerRadius: 7))
+            .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
+            .tag(route)
+    }
+}
+
 extension View {
     func navigationHistory(at place: WorkspacePlace, restore: @escaping (WorkspacePlace) -> Void) -> some View {
         modifier(HistoryToolbar(place: place, restore: restore))
@@ -158,6 +191,7 @@ struct ConversationView: View {
                 }
                 HSplitView {
                     destination
+                        .messageReferenceNavigation(store: store) { open($0, .current) }
                         .frame(minWidth: 310, maxWidth: .infinity, maxHeight: .infinity)
                     if let beside {
                         VStack(spacing: 0) {
@@ -247,7 +281,7 @@ struct ConversationView: View {
             List(selection: Binding<WorkspaceDestination?>(
                 get: { store.navigation },
                 set: { value in
-                    guard let value else { return }
+                    guard let value, value != store.navigation else { return }
                     scopedFiles = nil
                     inspectedThread = nil
                     store.navigate(value)
@@ -255,6 +289,7 @@ struct ConversationView: View {
             )) {
                 Section {
                     shortcut("Inbox", "tray", .inbox, store.inbox.totalUnread)
+                        .background { SidebarSelectionAppearance().frame(width: 0, height: 0) }
                     shortcut("Threads", "bubble.left.and.bubble.right", .threads,
                              store.inbox.count(for: .thread))
                     // Drafts earn a row only while there is something in them.
@@ -386,7 +421,7 @@ struct ConversationView: View {
     }
     private func shortcut(_ title: String, _ symbol: String, _ route: WorkspaceDestination, _ count: Int = 0) -> some View {
         HStack { Label(title, systemImage: symbol); Spacer(); if count > 0 { Text(count.formatted()).monospacedDigit().font(.caption.weight(.semibold)) } }
-            .tag(route)
+            .sidebarRoute(route, current: store.navigation)
     }
     private func channelRow(_ channel: MMChannel, teamBadge: WorkspaceTeam? = nil) -> some View {
         let level = store.inbox.level(for: channel)
@@ -404,7 +439,8 @@ struct ConversationView: View {
             else if !muted && mentions > 0 { Text(mentions.formatted()).font(.caption2.bold()).foregroundStyle(.white).padding(.horizontal, 5).padding(.vertical, 2).background(.orange, in: Capsule()) }
             else if keptUnread { Circle().fill(Color.accentColor).frame(width: 7, height: 7).accessibilityLabel("Marked unread") }
             if let teamBadge { TeamIcon(team: teamBadge, size: 19).help(Text(verbatim: teamBadge.name)) }
-        }.tag(WorkspaceDestination.channel(channel.id)).opacity(muted ? 0.50 : 1)
+        }.opacity(muted ? 0.50 : 1)
+            .sidebarRoute(.channel(channel.id), current: store.navigation)
             .accessibilityHint(Text(verbatim: teamBadge?.name ?? ""))
             .contextMenu {
                 MarkMessageUnreadButton(store: store, channel: channel)
@@ -437,7 +473,7 @@ struct ConversationView: View {
             if let channel = store.channel(withID: id) {
                 ChannelScreen(store: store, channel: channel, independent: false, targetPostID: store.jumpPostID,
                               inspectedThread: $inspectedThread, showFiles: { scopedFiles = id; store.navigate(.files) })
-                    .id(store.jumpPostID.map { JumpRoute.message(channelID: id, postID: $0) } ?? .channel(id))
+                    .id(id)
                     .task(id: fileToPreview?.id) {
                         guard let request = fileToPreview, case let .file(channelID, _, fileID) = request.route,
                               channelID == channel.id else { return }

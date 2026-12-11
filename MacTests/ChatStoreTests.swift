@@ -244,6 +244,9 @@ final class ChatStoreTests: XCTestCase {
         store.select("c2")
         XCTAssertNil(disk.warmHistory("me", channelID: "c1"))
         XCTAssertNil(disk.warmHistory("me", channelID: "c2"))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while store.posts.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(store.posts, [message], "Selecting a cached channel starts its disk read before the view requests a refresh")
         await store.reloadPosts()
         XCTAssertEqual(store.posts, [message])
         XCTAssertNil(disk.warmHistory("me", channelID: "c1"))

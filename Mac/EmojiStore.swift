@@ -95,13 +95,21 @@ final class EmojiStore {
     }
 
     private(set) var catalog: [String: String]?
-    @ObservationIgnored private let cache = NSCache<NSString, EmojiArtwork>()
+    private struct CachedArtwork {
+        let artwork: EmojiArtwork
+        var lastUse: UInt64
+    }
+
+    @ObservationIgnored private var cache: [String: CachedArtwork] = [:]
+    @ObservationIgnored private var lastUse: UInt64 = 0
+    @ObservationIgnored private var cachedBytes = 0
+    private let cacheByteLimit: Int
     @ObservationIgnored private var entries: [String: Entry] = [:]
     @ObservationIgnored private var client: MattermostClient?
     @ObservationIgnored private var catalogTask: Task<Void, Never>?
     @ObservationIgnored private var retryCatalog = Date.distantPast
 
-    init() { cache.totalCostLimit = 32 * 1024 * 1024 }
+    init(cacheByteLimit: Int = 32 * 1024 * 1024) { self.cacheByteLimit = cacheByteLimit }
 
     func configure(client: MattermostClient?) {
         guard self.client !== client else { return }
@@ -114,7 +122,8 @@ final class EmojiStore {
         catalogTask = nil
         for entry in entries.values { entry.task?.cancel() }
         entries = [:]
-        cache.removeAllObjects()
+        cache.removeAll()
+        cachedBytes = 0
         catalog = nil
         retryCatalog = .distantPast
     }
@@ -138,7 +147,11 @@ final class EmojiStore {
         guard let catalog else { loadCatalog(); return nil }
         guard let id = catalog[name] else { return nil }
         let entry = entries[id] ?? Entry()
-        if let artwork = entry.artwork { return artwork }
+        if let artwork = entry.artwork {
+            lastUse &+= 1
+            cache[id]?.lastUse = lastUse
+            return artwork
+        }
         guard let client, entry.task == nil, entry.retryAfter <= .now else { return nil }
         entries[id] = entry
         entry.task = Task {
@@ -147,13 +160,26 @@ final class EmojiStore {
                 let data = try await client.emojiImage(id: id)
                 let artwork = try await EmojiDecoder.shared.decode(data)
                 try Task.checkCancellation()
-                cache.setObject(artwork, forKey: id as NSString, cost: artwork.byteCount)
+                retain(artwork, for: id)
                 entry.artwork = artwork
             } catch {
                 if !Task.isCancelled { entry.retryAfter = .now.addingTimeInterval(10) }
             }
         }
         return nil
+    }
+    /// Keep the decoded result alive across the asynchronous handoff to SwiftUI. A discretionary
+    /// cache can discard it before the observing view gets its first opportunity to draw it.
+    private func retain(_ artwork: EmojiArtwork, for id: String) {
+        lastUse &+= 1
+        cache[id] = CachedArtwork(artwork: artwork, lastUse: lastUse)
+        cachedBytes += artwork.byteCount
+        guard cachedBytes > cacheByteLimit || cache.count > 512 else { return }
+        for (key, older) in cache.sorted(by: { $0.value.lastUse < $1.value.lastUse }) where key != id {
+            cache[key] = nil
+            cachedBytes -= older.artwork.byteCount
+            if cachedBytes <= cacheByteLimit && cache.count <= 512 { break }
+        }
     }
 }
 

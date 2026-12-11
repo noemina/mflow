@@ -38,6 +38,8 @@ struct InboxSelection {
 /// actual field editor in the current window, including in a split view.
 struct InboxReplyField: NSViewRepresentable {
     @Binding var text: String
+    let store: ChatStore
+    let channelID: String
     let placeholder: String
     let focusRequest: Int?
     let onBegin: () -> Void
@@ -47,7 +49,7 @@ struct InboxReplyField: NSViewRepresentable {
     let submit: (Bool) -> Void
 
     private final class ReplyCell: NSTextFieldCell {
-        private lazy var editor: ReplyEditor = {
+        lazy var editor: ReplyEditor = {
             let editor = ReplyEditor()
             editor.isFieldEditor = true
             return editor
@@ -56,7 +58,7 @@ struct InboxReplyField: NSViewRepresentable {
         override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
     }
 
-    private final class ReplyEditor: NSTextView {
+    private final class ReplyEditor: CompletingTextView {
         private var endingEditing = false
 
         override func resignFirstResponder() -> Bool {
@@ -133,6 +135,7 @@ struct InboxReplyField: NSViewRepresentable {
     func updateNSView(_ field: Field, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+        (field.cell as? ReplyCell)?.editor.configureCompletion(store: store, channelID: channelID)
         field.placeholderString = placeholder
         field.setAccessibilityLabel(placeholder)
         field.submit = submit

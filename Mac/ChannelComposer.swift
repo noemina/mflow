@@ -13,7 +13,6 @@ struct ChannelComposer: View {
     let send: () async -> Void
     var autofocus = true
     var latestPosts: [MMPost] = []
-    @State private var suggestions: [MMUser] = []
     @State private var editorHeight: CGFloat = 32
     @State private var editRequest: UUID?
     @State private var choosingEmoji = false
@@ -26,19 +25,6 @@ struct ChannelComposer: View {
                 Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
             }
             StagedAttachmentStrip(store: store.attachments, key: key)
-            if !suggestions.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack {
-                        ForEach(suggestions) { person in
-                            Button("@\(person.username)") {
-                                if let start = text.range(of: "@", options: .backwards)?.lowerBound {
-                                    text.replaceSubrange(start..., with: "@\(person.username) ")
-                                }
-                            }.buttonStyle(.borderless)
-                        }
-                    }.padding(.horizontal, 6)
-                }.scrollIndicators(.hidden)
-            }
             HStack(alignment: .bottom, spacing: 6) {
                 Button { store.attachments.pickFiles(for: key) } label: {
                     Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
@@ -46,7 +32,7 @@ struct ChannelComposer: View {
                 }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files").help("Attach files")
                 ZStack(alignment: .topLeading) {
                     if text.isEmpty { Text(placeholder).foregroundStyle(.secondary).lineLimit(1).padding(.top, 3).allowsHitTesting(false) }
-                    ComposerEditor(text: $text, height: $editorHeight, accessibleName: placeholder,
+                    ComposerEditor(store: store, channelID: channelID, text: $text, height: $editorHeight, accessibleName: placeholder,
                                    autofocus: autofocus, insertion: $emojiInsertion, editLast: {
                         if !isSending { editRequest = UUID() }
                     }, submit: {
@@ -82,16 +68,6 @@ struct ChannelComposer: View {
             }
         }.padding(.horizontal, 8).padding(.vertical, 7)
             .glassEffect(.regular, in: .rect(cornerRadius: 21))
-            .task(id: mentionQuery) {
-                suggestions = []
-                guard let term = mentionQuery, let client = store.client else { return }
-                do {
-                    try await Task.sleep(for: .milliseconds(200))
-                    let matches = try await client.searchPeople(term, channelID: channelID)
-                    try Task.checkCancellation()
-                    suggestions = Array(matches.prefix(6))
-                } catch {}
-            }
             .onChange(of: text) { _, value in
                 if !value.isEmpty {
                     editRequest = nil
@@ -104,10 +80,7 @@ struct ChannelComposer: View {
     private var canSend: Bool {
         !isSending && !store.draftRequiresMattermost(in: key) && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.attachments.staged(for: key).isEmpty || !store.draftFileIDs(in: key).isEmpty)
     }
-    private var mentionQuery: String? {
-        guard let last = text.components(separatedBy: .whitespacesAndNewlines).last, last.first == "@", last.count > 1 else { return nil }
-        return String(last.dropFirst())
-    }
+
 }
 
 struct ComposerPreviewButton: View {
@@ -244,6 +217,8 @@ private struct ComposerInsertion {
 }
 
 private struct ComposerEditor: NSViewRepresentable {
+    let store: ChatStore
+    let channelID: String
     @Binding var text: String
     @Binding var height: CGFloat
     let accessibleName: String
@@ -262,7 +237,7 @@ private struct ComposerEditor: NSViewRepresentable {
         }
     }
 
-    final class Editor: NSTextView {
+    final class Editor: CompletingTextView {
         var editLast: (() -> Void)?
         var handledInsertion: UUID?
         var wantsFocus = false
@@ -297,13 +272,13 @@ private struct ComposerEditor: NSViewRepresentable {
         }
         override func didChangeText() { super.didChangeText(); reportHeight() }
         override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); reportHeight() }
-        override func keyDown(with event: NSEvent) {
+        override func handleEditingKey(_ event: NSEvent) {
             if event.keyCode == 126, string.isEmpty, !hasMarkedText(),
                event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) {
                 editLast?()
             } else if [36, 76].contains(event.keyCode), !event.modifierFlags.contains(.shift), !hasMarkedText() {
                 submit?()
-            } else { super.keyDown(with: event) }
+            } else { super.handleEditingKey(event) }
         }
         override func paste(_ sender: Any?) {
             let board = NSPasteboard.general
@@ -339,6 +314,7 @@ private struct ComposerEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let editor = scroll.documentView as? Editor else { return }
         context.coordinator.parent = self
+        editor.configureCompletion(store: store, channelID: channelID)
         if editor.wantsFocus != autofocus {
             editor.wantsFocus = autofocus
             editor.needsFocus = autofocus

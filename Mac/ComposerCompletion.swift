@@ -1,0 +1,332 @@
+import AppKit
+import MFlowCore
+import SwiftUI
+
+/// The text being completed is bounded on both sides of the insertion point.
+struct ComposerToken: Equatable {
+    let trigger: Character
+    let query: String
+    let range: NSRange
+
+    init?(_ text: String, selection: NSRange) {
+        guard selection.length == 0, let caret = Range(selection, in: text)?.lowerBound else { return nil }
+        func nameCharacter(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" || c == "-" || c == "." }
+        let prefix = text[..<caret]
+        let fragment = prefix.reversed().prefix(while: nameCharacter)
+        let start = text.index(caret, offsetBy: -fragment.count)
+        guard start > text.startIndex else { return nil }
+        let symbol = text.index(before: start)
+        let trigger = text[symbol]
+        guard "@~#".contains(trigger) else { return nil }
+        let preceding = text[..<symbol]
+        if let last = preceding.last, !last.isWhitespace && !"([{\"'“‘>*".contains(last) { return nil }
+        guard !preceding.hasSuffix("]("), !Self.inCode(preceding) else { return nil }
+        let query = String(text[start..<caret])
+        guard trigger == "@" || !query.contains(".") else { return nil }
+
+        var end = caret
+        while end < text.endIndex, nameCharacter(text[end]), trigger == "@" || text[end] != "." {
+            end = text.index(after: end)
+        }
+        // Preserve a sentence-ending full stop when replacing an existing handle.
+        while end > caret, text[text.index(before: end)] == "." { end = text.index(before: end) }
+        self.trigger = trigger
+        self.query = query
+        self.range = NSRange(symbol..<end, in: text)
+    }
+
+    private static func inCode(_ prefix: Substring) -> Bool {
+        guard prefix.contains("`") || prefix.contains("~~~") else { return false }
+        var fence: (Character, Int)?
+        var inlineTicks = 0
+        for line in prefix.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.drop(while: { $0 == " " })
+            if let marker = trimmed.first, marker == "`" || marker == "~" {
+                let run = trimmed.prefix(while: { $0 == marker }).count
+                if run >= 3 {
+                    if fence == nil { fence = (marker, run) }
+                    else if let (open, count) = fence, marker == open, run >= count { fence = nil }
+                    inlineTicks = 0
+                    continue
+                }
+            }
+            guard fence == nil else { continue }
+            var index = line.startIndex
+            while index < line.endIndex {
+                let next = line.index(after: index)
+                if line[index] == "\\" { index = next < line.endIndex ? line.index(after: next) : next }
+                else if line[index] == "`" {
+                    let ticks = line[index...].prefix(while: { $0 == "`" })
+                    if inlineTicks == 0 { inlineTicks = ticks.count }
+                    else if inlineTicks == ticks.count { inlineTicks = 0 }
+                    index = ticks.endIndex
+                } else { index = next }
+            }
+        }
+        return fence != nil || inlineTicks != 0
+    }
+
+    func insertion(of value: String, into text: String) -> (String, NSRange)? {
+        guard let original = Range(range, in: text) else { return nil }
+        let end = original.upperBound
+        let token = String(trigger) + value
+        if end == text.endIndex { return (token + " ", range) }
+        if text[end] == " " {
+            return (token + " ", NSRange(original.lowerBound..<text.index(after: end), in: text))
+        }
+        return (token, range)
+    }
+}
+
+private struct ComposerMatch: Identifiable, Equatable {
+    let id: String
+    let value: String
+    let title: String
+    let symbol: String
+
+    init(_ user: MMUser) {
+        id = user.id; value = user.username; title = user.displayName; symbol = "person"
+    }
+    init(_ channel: MMChannel, teamCount: Int = 1) {
+        id = channel.name; value = channel.name
+        title = teamCount > 1 ? String(localized: "\(teamCount) teams") : channel.workspaceTitle
+        symbol = teamCount > 1 ? "number" : channel.channelSymbol
+    }
+}
+
+private struct CompletionList: View {
+    static let rowHeight: CGFloat = 28
+    static let inset: CGFloat = 5
+
+    let matches: [ComposerMatch]
+    let selected: Int
+    let trigger: Character
+    let choose: (ComposerMatch) -> Void
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(matches.enumerated()), id: \.element.id) { index, match in
+                Button { choose(match) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: match.symbol).frame(width: 18).foregroundStyle(.secondary)
+                        Text(verbatim: String(trigger) + match.value).fontWeight(.medium)
+                        if match.title != match.value {
+                            Text(verbatim: match.title).foregroundStyle(.secondary).layoutPriority(-1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .lineLimit(1).padding(.horizontal, 8).frame(height: Self.rowHeight)
+                    .background(index == selected || hovered == match.id ? Color.accentColor.opacity(0.16) : .clear,
+                                in: RoundedRectangle(cornerRadius: 5))
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityAddTraits(index == selected ? .isSelected : [])
+                    .onHover { inside in
+                        if inside { hovered = match.id } else if hovered == match.id { hovered = nil }
+                    }
+            }
+        }
+        .padding(Self.inset).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.separator, lineWidth: 1).allowsHitTesting(false) }
+    }
+}
+
+private final class CompletionPanel: NSPanel {
+    var matches: [ComposerMatch] = []
+    var choose: ((ComposerMatch) -> Void)?
+    private var pressedID: String?
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    // A field editor must remain first responder in its own window throughout the click.
+    // Process pointer clicks in the panel; the SwiftUI buttons still handle accessibility presses.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            pressedID = match(at: event.locationInWindow)?.id
+        case .leftMouseDragged:
+            break
+        case .leftMouseUp:
+            let pressed = pressedID
+            pressedID = nil
+            if let match = match(at: event.locationInWindow), match.id == pressed { choose?(match) }
+        default:
+            super.sendEvent(event)
+        }
+    }
+
+    private func match(at pointInWindow: CGPoint) -> ComposerMatch? {
+        guard let contentView else { return nil }
+        let point = contentView.convert(pointInWindow, from: nil)
+        let rows = contentView.bounds.insetBy(dx: CompletionList.inset, dy: CompletionList.inset)
+        guard rows.contains(point) else { return nil }
+        let offset = contentView.isFlipped ? point.y - rows.minY : rows.maxY - point.y
+        let index = Int(offset / CompletionList.rowHeight)
+        return matches.indices.contains(index) ? matches[index] : nil
+    }
+}
+
+/// Both composer controls keep first responder while their nonactivating suggestion panel is open.
+class CompletingTextView: NSTextView {
+    private weak var store: ChatStore?
+    private var channelID: String?
+    private var token: ComposerToken?
+    private var matches: [ComposerMatch] = []
+    private var selected = 0
+    private var search: Task<Void, Never>?
+    private var panel: CompletionPanel?
+
+    func configureCompletion(store: ChatStore, channelID: String) {
+        if self.store !== store || self.channelID != channelID {
+            resetCompletion()
+            self.store = store
+            self.channelID = channelID
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: self)
+        center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        resetCompletion()
+        if let window {
+            center.addObserver(self, selector: #selector(selectionChanged(_:)), name: NSTextView.didChangeSelectionNotification, object: self)
+            center.addObserver(self, selector: #selector(windowResignedKey(_:)), name: NSWindow.didResignKeyNotification, object: window)
+        }
+    }
+
+    @objc private func selectionChanged(_ note: Notification) { updateCompletion() }
+    @objc private func windowResignedKey(_ note: Notification) { resetCompletion() }
+    override func didChangeText() { super.didChangeText(); updateCompletion() }
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { resetCompletion() }
+        return resigned
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if panel != nil, !hasMarkedText(), event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) {
+            switch event.keyCode {
+            case 53: closePanel(); return // Escape leaves the token as typed.
+            case 125, 126:
+                selected = (selected + (event.keyCode == 125 ? 1 : matches.count - 1)) % matches.count
+                showPanel()
+                return
+            case 36, 76, 48: choose(matches[selected]); return // Return or Tab
+            default: break
+            }
+        }
+        handleEditingKey(event)
+    }
+
+    func handleEditingKey(_ event: NSEvent) { super.keyDown(with: event) }
+
+    private func updateCompletion() {
+        guard window?.firstResponder === self, !hasMarkedText(), selectedRanges.count == 1,
+              let next = ComposerToken(string, selection: selectedRange()),
+              let store, let channelID else { resetCompletion(); return }
+        guard token != next else { return }
+        search?.cancel()
+        token = next
+        if next.trigger == "@" {
+            let users = store.users.merging(store.inbox.authors) { first, _ in first }
+            updateMatches(users.values.map(ComposerMatch.init), for: next)
+            guard !next.query.isEmpty, !store.isOffline, let client = store.client else { return }
+            search = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(180))
+                    let results = try await client.searchPeople(next.query, channelID: channelID)
+                    try Task.checkCancellation()
+                    guard let self, self.token == next, self.store?.client === client else { return }
+                    self.updateMatches(results.map(ComposerMatch.init) + self.matches, for: next)
+                } catch {}
+            }
+        } else {
+            let team = store.channel(withID: channelID)?.teamID ?? ""
+            let channels = store.sidebarChannels.filter { team.isEmpty || $0.teamID == team }
+            let groups = Dictionary(grouping: channels, by: \.name)
+            let suggestions = groups.values.compactMap { group in
+                group.first.map { ComposerMatch($0, teamCount: group.count) }
+            }
+            updateMatches(suggestions, for: next)
+        }
+    }
+
+    private func updateMatches(_ candidates: [ComposerMatch], for token: ComposerToken) {
+        let prior = matches.indices.contains(selected) ? matches[selected].id : nil
+        let query = token.query.lowercased()
+        var unique = Set<String>()
+        let filtered = candidates.filter { match in
+            unique.insert(match.id).inserted && (query.isEmpty || match.value.localizedCaseInsensitiveContains(query)
+                                                  || match.title.localizedCaseInsensitiveContains(query))
+        }
+        let ranked = filtered.sorted { left, right in
+            let lhs = left.value.lowercased(), rhs = right.value.lowercased()
+            if lhs.hasPrefix(query) != rhs.hasPrefix(query) { return lhs.hasPrefix(query) }
+            return lhs < rhs
+        }
+        matches = Array(ranked.prefix(7))
+        selected = matches.firstIndex { $0.id == prior } ?? 0
+        if matches.isEmpty { closePanel() } else { showPanel() }
+    }
+
+    private func choose(_ match: ComposerMatch) {
+        guard let token, token == ComposerToken(string, selection: selectedRange()),
+              let (replacement, range) = token.insertion(of: match.value, into: string) else { resetCompletion(); return }
+        resetCompletion()
+        insertText(replacement, replacementRange: range)
+        // With adjacent punctuation the caret still touches the completed token.
+        // Suppress it until the user edits or moves to a different token.
+        closePanel()
+        self.token = ComposerToken(string, selection: selectedRange())
+    }
+
+    private func resetCompletion() {
+        token = nil
+        closePanel()
+    }
+
+    private func closePanel() {
+        search?.cancel()
+        search = nil
+        matches = []
+        selected = 0
+        if let panel { panel.parent?.removeChildWindow(panel); panel.orderOut(nil); self.panel = nil }
+    }
+
+    private func showPanel() {
+        guard let token, let window, let screen = window.screen, !matches.isEmpty else { return }
+        let popup = panel ?? CompletionPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                             backing: .buffered, defer: false)
+        let choose: (ComposerMatch) -> Void = { [weak self] in self?.choose($0) }
+        popup.matches = matches
+        popup.choose = choose
+        let list = CompletionList(matches: matches, selected: selected, trigger: token.trigger, choose: choose)
+        if let host = popup.contentView as? NSHostingView<CompletionList> { host.rootView = list }
+        else {
+            popup.contentView = NSHostingView(rootView: list)
+            popup.isOpaque = false
+            popup.backgroundColor = .clear
+            popup.hasShadow = true
+            popup.becomesKeyOnlyIfNeeded = true
+            popup.animationBehavior = .none
+            popup.isReleasedWhenClosed = false
+        }
+        popup.setAccessibilityLabel(token.trigger == "@" ? "Suggested people" : "Suggested channels")
+        let caret = firstRect(forCharacterRange: NSRange(location: token.range.location, length: 0), actualRange: nil)
+        let available = screen.visibleFrame
+        let width = min(300, available.width)
+        let height = CGFloat(matches.count) * CompletionList.rowHeight + 2 * CompletionList.inset
+        let x = max(available.minX, min(caret.minX, available.maxX - width))
+        let y = caret.maxY + 5 + height <= available.maxY ? caret.maxY + 5 : max(available.minY, caret.minY - height - 5)
+        popup.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        if panel == nil {
+            panel = popup
+            window.addChildWindow(popup, ordered: .above)
+            popup.orderFront(nil)
+        }
+    }
+}

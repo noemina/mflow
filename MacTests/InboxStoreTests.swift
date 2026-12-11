@@ -87,6 +87,35 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(InboxSelection().active(items)?.id, "d")
     }
 
+    @MainActor
+    func testInboxPairsMentionsWithTheirExactThreadAndCountsEachPostOnce() throws {
+        let channel = try channel("c")
+        let root = post("root", text: "Please review @sam", time: 1)
+        let reply = post("r1", text: "Another question for @sam", time: 2, root: root.id)
+        let thread = InboxItem(channel: channel, kind: .thread, posts: [reply], root: root, omittedCount: 0)
+        func mentions(_ posts: [MMPost]) -> InboxItem {
+            InboxItem(channel: channel, kind: .mentions, posts: posts, root: nil, omittedCount: 0)
+        }
+        var snapshot = InboxSnapshot()
+        snapshot.items = [mentions([root, reply]), thread]
+        let inbox = InboxStore()
+        inbox.restore(snapshot)
+        let rows = InboxConversation.rows(for: InboxSelection().filtered(inbox.items))
+        XCTAssertEqual(rows.map(\.id), [channel.id])
+        XCTAssertEqual(rows.first?.relatedThread?.id, thread.id)
+        XCTAssertEqual(inbox.totalUnread, 2)
+        XCTAssertEqual(inbox.count(for: .mentions), 2)
+        XCTAssertEqual(inbox.count(for: .thread), 1)
+        XCTAssertEqual(InboxConversation.rows(for: InboxSelection(filter: .thread).filtered(inbox.items)).map(\.id), [thread.id])
+
+        let unrelated = post("other", text: root.message, time: 3)
+        XCTAssertEqual(InboxConversation.rows(for: [mentions([root, unrelated]), thread]).map(\.id), [channel.id, thread.id])
+        snapshot.snoozed[channel.id] = .distantFuture
+        inbox.restore(snapshot)
+        XCTAssertEqual(InboxConversation.rows(for: inbox.items).map(\.id), [thread.id])
+        XCTAssertEqual(inbox.totalUnread, 1)
+    }
+
     func testChannelFilterKeepsExactMentionsAndThreadOwnership() throws {
         let posts = [post("plain", text: "Unrelated", time: 7), post("old", text: "@sam", time: 2),
                      post("keyword", text: "Detector LHCb is live.", time: 3),

@@ -16,6 +16,8 @@ enum MessageInline {
         | (?<!\$)\$(?![\s$])((?:\\[^\n]|(?!\]\()[^\\$\x60\n])+?)(?<!\s)\$(?![\d$])
         """#)
     private static let links = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let references = try! NSRegularExpression(pattern:
+        #"(?<![\p{L}\p{N}._@#~/])(?:@[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9_-])?|[~#][a-zA-Z0-9][a-zA-Z0-9_-]*)"#)
     private static let shortcodes = try! NSRegularExpression(pattern: #":([a-zA-Z0-9_+-]+):"#)
 
     struct Formula {
@@ -41,7 +43,7 @@ enum MessageInline {
 
     private enum Piece {
         case literal(Text)
-        case shortcode(String, Text)
+        case shortcode(String, Text, URL?)
     }
 
     private final class Prepared {
@@ -77,13 +79,13 @@ enum MessageInline {
             let text: Text
             switch piece {
             case let .literal(literal): text = literal
-            case let .shortcode(name, fallback):
+            case let .shortcode(name, fallback, url):
                 if let artwork = emoji?.artwork(named: name) {
                     if animate && artwork.isAnimated {
                         result.animated[name] = artwork
-                        text = artwork.glyph(name: name, size: size + 1, placeholder: true).customAttribute(InlineEmoji(name: name))
-                    } else { text = artwork.glyph(name: name, size: size + 1) }
-                } else { text = fallback }
+                        text = linked(artwork.glyph(name: name, size: size + 1, placeholder: true).customAttribute(InlineEmoji(name: name)), to: url)
+                    } else { text = linked(artwork.glyph(name: name, size: size + 1), to: url) }
+                } else { text = linked(fallback, to: url) }
             }
             if content.pieces.count == 1 { result.text = text }
             else { result.text = Text("\(result.text)\(text)") }
@@ -99,13 +101,7 @@ enum MessageInline {
         let (markdown, formulas) = prepare(source, marker: marker)
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var formatted = (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
-        let visible = String(formatted.characters)
-        for match in links?.matches(in: visible, range: NSRange(visible.startIndex..., in: visible)) ?? [] {
-            guard let url = match.url, ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? ""),
-                  let str = Range(match.range, in: visible), let range = Range(str, in: formatted),
-                  formatted[range].link == nil else { continue }
-            formatted[range].link = url
-        }
+        addLinks(to: &formatted)
         let hasLinks = formatted.runs.contains { $0.link != nil }
         var remaining = formatted[formatted.startIndex..<formatted.endIndex]
         var pieces: [Piece] = []
@@ -128,6 +124,32 @@ enum MessageInline {
         return result
     }
 
+    static func addLinks(to text: inout AttributedString) {
+        let visible = String(text.characters)
+        let bounds = NSRange(visible.startIndex..., in: visible)
+        func canLink(_ range: Range<AttributedString.Index>) -> Bool {
+            text[range].runs.allSatisfy { $0.link == nil && $0.inlinePresentationIntent?.contains(.code) != true }
+        }
+        for match in links?.matches(in: visible, range: bounds) ?? [] {
+            guard let url = match.url, ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? ""),
+                  let stringRange = Range(match.range, in: visible), let range = Range(stringRange, in: text),
+                  canLink(range) else { continue }
+            // Data detectors can interpret the dotted portion of a username as a domain.
+            if stringRange.lowerBound > visible.startIndex, visible[visible.index(before: stringRange.lowerBound)] == "@" { continue }
+            text[range].link = url
+        }
+        for match in references.matches(in: visible, range: bounds) {
+            guard let stringRange = Range(match.range, in: visible), let range = Range(stringRange, in: text), canLink(range),
+                  let reference = MessageReference(token: visible[stringRange]) else { continue }
+            text[range].link = reference.url
+        }
+    }
+
+    private static func linked(_ text: Text, to url: URL?) -> Text {
+        if let url { return text.customAttribute(MessageLink(url: url)) }
+        return text
+    }
+
     private static func append(_ slice: AttributedSubstring, to pieces: inout [Piece]) {
         guard !slice.characters.isEmpty else { return }
         let string = AttributedString(slice)
@@ -137,12 +159,9 @@ enum MessageInline {
         }
         for run in string.runs {
             let part = AttributedString(string[run.range])
-            if run.link != nil {
-                pieces.append(.literal(Text(part).customAttribute(MessageLink())))
-                continue
-            }
-            if run.inlinePresentationIntent?.contains(.code) == true {
-                pieces.append(.literal(Text(part)))
+            let url = run.link
+            if !part.characters.contains(":") || run.inlinePresentationIntent?.contains(.code) == true {
+                pieces.append(.literal(linked(Text(part), to: url)))
                 continue
             }
             let visible = String(part.characters)
@@ -151,19 +170,19 @@ enum MessageInline {
                 guard let token = Range(match.range, in: visible), let range = Range(token, in: part),
                       let captured = Range(match.range(at: 1), in: visible) else { continue }
                 let name = String(visible[captured])
-                if start < range.lowerBound { pieces.append(.literal(Text(AttributedString(part[start..<range.lowerBound])))) }
-                if let unicode = EmojiChooser.unicode(for: name) { pieces.append(.literal(Text(verbatim: unicode))) }
-                else { pieces.append(.shortcode(name, Text(AttributedString(part[range])))) }
+                if start < range.lowerBound { pieces.append(.literal(linked(Text(AttributedString(part[start..<range.lowerBound])), to: url))) }
+                if let unicode = EmojiChooser.unicode(for: name) { pieces.append(.literal(linked(Text(verbatim: unicode), to: url))) }
+                else { pieces.append(.shortcode(name, Text(AttributedString(part[range])), url)) }
                 start = range.upperBound
             }
-            if start < part.endIndex { pieces.append(.literal(Text(AttributedString(part[start...])))) }
+            if start < part.endIndex { pieces.append(.literal(linked(Text(AttributedString(part[start...])), to: url))) }
         }
     }
 }
 
 private struct InlineEmoji: TextAttribute { let name: String }
 
-private struct MessageLink: TextAttribute {}
+private struct MessageLink: TextAttribute { let url: URL }
 
 struct MessageText: View {
     let source: String
@@ -172,11 +191,23 @@ struct MessageText: View {
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion: Bool
+    @Environment(\.openURL) private var openURL
+    @Environment(\.messageTeamID) private var teamID
 
     var body: some View {
         let rendered = MessageInline.render(source, size: size, emoji: emoji, animate: !reduceMotion)
         let text = Text("\(Text(verbatim: prefix))\(rendered.text)")
-        let linked = Group { if rendered.hasLinks { text.modifier(LinkPointer()) } else { text } }
+        let linked = Group {
+            if rendered.hasLinks {
+                text.modifier(LinkPointer())
+                    .environment(\.openURL, OpenURLAction { url in
+                        if !teamID.isEmpty, MessageReference(url: url) != nil {
+                            openURL(url.appending(queryItems: [.init(name: "team", value: teamID)]))
+                        } else { openURL(url) }
+                        return .handled
+                    })
+            } else { text }
+        }
         if rendered.animated.isEmpty { linked }
         else {
             linked.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
@@ -208,36 +239,135 @@ struct MessageLinkRects: PreferenceKey {
     static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
 }
 
-/// Use SwiftUI's actual wrapped glyph positions and leave text selection and link activation to Text.
-private struct LinkPointer: ViewModifier {
-    // Layout writes the hit regions; pointer events read them. Moving a link
-    // during scrolling must not invalidate the text and trigger another layout.
-    private final class Regions { var rects: [CGRect] = [] }
-    @State private var regions = Regions()
-    @State private var overLink = false
+struct MessageLinkRegion: Equatable {
+    let url: URL
+    let rect: CGRect
+}
 
+private struct LinkPointer: ViewModifier {
     func body(content: Content) -> some View {
-        content.backgroundPreferenceValue(Text.LayoutKey.self) { layouts in
+        content.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
             GeometryReader { proxy in
-                let rects = layouts.flatMap { anchored in
+                let regions = layouts.flatMap { anchored in
                     let origin = proxy[anchored.origin]
                     return anchored.layout.flatMap { line in
-                        line.compactMap { run in
-                            run[MessageLink.self] == nil ? nil : run.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y)
+                        line.compactMap { run -> MessageLinkRegion? in
+                            guard let link = run[MessageLink.self] else { return nil }
+                            return MessageLinkRegion(url: link.url, rect: run.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y))
                         }
                     }
                 }
-                Color.clear
-                    .onChange(of: rects, initial: true) { _, bounds in regions.rects = bounds }
-                    .preference(key: MessageLinkRects.self, value: rects)
+                LinkTracking(regions: regions)
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .preference(key: MessageLinkRects.self, value: regions.map(\.rect))
             }
         }
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let point): overLink = regions.rects.contains { $0.contains(point) }
-            case .ended: overLink = false
-            }
+    }
+}
+
+private struct LinkTracking: NSViewRepresentable {
+    let regions: [MessageLinkRegion]
+    @Environment(\.openURL) private var openURL
+
+    func makeNSView(context: Context) -> MessageLinkTrackingView { MessageLinkTrackingView() }
+    func updateNSView(_ view: MessageLinkTrackingView, context: Context) {
+        if view.regions != regions { view.regions = regions }
+        view.activate = { openURL($0) }
+    }
+}
+
+/// Own only the linked glyphs. A click activates the URL, while a drag is forwarded to the
+/// underlying selectable text. VoiceOver uses the link attributes in the original Text.
+final class MessageLinkTrackingView: NSView {
+    var regions: [MessageLinkRegion] = [] {
+        didSet {
+            window?.invalidateCursorRects(for: self)
+            updateHover()
         }
-        .pointerStyle(overLink ? .link : nil)
+    }
+    private(set) var hoveredURL: URL? { didSet { if oldValue != hoveredURL { needsDisplay = true } } }
+    var activate: ((URL) -> Void)?
+    private var mouseDownEvent: NSEvent?
+    private weak var selectionView: NSView?
+    private var findingSelectionView = false
+    private var area: NSTrackingArea?
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !findingSelectionView, !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        return regions.contains { $0.rect.contains(local) } ? self : nil
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownEvent = event
+        selectionView = nil
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let down = mouseDownEvent, let content = window?.contentView {
+            mouseDownEvent = nil
+            findingSelectionView = true
+            selectionView = content.hitTest(content.convert(down.locationInWindow, from: nil))
+            findingSelectionView = false
+            selectionView?.mouseDown(with: down)
+        }
+        selectionView?.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { mouseDownEvent = nil; selectionView = nil }
+        if let selectionView { selectionView.mouseUp(with: event); return }
+        guard let down = mouseDownEvent else { return }
+        let start = convert(down.locationInWindow, from: nil)
+        let end = convert(event.locationInWindow, from: nil)
+        if let url = regions.first(where: { $0.rect.contains(start) })?.url,
+           regions.contains(where: { $0.url == url && $0.rect.contains(end) }) { activate?(url) }
+    }
+
+    override func isAccessibilityElement() -> Bool { false }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        for region in regions {
+            let rect = visibleRect.intersection(region.rect)
+            if !rect.isEmpty { addCursorRect(rect, cursor: .pointingHand) }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area { removeTrackingArea(area) }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .mouseMoved, .cursorUpdate],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        self.area = area
+        updateHover()
+    }
+
+    private func updateHover(at location: NSPoint? = nil) {
+        guard let window, !isHiddenOrHasHiddenAncestor else { hoveredURL = nil; return }
+        let point = convert(location ?? window.mouseLocationOutsideOfEventStream, from: nil)
+        hoveredURL = visibleRect.contains(point) ? regions.first { $0.rect.contains(point) }?.url : nil
+    }
+
+    override func mouseMoved(with event: NSEvent) { updateHover(at: event.locationInWindow) }
+    override func mouseEntered(with event: NSEvent) { updateHover(at: event.locationInWindow) }
+    override func mouseExited(with event: NSEvent) { hoveredURL = nil }
+    override func cursorUpdate(with event: NSEvent) {
+        updateHover(at: event.locationInWindow)
+        if hoveredURL != nil { NSCursor.pointingHand.set() }
+        else { super.cursorUpdate(with: event) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let hoveredURL else { return }
+        NSColor.linkColor.setFill()
+        for region in regions where region.url == hoveredURL && dirtyRect.intersects(region.rect) {
+            let rect = region.rect
+            NSRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1).fill()
+        }
     }
 }

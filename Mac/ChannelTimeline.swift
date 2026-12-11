@@ -2,6 +2,13 @@ import MFlowCore
 import SwiftUI
 
 extension MMPost {
+    func groups(with previous: MMPost?, calendar: Calendar = .current) -> Bool {
+        guard let previous, !userID.isEmpty, previous.userID == userID,
+              type.isEmpty, previous.type.isEmpty, channelID == previous.channelID,
+              rootID == previous.rootID else { return false }
+        return calendar.isDate(createdAt, inSameDayAs: previous.createdAt)
+    }
+
     var isMembershipNotice: Bool {
         guard !type.isEmpty else { return false }
         return switch type {

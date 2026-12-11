@@ -36,6 +36,35 @@ struct InboxItem: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+/// A channel mention and a followed thread can describe the same conversation,
+/// while Mattermost still tracks their read cursors independently.
+struct InboxConversation: Identifiable {
+    let primary: InboxItem
+    let relatedThread: InboxItem?
+    var id: String { primary.id }
+    var itemIDs: [String] { relatedThread.map { [id, $0.id] } ?? [id] }
+
+    func contains(_ itemID: String) -> Bool { id == itemID || relatedThread?.id == itemID }
+
+    static func rows(for items: [InboxItem]) -> [Self] {
+        let threads = Dictionary(items.compactMap { item in item.root.map { ($0.id, item) } },
+                                 uniquingKeysWith: { first, _ in first })
+        var related = [String: InboxItem]()
+        var groupedThreads = Set<String>()
+        for item in items where item.kind == .mentions {
+            guard let first = item.posts.first else { continue }
+            let rootID = first.rootID.isEmpty ? first.id : first.rootID
+            guard let thread = threads[rootID], thread.channel.id == item.channel.id,
+                  item.posts.allSatisfy({ $0.id == rootID || $0.rootID == rootID }) else { continue }
+            related[item.id] = thread
+            groupedThreads.insert(thread.id)
+        }
+        return items.compactMap { item in
+            groupedThreads.contains(item.id) ? nil : Self(primary: item, relatedThread: related[item.id])
+        }
+    }
+}
+
 enum InboxFocusMode: String, Codable, CaseIterable, Sendable {
     case all = "Everything in Inbox", directOnly = "Direct messages only", hideText = "Hide message text"
 }
@@ -85,9 +114,10 @@ final class InboxStore {
         lastRead = nil
     }
     private(set) var snapshot = InboxSnapshot() {
-        didSet { unreadByChannel = nil }
+        didSet { unreadByChannel = nil; visibleCounts = nil }
     }
     @ObservationIgnored private var unreadByChannel: [String: Int]?
+    @ObservationIgnored private var visibleCounts: (total: Int, byKind: [InboxKind: Int], expires: Date)?
     private(set) var errorMessage: String?
     private(set) var busy = false
     private(set) var loadProgress: (completed: Int, total: Int)?
@@ -135,11 +165,23 @@ final class InboxStore {
     func count(for kind: InboxKind) -> Int { visibleUnreadCount(kind: kind) }
     private func visibleUnreadCount(kind: InboxKind? = nil) -> Int {
         let now = Date.now
-        let snoozed = snapshot.snoozed
-        return snapshot.items.reduce(0) { count, item in
-            guard (kind == nil || kind == item.kind), (snoozed[item.id] ?? .distantPast) <= now else { return count }
-            return count + item.unreadCount
+        let state = snapshot
+        if now >= (visibleCounts?.expires ?? .distantPast) {
+            var posts = Set<String>()
+            var byKind = [InboxKind: Int]()
+            var expires = Date.distantFuture
+            for item in state.items {
+                if let until = state.snoozed[item.id], until > now {
+                    expires = min(expires, until)
+                } else {
+                    posts.formUnion(item.posts.lazy.map(\.id))
+                    byKind[item.kind, default: 0] += item.unreadCount
+                }
+            }
+            visibleCounts = (posts.count, byKind, expires)
         }
+        if let kind { return visibleCounts?.byKind[kind] ?? 0 }
+        return visibleCounts?.total ?? 0
     }
     func isFollowing(thread rootID: String) -> Bool { snapshot.threads[rootID] != nil }
     func threadReadDate(_ rootID: String, in channelID: String) -> Date? {
@@ -631,16 +673,25 @@ final class InboxStore {
         await markRead(item)
     }
 
+    func needsReadReceipt(channelID: String, rootID: String? = nil, through date: Date) -> Bool {
+        let key = rootID.map { "thread-" + $0 } ?? channelID
+        guard snapshot.keptUnread?.contains(key) != true else { return false }
+        // A posted event can reach the visible transcript before the server's unread counters refresh.
+        let viewed: Date?
+        if let rootID { viewed = snapshot.threads[rootID]?.lastViewedAt }
+        else { viewed = memberships[channelID]?.lastViewedAt }
+        return viewed.map { $0 < date } ?? false
+    }
+
     func viewedLatest(channel: MMChannel, rootID: String? = nil, through date: Date) async {
         let key = rootID.map { "thread-" + $0 } ?? channel.id
-        guard snapshot.keptUnread?.contains(key) != true,
-              !sendingUnreadItems.values.contains(where: { $0.id == key }) else { return }
-        if let rootID {
-            guard let thread = snapshot.threads[rootID], thread.unreadReplies > 0, thread.lastViewedAt < date else { return }
-        } else {
-            guard let member = memberships[channel.id], member.lastViewedAt < date,
-                  member.unread(in: channel, collapsed: false) > 0 || member.mentionCount > 0 else { return }
+        guard let session = client else { return }
+        while mutations.contains(key) {
+            await withCheckedContinuation { mutationWaiters[key, default: []].append($0) }
+            guard client === session, !Task.isCancelled else { return }
         }
+        guard !Task.isCancelled, needsReadReceipt(channelID: channel.id, rootID: rootID, through: date),
+              !sendingUnreadItems.values.contains(where: { $0.id == key }) else { return }
         await markRead(channel: channel, rootID: rootID, through: date)
     }
 
