@@ -16,8 +16,8 @@ struct InboxView: View {
     @Environment(\.attachmentWindow) private var attachmentWindow
     @State private var expanded: Set<String> = []
     @State private var expandedMembershipIDs: Set<String> = []
-    @State private var showQuiet = false
     @State private var allQuiet = false
+    @State private var moreQuiet = false
     @State private var hoveringTitle = false
 
     private var inbox: InboxStore { store.inbox }
@@ -79,8 +79,7 @@ struct InboxView: View {
                         list.frame(width: min(360, max(240, geo.size.width * 0.38)))
                         Divider()
                         Group {
-                            if showQuiet { quietPane }
-                            else if let item = active {
+                            if let item = active {
                                 pane(item).id(item.id).environment(\.messageTeamID, item.channel.teamID)
                             }
                             else { ContentUnavailableView("Nothing selected", systemImage: "tray") }
@@ -128,7 +127,6 @@ struct InboxView: View {
             consumeExternalFocus()
         }
         .onChange(of: inbox.focusedItemID) { _, _ in consumeExternalFocus() }
-        .onChange(of: inbox.skimChannels.isEmpty) { _, empty in if empty { showQuiet = false } }
         .navigationTitle("Inbox")
         .navigationSubtitle(inbox.items.isEmpty ? Text("Nothing unread")
                             : Text("\(inbox.totalUnread) unread in ^[\(InboxConversation.rows(for: inbox.items).count) conversation](inflect: true)"))
@@ -160,11 +158,11 @@ struct InboxView: View {
                                     .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
                                     .accessibilityAddTraits(.isHeader)
                                 ForEach(group) { item in
-                                    row(item, selected: !showQuiet && selectedID.map(item.contains) == true).id(item.id)
+                                    row(item, selected: selectedID.map(item.contains) == true).id(item.id)
                                 }
                             }
                         }
-                        if !inbox.skimChannels.isEmpty && selection.filter == nil { quietRow }
+                        if !inbox.skimChannels.isEmpty && selection.filter == nil { quietSection }
                         if inbox.snoozedCount > 0 { snoozedNote.padding(.horizontal, 12).padding(.top, 10) }
                     }.padding(.horizontal, 8).padding(.bottom, 10)
                 }
@@ -183,9 +181,13 @@ struct InboxView: View {
         return Button {
             selection.filter = kind
             selection.focusedID = filtered.first?.id
-            showQuiet = false
         } label: {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(on ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+            let count = kind.map(inbox.count(for:)) ?? inbox.totalUnread
+            HStack(spacing: 4) {
+                Text(title)
+                if count > 0 { Text(count.formatted()).fontWeight(.regular).monospacedDigit().opacity(0.75) }
+            }
+            .font(.caption.weight(.semibold)).foregroundStyle(on ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
                 .padding(.horizontal, 10).padding(.vertical, 4)
                 .background(on ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary.opacity(0.7)), in: Capsule())
                 .contentShape(Capsule())
@@ -198,7 +200,9 @@ struct InboxView: View {
     }
 
     @ViewBuilder private func lead(_ item: InboxItem) -> some View {
-        if item.root == nil, item.channel.type == "D" {
+        if let root = item.root {
+            WorkspaceAvatar(name: author(root), id: root.userID, size: 32, user: root.userID)
+        } else if item.channel.type == "D" {
             WorkspaceAvatar(name: item.title, id: item.channel.id, size: 32, user: store.user.flatMap { item.channel.directPartnerID(for: $0.id) })
         } else {
             let symbol = item.root != nil ? UnreadBadge.Kind.reply.symbol : item.channel.type == "G" ? "person.2" : item.channel.type == "P" ? "lock" : "number"
@@ -215,29 +219,38 @@ struct InboxView: View {
         case .direct, .following: .message
         }
         return Button {
-            showQuiet = false
             if !selected { selection.focusedID = item.id }
             endEditing()
         } label: {
-            HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
                 lead(item)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(verbatim: item.title).fontWeight(.semibold).lineLimit(1)
-                        if item.root == nil, !InboxStore.isDirect(item.channel), let team = item.channel.teamDisplayName {
-                            Text(verbatim: team).font(.caption2).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1)
+                        if let root = item.root {
+                            Text(verbatim: author(root)).font(.callout.weight(.semibold)).lineLimit(1)
+                            Text(verbatim: (InboxStore.isDirect(item.channel) ? "" : "# ") + item.channel.workspaceTitle)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1)
+                        } else {
+                            Text(verbatim: item.title).fontWeight(.semibold).lineLimit(1)
+                            if !InboxStore.isDirect(item.channel), let team = item.channel.teamDisplayName {
+                                Text(verbatim: team).font(.caption2).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1)
+                            }
                         }
                         Spacer(minLength: 4)
                         if let last = item.posts.last { Text(last.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary) }
                     }
-                    HStack(spacing: 8) {
+                    if item.root != nil { Text(verbatim: item.title).fontWeight(.semibold).lineLimit(1) }
+                    HStack(alignment: .top, spacing: 8) {
                         Group {
                             if let last = item.posts.last {
-                                let line = last.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? (last.files.first?.name ?? "Attachment")
+                                let line = last.message.split(whereSeparator: \.isNewline).joined(separator: " ")
+                                let text = line.isEmpty ? (last.files.first?.name ?? "Attachment") : line
                                 let name = author(last).split(separator: " ").first.map(String.init) ?? ""
-                                Text(verbatim: item.channel.type == "D" && item.root == nil ? line : name + ": " + line)
+                                if item.root != nil { Text(verbatim: "↳ " + name + ": " + text) }
+                                else if item.channel.type == "D" { Text(verbatim: text) }
+                                else { Text("\(Text(verbatim: name + ":").foregroundStyle(.primary)) \(Text(verbatim: text))") }
                             } else { Text("No preview") }
-                        }.font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                        }.font(.callout).foregroundStyle(.secondary).lineLimit(item.root == nil ? 2 : 1)
                         Spacer(minLength: 0)
                         if let thread = conversation.relatedThread, thread.unreadCount > 0 {
                             UnreadBadge(.reply, count: thread.unreadCount)
@@ -254,7 +267,7 @@ struct InboxView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu {
             if let thread = conversation.relatedThread {
-                Button("Show Thread Replies in Inbox") { showQuiet = false; selection.focusedID = thread.id; endEditing() }
+                Button("Show Thread Replies in Inbox") { selection.focusedID = thread.id; endEditing() }
             }
             Button(item.root == nil ? "Open first unread message" : "Open thread") { open(item.openRoute) }
             OpenConversationWindowButton(route: item.openRoute)
@@ -273,17 +286,40 @@ struct InboxView: View {
         }.font(.callout)
     }
 
-    private var quietRow: some View {
-        Button { showQuiet = true; endEditing() } label: {
-            HStack {
-                Text("^[\(inbox.skimChannels.count) quiet channel](inflect: true) with news")
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+    /// Channels that are not followed closely: compact rows after the conversations that need attention.
+    @ViewBuilder private var quietSection: some View {
+        let channels = inbox.skimChannels
+        let shown = moreQuiet ? channels : Array(channels.prefix(4))
+        HStack {
+            Text("Quiet channels")
+            Spacer()
+            Text(channels.count.formatted()).fontWeight(.regular).monospacedDigit()
+        }
+        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 2)
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+        ForEach(shown) { channel in
+            Button { open(.channel(channel.id)) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: channel.type == "P" ? "lock" : "number").font(.caption).frame(width: 32)
+                    Text(verbatim: channel.workspaceTitle).lineLimit(1)
+                    if let team = channel.teamDisplayName { Text(verbatim: team).font(.caption2).lineLimit(1).layoutPriority(-1) }
+                    Spacer(minLength: 4)
+                    Text(inbox.unread(in: channel).formatted()).font(.caption).monospacedDigit()
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                .padding(.horizontal, 10).padding(.vertical, 4).contentShape(Rectangle())
             }
-            .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 9)
-            .background(showQuiet ? AnyShapeStyle(Color.accentColor.opacity(0.14)) : AnyShapeStyle(.quaternary.opacity(0.5)), in: RoundedRectangle(cornerRadius: 12))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).padding(.top, 10)
+            .buttonStyle(.plain).help("Open channel")
+            .contextMenu {
+                MarkConversationReadButton(store: store, channel: channel)
+                OpenConversationWindowButton(route: .channel(channel.id))
+            }
+        }
+        if channels.count > 4 {
+            Button(moreQuiet ? "Show fewer" : "Show \(channels.count - 4) more") { moreQuiet.toggle() }
+                .buttonStyle(.link).font(.callout).padding(.leading, 58).padding(.vertical, 3)
+        }
     }
 
     // MARK: Reading pane
@@ -532,10 +568,6 @@ struct InboxView: View {
         .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary) }
     }
 
-    private var quietPane: some View {
-        ScrollView { quietCard(limit: nil).frame(maxWidth: 620).padding(18).frame(maxWidth: .infinity) }
-    }
-
     private var caughtUp: some View {
         ScrollView {
             VStack(spacing: 32) {
@@ -582,7 +614,6 @@ struct InboxView: View {
     }
 
     private func beginEditing(_ item: InboxItem) {
-        showQuiet = false
         selection.focusedID = item.id
         focusRequest += 1
         editingID = item.id
@@ -615,7 +646,6 @@ struct InboxView: View {
             guard let i = list.firstIndex(where: { $0.contains(item.id) }) else { return .ignored }
             let j = max(0, min(list.count-1, i + (press.characters.lowercased() == "j" ? 1 : -1)))
             if i != j { attachmentWindow?.resetFocus() }
-            showQuiet = false
             selection.focusedID = list[j].id
         case "e": Task { await inbox.markRead(item) }
         case "u":

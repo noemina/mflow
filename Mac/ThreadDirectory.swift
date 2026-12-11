@@ -73,6 +73,14 @@ struct InboxThreadsView: View {
     @State private var loading = false
     @State private var loadError: String?
     @State private var retry = 0
+    @State private var scope = Scope.all
+    @State private var query = ""
+    @State private var selectedID: String?
+    /// Threads opened while unread stay in the Unread group, so the row does not move while it is being read.
+    @State private var opened: Set<String> = []
+    @FocusState private var listFocus: Bool
+
+    enum Scope: Hashable { case all, unread, mine }
 
     private struct Request: Equatable {
         let user: String?
@@ -83,43 +91,82 @@ struct InboxThreadsView: View {
         let retry: Int
     }
 
+    private struct Section: Identifiable {
+        let title: LocalizedStringKey
+        let id: Int
+        var threads: [MMFollowedThread] = []
+    }
+
+    private func unread(_ thread: MMFollowedThread) -> Int { store.inbox.snapshot.unreadReplyCount(thread) }
+    private func isUnread(_ thread: MMFollowedThread) -> Bool { unread(thread) > 0 || opened.contains(thread.id) }
+
+    private func visible(_ threads: [MMFollowedThread]) -> [MMFollowedThread] {
+        let me = store.user?.id
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        return threads.filter { thread in
+            switch scope {
+            case .all: true
+            case .unread: isUnread(thread)
+            case .mine: thread.post.userID == me
+            }
+        }.filter { thread in
+            needle.isEmpty || thread.post.message.localizedCaseInsensitiveContains(needle)
+                || author(thread.post).localizedCaseInsensitiveContains(needle)
+                || store.channel(withID: thread.post.channelID)?.workspaceTitle.localizedCaseInsensitiveContains(needle) == true
+        }
+    }
+
+    /// Unread first, then by the day of the latest reply.
+    private func sections(_ threads: [MMFollowedThread]) -> [Section] {
+        let calendar = Calendar.current
+        let week = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: .now)) ?? .distantPast
+        var sections = [Section(title: "Unread", id: 0), Section(title: "Today", id: 1),
+                        Section(title: "This week", id: 2), Section(title: "Earlier", id: 3)]
+        for thread in threads {
+            let index = isUnread(thread) ? 0 : calendar.isDateInToday(thread.lastReplyAt) ? 1 : thread.lastReplyAt >= week ? 2 : 3
+            sections[index].threads.append(thread)
+        }
+        return sections.filter { !$0.threads.isEmpty }
+    }
+
+    private func author(_ post: MMPost) -> String {
+        if post.userID == store.user?.id { return String(localized: "You") }
+        return store.inbox.authors[post.userID]?.displayName ?? store.users[post.userID]?.displayName ?? String(localized: "Member")
+    }
+
     var body: some View {
-        let threads = store.inbox.followedThreads
-        List(threads) { thread in
-            Button { openThread(thread.post) } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        MessageText(source: thread.post.message.isEmpty ? "Thread" : thread.post.message).font(.headline).lineLimit(1)
-                        Spacer()
-                        let unread = store.inbox.snapshot.unreadReplyCount(thread)
-                        if unread > 0 { UnreadBadge(.reply, count: unread) }
-                    }
-                    Text(thread.lastReplyAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
-                }.padding(.vertical, 5).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-                .contextMenu {
-                    if let channel = store.channel(withID: thread.post.channelID) {
-                        MarkConversationReadButton(store: store, channel: channel, thread: thread)
-                    }
-                    OpenConversationWindowButton(route: .thread(containing: thread.post))
-                }
-        }
-        .overlay {
-            if threads.isEmpty {
-                if loading { ProgressView("Loading followed threads…") }
-                else if loadError == nil {
-                    ContentUnavailableView(store.isOffline ? "No cached followed threads" : "No followed threads",
-                                           systemImage: "bubble.left.and.bubble.right")
+        let all = store.inbox.followedThreads
+        let groups = sections(visible(all))
+        let ordered = groups.flatMap(\.threads)
+        let selected = ordered.first { $0.id == selectedID }
+        let unreadCount = all.count { unread($0) > 0 }
+        GeometryReader { geo in
+            let split = geo.size.width >= 620
+            HStack(spacing: 0) {
+                list(groups, all: all, selected: split ? selected?.id : nil, split: split)
+                    .frame(width: split ? min(380, max(280, geo.size.width * 0.38)) : nil)
+                if split {
+                    Divider()
+                    Group {
+                        if let selected, let channel = store.channel(withID: selected.post.channelID) {
+                            ChannelThread(store: store, channel: channel, rootID: selected.id, embedded: true)
+                                .id(selected.id).environment(\.messageTeamID, channel.teamID)
+                        } else {
+                            ContentUnavailableView("No thread selected", systemImage: "bubble.left.and.bubble.right",
+                                                   description: Text("Choose a thread to read it here."))
+                        }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-        }
-        .safeAreaInset(edge: .top) {
-            if let loadError {
-                HStack { Text(loadError); Spacer(); Button("Retry") { retry += 1 } }.padding(8)
-            } else if loading && !threads.isEmpty {
-                ProgressView().controlSize(.small).padding(4)
+            .background {
+                Color.clear.focusable().focusEffectDisabled().focused($listFocus)
+                    .onKeyPress(phases: [.down]) { press in handle(press, in: ordered, split: split) }
+                    .accessibilityHidden(true)
             }
         }
+        .defaultFocus($listFocus, true)
+        .onAppear { listFocus = true }
+        .onChange(of: scope) { opened = [] }
         .task(id: Request(user: store.user?.id, inboxUser: store.inbox.snapshot.userID, channels: Set(store.channels.map(\.id)), offline: store.isOffline,
                           revision: store.threadFollowRevision, retry: retry)) {
             loadError = nil
@@ -129,5 +176,146 @@ struct InboxThreadsView: View {
             if !Task.isCancelled { loading = false }
         }
         .navigationTitle("Threads")
+        .navigationSubtitle(all.isEmpty ? Text("") : Text("\(unreadCount) unread · \(all.count) followed"))
+    }
+
+    private func list(_ groups: [Section], all: [MMFollowedThread], selected: String?, split: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Picker("Show", selection: $scope) {
+                        Text("All").tag(Scope.all)
+                        Text("Unread").tag(Scope.unread)
+                        Text("Mine").tag(Scope.mine)
+                    }.pickerStyle(.segmented).labelsHidden().help("Mine shows threads you started")
+                    if loading && !all.isEmpty { ProgressView().controlSize(.small) }
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Filter threads", text: $query).textFieldStyle(.plain)
+                    if !query.isEmpty {
+                        Button("Clear filter", systemImage: "xmark.circle.fill") { query = "" }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+            }.padding(.horizontal, 12).padding(.vertical, 8)
+            if let loadError {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text(loadError).lineLimit(2)
+                    Spacer()
+                    Button("Retry") { retry += 1 }
+                }.font(.callout).padding(.horizontal, 12).padding(.bottom, 6)
+            }
+            if groups.isEmpty {
+                Group {
+                    if all.isEmpty && loading { ProgressView("Loading followed threads…") }
+                    else if all.isEmpty && loadError == nil {
+                        ContentUnavailableView(store.isOffline ? "No cached followed threads" : "No followed threads",
+                                               systemImage: "bubble.left.and.bubble.right")
+                    } else if !all.isEmpty {
+                        ContentUnavailableView("No matching threads", systemImage: "line.3.horizontal.decrease")
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { reader in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(groups) { group in
+                                Text(group.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
+                                    .accessibilityAddTraits(.isHeader)
+                                ForEach(group.threads) { thread in
+                                    row(thread, selected: thread.id == selected, split: split).id(thread.id)
+                                }
+                            }
+                        }.padding(.horizontal, 8).padding(.bottom, 10)
+                    }
+                    .onChange(of: selectedID) { _, id in if let id { reader.scrollTo(id) } }
+                }
+                if split {
+                    Text("J K move · E mark read · → open in channel")
+                        .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                        .padding(.horizontal, 18).padding(.vertical, 7)
+                }
+            }
+        }
+    }
+
+    private func row(_ thread: MMFollowedThread, selected: Bool, split: Bool) -> some View {
+        let post = thread.post
+        let channel = store.channel(withID: post.channelID)
+        let count = unread(thread)
+        let name = author(post)
+        let line = post.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? post.files.first?.name ?? String(localized: "Thread")
+        return Button {
+            if split { select(thread) } else { openThread(post) }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                WorkspaceAvatar(name: name, id: post.userID, size: 32, user: post.userID)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: name).font(.callout.weight(.semibold)).lineLimit(1)
+                        if let channel {
+                            Text(verbatim: (channel.isDM ? "" : "# ") + channel.workspaceTitle)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1)
+                        }
+                        Spacer(minLength: 4)
+                        Text(thread.lastReplyAt, format: Calendar.current.isDateInToday(thread.lastReplyAt)
+                             ? .dateTime.hour().minute() : .dateTime.day().month(.abbreviated))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    MessageText(source: line).fontWeight(count > 0 ? .semibold : .regular).lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 6) {
+                        Text("^[\(post.replyCount) reply](inflect: true)")
+                        if let team = channel?.teamDisplayName, channel?.isDM == false { Text(verbatim: "· " + team).lineLimit(1) }
+                        Spacer(minLength: 0)
+                        if count > 0 { UnreadBadge(.reply, count: count) }
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .contextMenu {
+            Button("Open in Channel") { openThread(post) }
+            if let channel { MarkConversationReadButton(store: store, channel: channel, thread: thread) }
+            OpenConversationWindowButton(route: .thread(containing: post))
+        }
+    }
+
+    private func select(_ thread: MMFollowedThread) {
+        if unread(thread) > 0 { opened.insert(thread.id) }
+        selectedID = thread.id
+        listFocus = true
+    }
+
+    private func handle(_ press: KeyPress, in threads: [MMFollowedThread], split: Bool) -> KeyPress.Result {
+        if NSApp.keyWindow?.firstResponder is NSTextView { return .ignored }
+        guard split, press.modifiers.isDisjoint(with: [.command, .control, .option]), !threads.isEmpty else { return .ignored }
+        let index = threads.firstIndex { $0.id == selectedID }
+        switch press.characters.lowercased() {
+        case "j", "k":
+            let down = press.characters.lowercased() == "j"
+            let next = index.map { max(0, min(threads.count - 1, $0 + (down ? 1 : -1))) } ?? 0
+            select(threads[next])
+        case "e":
+            guard let index, let channel = store.channel(withID: threads[index].post.channelID), !store.isOffline else { return .ignored }
+            let thread = threads[index]
+            Task {
+                let result = await store.inbox.markRead(channel: channel, rootID: thread.id, through: thread.lastReplyAt)
+                if case .failure(let error) = result, !(error is CancellationError) { store.showError(error) }
+            }
+        default:
+            guard press.key == .rightArrow, let index else { return .ignored }
+            openThread(threads[index].post)
+        }
+        return .handled
     }
 }
