@@ -21,6 +21,21 @@ final class ChannelActionTests: XCTestCase {
         }
     }
 
+    func testDraftWireFormatAndEmptyTeam() async throws {
+        let client = try client()
+        let empty = try await client.drafts(userID: "reader", teamID: "empty")
+        XCTAssertTrue(empty.isEmpty)
+        let drafts = try await client.drafts(userID: "reader", teamID: "team")
+        let draft = try XCTUnwrap(drafts.first)
+        XCTAssertEqual(draft.key, "channel:root")
+        XCTAssertEqual(draft.files.map(\.name), ["notes.pdf"])
+        let updated = try await client.upsertDraft(draft.editing(text: "Updated", fileIDs: draft.fileIDs))
+        XCTAssertEqual(updated.message, "Updated")
+        XCTAssertTrue(updated.hasPostOptions)
+        try await client.deleteDraft(userID: "reader", channelID: "channel", rootID: "root")
+        try await client.deleteDraft(userID: "reader", channelID: "channel", rootID: "")
+    }
+
     func testPreferenceAndReactionEndpoints() async throws {
         let client = try client()
         let saved = try await client.savedPostIDs(userID: "reader")
@@ -43,6 +58,27 @@ private final class ChannelActionFixture: URLProtocol {
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
             let payload: Any
             switch (request.httpMethod, url.path) {
+            case ("GET", "/api/v4/users/reader/teams/empty/drafts"):
+                payload = NSNull()
+            case ("GET", "/api/v4/users/reader/teams/team/drafts"):
+                payload = [["user_id": "reader", "channel_id": "channel", "root_id": "root",
+                            "message": "Original", "update_at": 12345, "file_ids": ["file"],
+                            "props": ["label": "persist me"], "priority": ["priority": "urgent"],
+                            "metadata": ["files": [["id": "file", "name": "notes.pdf", "size": 5,
+                                                    "mime_type": "application/pdf", "extension": "pdf"]]]]]
+            case ("POST", "/api/v4/drafts"):
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body()) as? [String: Any])
+                XCTAssertEqual(object["message"] as? String, "Updated")
+                XCTAssertEqual(object["channel_id"] as? String, "channel")
+                XCTAssertEqual(object["root_id"] as? String, "root")
+                XCTAssertEqual(object["file_ids"] as? [String], ["file"])
+                XCTAssertEqual(object["props"] as? [String: String], ["label": "persist me"])
+                XCTAssertEqual(object["priority"] as? [String: String], ["priority": "urgent"])
+                XCTAssertNil(object["metadata"])
+                payload = object
+            case ("DELETE", "/api/v4/users/reader/channels/channel/drafts/root"),
+                 ("DELETE", "/api/v4/users/reader/channels/channel/drafts"):
+                payload = ["status": "OK"]
             case ("GET", "/api/v4/posts/anchor"):
                 payload = post("anchor", created: 22)
             case ("GET", "/api/v4/channels/tracking/posts"):
@@ -75,7 +111,7 @@ private final class ChannelActionFixture: URLProtocol {
             }
             let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: try JSONSerialization.data(withJSONObject: payload))
+            client?.urlProtocol(self, didLoad: try JSONSerialization.data(withJSONObject: payload, options: .fragmentsAllowed))
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }

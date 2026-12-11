@@ -118,7 +118,7 @@ struct ChannelThread: View {
     private func refresh() async {
         guard let client = store.client else { return }
         if posts.isEmpty {
-            posts = store.cachedPosts(in: channel.id).filter { $0.id == rootID || $0.rootID == rootID }
+            posts = store.cachedThread(rootID, in: channel.id)
         }
         do {
             let fetched = try await client.thread(rootID)
@@ -132,6 +132,7 @@ struct ChannelThread: View {
                 else { showNewReplies = true }
             }
             posts = refreshed
+            try store.retainThread(refreshed, rootID: rootID, in: channel.id)
             loadedLatest = true
             await store.resolveAuthors(posts)
             errorText = nil
@@ -144,7 +145,6 @@ struct ChannelThread: View {
         defer { sending = false }
         do {
             _ = try await store.post(text: text, channelID: channel.id, rootID: rootID, stagingKey: key)
-            if store.draftText(in: key) == text { store.setDraftText("", in: key) }
             await refresh()
         } catch { errorText = error.localizedDescription }
     }

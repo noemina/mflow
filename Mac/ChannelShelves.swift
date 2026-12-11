@@ -11,6 +11,9 @@ struct DraftsShelf: View {
                 ContentUnavailableView("No drafts", systemImage: "square.and.pencil", description: Text("Unsent messages will appear here."))
             } else {
                 List {
+                    if let error = store.draftSyncError {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                    }
                     if !store.queuedMessages.isEmpty {
                         Section("Outbox") {
                             ForEach(store.queuedMessages) { item in
@@ -42,9 +45,24 @@ struct DraftsShelf: View {
                                         if !store.draftText(in: id).isEmpty {
                                             Text(verbatim: store.draftText(in: id)).lineLimit(3).foregroundStyle(.secondary)
                                         }
+                                        if !store.draftFileIDs(in: id).isEmpty {
+                                            Label("\(store.draftFileIDs(in: id).count) attached from Mattermost", systemImage: "paperclip").font(.caption)
+                                        }
                                         if !staged.isEmpty { Label(staged.map(\.name).joined(separator: ", "), systemImage: "paperclip").font(.caption) }
                                     }.padding(.vertical, 3)
                                 }.buttonStyle(.plain)
+                                if let conflict = store.draftConflicts[id] {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(conflict.remote == nil ? "This draft was deleted on Mattermost." : "This draft also changed on Mattermost.")
+                                        if let remote = conflict.remote {
+                                            Text(verbatim: remote.message).foregroundStyle(.secondary).lineLimit(3)
+                                        }
+                                        HStack {
+                                            Button("Keep Mac version") { store.resolveDraftConflict(in: id, keepLocal: true) }
+                                            Button("Use Mattermost version") { store.resolveDraftConflict(in: id, keepLocal: false) }
+                                        }
+                                    }.font(.caption)
+                                }
                             }
                         }
                     }

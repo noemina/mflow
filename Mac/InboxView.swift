@@ -208,6 +208,11 @@ struct InboxView: View {
             }
             if selected {
                 let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
+                StagedAttachmentStrip(store: store.attachments, key: key)
+                RemoteDraftAttachments(store: store, key: key)
+                if store.draftRequiresMattermost(in: key) {
+                    Text("Send this draft in Mattermost to preserve its message options.").font(.caption)
+                }
                 HStack {
                     InboxReplyField(text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
                                     placeholder: "Reply to \(item.title)…",
@@ -218,7 +223,7 @@ struct InboxView: View {
                                     submit: { read in send(item, read: read) })
                     Button("Send", systemImage: "arrow.up.circle.fill") { send(item, read: false) }
                         .labelStyle(.iconOnly).buttonStyle(.borderless)
-                        .disabled(store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(store.draftRequiresMattermost(in: key) || (store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.draftFileIDs(in: key).isEmpty && store.attachments.staged(for: key).isEmpty))
                         .help("Return to send · ⌘Return to send and mark read")
                 }.padding(.horizontal, 12).padding(.vertical, 8)
                     .glassEffect(.regular, in: Capsule())
@@ -314,11 +319,7 @@ struct InboxView: View {
     private func send(_ item: InboxItem, read: Bool) {
         let key = item.root.map { item.channel.id + ":" + $0.id } ?? item.channel.id
         let text = store.draftText(in: key)
-        Task {
-            if await inbox.reply(text, to: item, markRead: read), store.draftText(in: key) == text {
-                store.setDraftText("", in: key)
-            }
-        }
+        Task { await inbox.reply(text, to: item, markRead: read, draftKey: key) }
     }
 
     private func consumeExternalFocus() {

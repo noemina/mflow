@@ -181,7 +181,8 @@ final class InboxStoreTests: XCTestCase {
         await store.remind(dm)
         XCTAssertEqual(store.totalUnread, 2)
         var sentIn: String?
-        store.sendReply = { text, channel, root in
+        store.sendReply = { text, channel, root, key in
+            XCTAssertNil(key)
             sentIn = channel
             return MMPost(pendingID: "pending", channelID: channel, userID: me.id, message: text, rootID: root, createdAt: .now)
         }

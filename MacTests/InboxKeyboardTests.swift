@@ -45,6 +45,18 @@ final class InboxKeyboardTests: XCTestCase {
         press("z", 6, modifiers: .command, in: window)
         for _ in 0..<100 where store.inbox.lastReadItem != nil || store.inbox.busy { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertNil(store.inbox.lastReadItem)
+        // The store finishes refreshing before SwiftUI installs the restored row’s key handler.
+        let restored = try XCTUnwrap(store.inbox.items.first { $0.id == "direct" })
+        func hasRestoredComposer(_ view: NSView) -> Bool {
+            if let field = view as? InboxReplyField.Field, field.placeholderString == "Reply to " + restored.title + "…" {
+                return !field.isHiddenOrHasHiddenAncestor
+            }
+            return view.subviews.contains { hasRestoredComposer($0) }
+        }
+        let content = try XCTUnwrap(window.contentView)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !hasRestoredComposer(content), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(hasRestoredComposer(content))
         press("\u{f703}", 124, in: window)
         XCTAssertEqual(opened, .message(channelID: "direct", postID: "p6000"))
     }
@@ -65,7 +77,8 @@ final class InboxKeyboardTests: XCTestCase {
         }
         store.inbox.restore(snapshot)
         var sent: (String, String)?
-        store.inbox.sendReply = { text, channel, root in
+        store.inbox.sendReply = { text, channel, root, key in
+            XCTAssertEqual(key, channel)
             sent = (text, channel)
             return MMPost(pendingID: "queued", channelID: channel, userID: "me", message: text, rootID: root, createdAt: .now)
         }

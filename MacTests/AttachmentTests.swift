@@ -96,7 +96,9 @@ final class AttachmentTests: XCTestCase {
     @MainActor
     func testAccountScopedOriginalFilenameAndDurableStage() async throws {
         let dir = try tempDirectory()
+        let disk = WorkspaceDisk(root: dir.appending(path: "workspaces"))
         let store = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        store.useWorkspaceDisk(disk)
         let source = dir.appending(path: "A plot.pdf")
         try Self.pdf(at: source)
         let file = MMFile(id: "plot1", name: "A plot.pdf", size: 1000, mimeType: "application/pdf", fileExtension: "pdf")
@@ -113,6 +115,7 @@ final class AttachmentTests: XCTestCase {
         try await store.stage(urls: [source], for: "channel")
         let staged = try XCTUnwrap(store.staged(for: "channel").first)
         XCTAssertEqual(staged.pageCount, 1)
+        try disk.withDatabase("user1") { try $0.storeUpload("uploaded", for: staged.id, in: "channel") }
         try FileManager.default.removeItem(at: source)
         XCTAssertTrue(FileManager.default.fileExists(atPath: staged.url.path))
         store.configure(client: nil, accountID: "user2")
@@ -120,10 +123,40 @@ final class AttachmentTests: XCTestCase {
         XCTAssertTrue(store.staged(for: "channel").isEmpty)
         store.configure(client: nil, accountID: "user1")
         XCTAssertEqual(store.staged(for: "channel").first?.id, staged.id)
-        store.detachStaged([staged], for: "channel")
+        XCTAssertEqual(store.info(for: file)?.pageCount, 1)
+        store.purgeCachedAttachments()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+        store.configure(client: nil, accountID: "user1")
+        XCTAssertNil(store.info(for: file))
+        XCTAssertEqual(store.staged(for: "channel"), [staged])
+
+        let user = try JSONDecoder().decode(MMUser.self, from: Data(#"{"id":"user1","username":"alice"}"#.utf8))
+        let queued = QueuedMessage(id: "pending", channelID: "channel", rootID: nil, text: "", files: [staged], uploadedIDs: [])
+        var changes = WorkspaceChanges()
+        changes.outbox = true
+        changes.detachedFileIDs = [staged.id.uuidString]
+        try disk.save(WorkspaceSnapshot(user: user, outbox: [queued]), changes: changes)
+        store.didEnqueue([staged], for: "channel")
         XCTAssertTrue(FileManager.default.fileExists(atPath: staged.url.path))
-        store.discardSubmitted([staged])
+        let reopened = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        let reopenedDisk = WorkspaceDisk(root: dir.appending(path: "workspaces"))
+        reopened.useWorkspaceDisk(reopenedDisk)
+        reopened.configure(client: nil, accountID: "user1")
+        XCTAssertTrue(reopened.staged(for: "channel").isEmpty)
+        XCTAssertEqual(try reopenedDisk.load("user1")?.outbox.first?.files, [staged])
+        XCTAssertEqual(try reopenedDisk.withDatabase("user1") { try $0.uploadedID(for: staged.id, in: "channel") }, "uploaded")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.url.path))
+
+        // Simulate termination between committing a successful send and deleting its bytes.
+        let legacyFile = dir.appending(path: "S/user1/Staging/" + UUID().uuidString + "/old.txt")
+        try FileManager.default.createDirectory(at: legacyFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("legacy".utf8).write(to: legacyFile)
+        try reopenedDisk.save(WorkspaceSnapshot(user: user), changes: WorkspaceChanges(outbox: true))
+        reopened.configure(client: nil, accountID: nil)
+        reopened.configure(client: nil, accountID: "user1")
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.url.path))
+        XCTAssertNil(try reopenedDisk.withDatabase("user1") { try $0.uploadedID(for: staged.id, in: "channel") })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyFile.path))
     }
 
     @MainActor
@@ -159,10 +192,16 @@ final class AttachmentTests: XCTestCase {
         let reply = try JSONDecoder().decode(MMPost.self, from: data)
         let file = try XCTUnwrap(reply.files.first)
         store.ingest([reply])
+        store.configure(client: nil, accountID: nil)
+        store.configure(client: nil, accountID: "user")
+        XCTAssertEqual(store.records[file.id]?.message, "Latest fit")
         let route = try await store.originalMessage(for: file)
         XCTAssertEqual(route, .message(channelID: "channel", postID: "reply"))
 
         store.removeAttachments(forPostID: reply.id)
+        store.configure(client: nil, accountID: nil)
+        store.configure(client: nil, accountID: "user")
+        XCTAssertNil(store.records[file.id])
         do {
             _ = try await store.originalMessage(for: file)
             XCTFail("A removed post must no longer be reachable from its plot.")

@@ -88,7 +88,7 @@ final class InboxStore {
         }
     }
     @ObservationIgnored var onChange: (() -> Void)?
-    @ObservationIgnored var sendReply: ((String, String, String?) async throws -> MMPost)?
+    @ObservationIgnored var sendReply: ((String, String, String?, String?) async throws -> MMPost)?
     @ObservationIgnored private var client: MattermostClient?
     @ObservationIgnored private var me: MMUser?
     @ObservationIgnored private var channels: [MMChannel] = []
@@ -137,6 +137,23 @@ final class InboxStore {
         let bytes = UserDefaults.standard.data(forKey: "inbox.settings." + userID)
         settings = bytes.flatMap { try? JSONDecoder().decode(InboxSettings.self, from: $0) } ?? InboxSettings()
     }
+    func prune(keeping channels: [MMChannel]) {
+        let allowed = Set(channels.map(\.id))
+        self.channels = channels
+        let removedItems = snapshot.items.filter { !allowed.contains($0.channel.id) }.map(\.id)
+        snapshot.items.removeAll { !allowed.contains($0.channel.id) }
+        snapshot.skim.removeAll { !allowed.contains($0.id) }
+        snapshot.memberships = snapshot.memberships.filter { allowed.contains($0.key) }
+        snapshot.threads = snapshot.threads.filter { allowed.contains($0.value.post.channelID) }
+        snapshot.threadTeams = snapshot.threadTeams.filter { snapshot.threads[$0.key] != nil }
+        for id in removedItems {
+            snapshot.snoozed.removeValue(forKey: id)
+            snapshot.keptUnread?.remove(id)
+        }
+        if let lastRead, !allowed.contains(lastRead.item.channel.id) { self.lastRead = nil }
+        revision += 1
+    }
+
     func reset() {
         generation += 1
         finishWaiters()
@@ -402,7 +419,7 @@ final class InboxStore {
         do {
             let props = level.applying(to: m.notifyProps)
             try await client.updateFollowLevel(props, in: channel.id, userID: me.id)
-            guard self.client === client else { return }
+            guard self.client === client, channels.contains(where: { $0.id == channel.id }) else { return }
             revision += 1
             m.notifyProps = props; snapshot.memberships[channel.id] = m
             onChange?()
@@ -462,7 +479,7 @@ final class InboxStore {
             } else {
                 through = try await client.viewChannel(channel.id, userID: me.id, collapsed: snapshot.collapsed) ?? date
             }
-            guard self.client === client else { return }
+            guard self.client === client, channels.contains(where: { $0.id == channel.id }) else { return }
             if let undo, undo.order > lastRecordedOrder {
                 lastRecordedOrder = undo.order
                 lastRead = undo
@@ -514,7 +531,7 @@ final class InboxStore {
             } else {
                 try await client.markChannelUnread(from: postID, userID: me.id, collapsed: snapshot.collapsed)
             }
-            guard self.client === client else { return false }
+            guard self.client === client, channels.contains(where: { $0.id == item.channel.id }) else { return false }
             if let undo {
                 if lastRead?.order == undo.order { lastRead = nil }
                 if let index = snapshot.items.firstIndex(where: { $0.id == item.id }) {
@@ -558,17 +575,18 @@ final class InboxStore {
         } catch { if self.client === client { errorMessage = error.localizedDescription } }
     }
 
-    func reply(_ text: String, to item: InboxItem, markRead: Bool) async -> Bool {
+    func reply(_ text: String, to item: InboxItem, markRead: Bool, draftKey: String? = nil) async -> Bool {
         let client = self.client
         let account = generation
-        guard client != nil || sendReply != nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let hasMessage = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard client != nil || sendReply != nil, hasMessage || (draftKey != nil && sendReply != nil),
               mutations.insert("reply:" + item.id).inserted else { return false }
         defer { if generation == account { mutations.remove("reply:" + item.id) } }
         do {
             let stableID = replyIDs[item.id].flatMap { $0.0 == text ? $0.1 : nil } ?? UUID().uuidString
             replyIDs[item.id] = (text, stableID)
             let post: MMPost
-            if let sendReply { post = try await sendReply(text, item.channel.id, item.root?.id) }
+            if let sendReply { post = try await sendReply(text, item.channel.id, item.root?.id, draftKey) }
             else if let client { post = try await client.send(text, in: item.channel.id, pendingPostID: stableID, rootID: item.root?.id) }
             else { return false }
             guard generation == account else { return false }
