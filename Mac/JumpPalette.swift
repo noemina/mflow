@@ -235,6 +235,11 @@ struct JumpPalette: View {
                 .contentShape(Rectangle()).foregroundStyle(active ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
                 .background(active ? Color.accentColor : .clear, in: .rect(cornerRadius: 7))
         }.buttonStyle(.plain).disabled(!item.enabled)
+            .background {
+                if let file = item.file {
+                    Color.clear.attachmentPreviewSource(file, preferred: active)
+                }
+            }
     }
     private func qualifies(_ q: JumpQuery, channelID: String, userID: String, date: Date, remote: Bool) -> Bool {
         if let name = q.channel, !name.isEmpty {

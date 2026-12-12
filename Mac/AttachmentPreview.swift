@@ -65,6 +65,10 @@ extension View {
         modifier(ResetAttachmentFocus(value: value))
     }
 
+    func attachmentPreviewSource(_ file: MMFile, preferred: Bool = false) -> some View {
+        background { AttachmentPreviewSource(fileID: file.id, preferred: preferred).allowsHitTesting(false) }
+    }
+
     func attachmentDropTarget(store: AttachmentStore, key: String) -> some View {
         onDrop(of: [.fileURL], isTargeted: nil) { providers in
             for provider in providers {
@@ -76,6 +80,27 @@ extension View {
             return !providers.isEmpty
         }
     }
+}
+
+private struct AttachmentPreviewSource: NSViewRepresentable {
+    let fileID: String
+    let preferred: Bool
+    @Environment(\.attachmentWindow) private var state
+
+    func makeNSView(context: Context) -> AttachmentSourceView { AttachmentSourceView() }
+
+    func updateNSView(_ view: AttachmentSourceView, context: Context) {
+        view.fileID = fileID
+        view.preferred = preferred
+        state?.previewSources.add(view)
+    }
+}
+
+final class AttachmentSourceView: NSView {
+    var fileID = ""
+    var preferred = false
+    var visibleSourceRect: NSRect { bounds.intersection(visibleRect) }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 private struct AttachmentPanelHost: NSViewRepresentable {
@@ -93,7 +118,10 @@ private struct AttachmentPanelHost: NSViewRepresentable {
         guard request.id != view.lastRequest,
               let window = view.window, window === request.window else { return }
         view.lastRequest = request.id
-        Task { @MainActor in view.present(request) }
+        Task { @MainActor in
+            guard state.previewRequest?.id == request.id else { return }
+            view.present(request)
+        }
     }
 }
 
@@ -111,6 +139,7 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
     private var monitor: Any?
     private var observation: NSKeyValueObservation?
     private var fetch: Task<Void, Never>?
+    private var opening: Task<Void, Never>?
     private var currentFileID: String?
 
     init(store: AttachmentStore, state: AttachmentWindowState = AttachmentWindowState()) {
@@ -153,6 +182,26 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
     }
 
     func present(_ request: AttachmentStore.PreviewRequest) {
+        opening?.cancel()
+        guard let window, window === request.window else { return }
+        if let url = store.localFiles[request.file.id], FileManager.default.fileExists(atPath: url.path) {
+            show(request)
+            return
+        }
+        opening = Task {
+            do {
+                _ = try await store.url(for: request.file)
+                guard !Task.isCancelled, state.previewRequest?.id == request.id,
+                      window.isKeyWindow || panel?.isKeyWindow == true else { return }
+                show(request)
+            } catch {
+                guard !Task.isCancelled, state.previewRequest?.id == request.id else { return }
+                store.message = store.failures[request.file.id] ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func show(_ request: AttachmentStore.PreviewRequest) {
         guard let window, window === request.window, let panel = QLPreviewPanel.shared() else { return }
         files = request.files
         selectedIndex = files.firstIndex(where: { $0.id == request.file.id }) ?? 0
@@ -171,6 +220,7 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
     }
 
     func dismiss() {
+        opening?.cancel()
         if let panel, panel.currentController as? AttachmentPanelResponder === self { panel.close() }
         fetch?.cancel()
         currentFileID = nil
@@ -235,6 +285,16 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
             panel.reloadData()
             panel.refreshCurrentPreviewItem()
         }
+    }
+
+    func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
+        guard let window, let url = item?.previewItemURL,
+              let file = files.first(where: { store.localFiles[$0.id] == url }) else { return .zero }
+        let sources = state.previewSources.allObjects.filter {
+            $0.fileID == file.id && $0.window === window && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleSourceRect.isEmpty
+        }
+        guard let source = sources.first(where: \.preferred) ?? sources.first else { return .zero }
+        return window.convertToScreen(source.convert(source.visibleSourceRect, to: nil))
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {

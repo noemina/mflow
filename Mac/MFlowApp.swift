@@ -25,9 +25,8 @@ struct MFlowApp: App {
                     .disabled(store.user == nil)
                 }
                 CommandGroup(after: .sidebar) {
-                    // Places that no longer have a sidebar row stay one keystroke away.
                     Button("Threads") { go(.threads) }.keyboardShortcut("2")
-                    Button("Files") { go(.files) }.keyboardShortcut("3")
+                    Button("Files") { if store.user != nil { integration.reveal(.files) } }.keyboardShortcut("3")
                     Button("Saved") { go(.saved) }.keyboardShortcut("4")
                     Button("Drafts") { go(.drafts) }.keyboardShortcut("5")
                     Divider()

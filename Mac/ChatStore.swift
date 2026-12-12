@@ -879,7 +879,11 @@ final class ChatStore {
     func showError(_ error: Error) { errorMessage = error.localizedDescription }
 
     private func loadAuthors(of page: [MMPost], client: MattermostClient) async {
-        let missing = Set(page.map(\.userID)).subtracting(users.keys).filter { !$0.isEmpty }
+        var participants = Set(page.map(\.userID))
+        for post in page {
+            participants.formUnion(post.reactions.map(\.userID))
+        }
+        let missing = participants.subtracting(users.keys).filter { !$0.isEmpty }
         guard !missing.isEmpty else { return }
         do {
             let authors = try await client.users(ids: Array(missing))

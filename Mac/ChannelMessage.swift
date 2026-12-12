@@ -239,6 +239,10 @@ struct ChannelMessageRow: View {
         ForEach(groups.keys.sorted(), id: \.self) { name in
             let reactions = groups[name] ?? []
             let selected = reactions.contains { $0.userID == store.user?.id }
+            let names = reactions.map { reaction in
+                (store.users[reaction.userID] ?? store.inbox.authors[reaction.userID])?.displayName
+                    ?? "Member " + String(reaction.userID.prefix(6))
+            }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             Button { perform(.react(name, add: !selected)) } label: {
                 HStack(spacing: 3) {
                     if let symbol = EmojiSearch.unicode(for: name) { Text(verbatim: symbol) }
@@ -254,7 +258,7 @@ struct ChannelMessageRow: View {
                 .modifier(ReactionPillAppearance(selected: selected))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityHint(selected ? "Remove your reaction" : "Add your reaction")
-                .help(":\(name): · " + reactions.map { store.users[$0.userID]?.displayName ?? "Member" }.joined(separator: ", "))
+                .help(([":\(name):"] + names).joined(separator: "\n"))
         }
     }
     @ViewBuilder private var messageActions: some View {

@@ -314,7 +314,9 @@ struct WorkspaceSecondaryView: View {
             case .threads: InboxThreadsView(store: store, openThread: { navigate(.thread(containing: $0)) })
             case .files:
                 AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles,
+                                  backToChannel: scopedFiles.map { id in { navigate(.channel(id)) } },
                                   jump: { navigate(.message(channelID: $0, postID: $1)) }, forward: { forwarding = ForwardFile(url: $0) })
+                    .id(scopedFiles)
             case .drafts: DraftsShelf(store: store, open: navigate)
             case .saved: SavedShelf(store: store) { navigate(.message(channelID: $0.channelID, postID: $0.id)) }
             case let .channel(id): channelScreen(id, post: nil)

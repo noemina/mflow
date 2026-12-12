@@ -12,12 +12,6 @@ generate:
 open: generate
     open MFlow.xcodeproj
 
-build: generate
-    xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Debug -destination 'platform=macOS' -derivedDataPath DerivedData build | xcbeautify
-
-run: build
-    open DerivedData/Build/Products/Debug/MFlow.app
-
 release products_dir="DerivedData/Build/Products/Release": generate
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Release -destination 'generic/platform=macOS' -derivedDataPath DerivedData CONFIGURATION_BUILD_DIR={{quote(absolute_path(products_dir))}} build | xcbeautify
 
@@ -41,4 +35,4 @@ install-cli:
 
 test: generate
     swift test
-    xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Debug -destination 'platform=macOS' -derivedDataPath DerivedData test | xcbeautify
+    xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Debug -destination 'platform=macOS' test | xcbeautify

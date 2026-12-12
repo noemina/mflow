@@ -8,6 +8,7 @@ struct AttachmentLibrary: View {
     let users: [String: MMUser]
     var channelID: String? = nil
     var initialFileID: String? = nil
+    var backToChannel: (() -> Void)? = nil
     let jump: (String, String) -> Void
     let forward: (URL) -> Void
 
@@ -92,9 +93,7 @@ struct AttachmentLibrary: View {
     private var gallery: some View {
         let matches = matches
         let entries = matches.filter { includes($0, kind: kind) }
-        return VStack(alignment: .leading, spacing: 0) {
-            filterBar(matches: matches)
-            Divider()
+        return ScrollView {
             if let failure {
                 HStack {
                     Image(systemName: "exclamationmark.circle")
@@ -102,57 +101,58 @@ struct AttachmentLibrary: View {
                     Button("Retry") { Task { await fetch(terms, page: nextPage) } }
                 }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.top, 8)
             }
+            if list {
+                LazyVStack(spacing: 0) {
+                    ForEach(entries) { entry in
+                        HStack(spacing: 10) {
+                            Thumbnail(file: entry.file, store: store).frame(width: 60, height: 44)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: entry.file.name).fontWeight(.semibold).lineLimit(1)
+                                attribution(entry)
+                            }
+                            Spacer()
+                            Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 5)
+                        .background(selection == entry.id ? Color.accentColor.opacity(0.12) : .clear)
+                        .contentShape(Rectangle())
+                        .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, selection: $selection, inspect: { inspector = true }))
+                        Divider()
+                    }
+                }.padding(12)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: 300), spacing: 12)], alignment: .leading, spacing: 14) {
+                    ForEach(entries) { entry in
+                        VStack(alignment: .leading, spacing: 0) {
+                            Thumbnail(file: entry.file, store: store).frame(maxWidth: .infinity).frame(height: 114)
+                            Divider()
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: entry.file.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
+                                attribution(entry)
+                            }.padding(8)
+                        }
+                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 11))
+                        .clipShape(RoundedRectangle(cornerRadius: 11))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11).strokeBorder(selection == entry.id ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.separator),
+                                                                          lineWidth: selection == entry.id ? 1.5 : 0.6)
+                        }
+                        .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, selection: $selection, inspect: { inspector = true }))
+                    }
+                }.padding(16)
+            }
+            if loading { ProgressView().controlSize(.small).padding(8) }
+            if more && !loading { Button("Load more files") { Task { await fetch(terms, page: nextPage) } }.padding(8) }
+        }
+        .overlay {
             if entries.isEmpty, !loading {
                 ContentUnavailableView(query.isEmpty ? "No files here" : "No matching files",
                                        systemImage: "doc.on.doc",
                                        description: Text(query.isEmpty ? "Attachments from your conversations appear here." : "Try a different name, PDF phrase, or filter."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            ScrollView {
-                if list {
-                    LazyVStack(spacing: 0) {
-                        ForEach(entries) { entry in
-                            HStack(spacing: 10) {
-                                Thumbnail(file: entry.file, store: store).frame(width: 60, height: 44)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(verbatim: entry.file.name).fontWeight(.semibold).lineLimit(1)
-                                    attribution(entry)
-                                }
-                                Spacer()
-                                Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 5)
-                            .background(selection == entry.id ? Color.accentColor.opacity(0.12) : .clear)
-                            .contentShape(Rectangle())
-                            .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, selection: $selection, inspect: { inspector = true }))
-                            Divider()
-                        }
-                    }.padding(12)
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: 300), spacing: 12)], alignment: .leading, spacing: 14) {
-                        ForEach(entries) { entry in
-                            VStack(alignment: .leading, spacing: 0) {
-                                Thumbnail(file: entry.file, store: store).frame(maxWidth: .infinity).frame(height: 114)
-                                Divider()
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(verbatim: entry.file.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
-                                    attribution(entry)
-                                }.padding(8)
-                            }
-                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 11))
-                            .clipShape(RoundedRectangle(cornerRadius: 11))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 11).strokeBorder(selection == entry.id ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.separator),
-                                                                              lineWidth: selection == entry.id ? 1.5 : 0.6)
-                            }
-                            .modifier(LibraryInteraction(entry: entry, files: entries.map(\.file), store: store, selection: $selection, inspect: { inspector = true }))
-                        }
-                    }.padding(16)
-                }
-                if loading { ProgressView().controlSize(.small).padding(8) }
-                if more && !loading { Button("Load more files") { Task { await fetch(terms, page: nextPage) } }.padding(8) }
+                    .allowsHitTesting(false)
             }
         }
+        .safeAreaBar(edge: .top, spacing: 0) { filterBar(matches: matches) }
         .navigationTitle("Files")
         .navigationSubtitle(channelID.flatMap { channelName($0) } ?? "\(matches.count) attachments")
         .searchable(text: $query, prompt: "Search names and text in PDFs")
@@ -199,15 +199,17 @@ struct AttachmentLibrary: View {
 
     private func filterBar(matches: [AttachmentRecord]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let channelID, let backToChannel {
+                Button(action: backToChannel) {
+                    Label("Back to \(channelName(channelID) ?? String(localized: "conversation"))", systemImage: "chevron.backward")
+                }
+                .buttonStyle(.borderless)
+            }
             ScrollView(.horizontal) {
                 HStack(spacing: 5) {
                     ForEach(Kind.allCases) { option in
-                        Button {
-                            kind = option
-                        } label: {
-                            Text("\(option.rawValue)  \(matches.filter { includes($0, kind: option) }.count)")
-                                .font(.caption.weight(.medium)).fixedSize()
-                        }.buttonStyle(.bordered).buttonBorderShape(.capsule).tint(kind == option ? .accentColor : .secondary)
+                        WorkspaceFilterPill(title: option.rawValue, count: matches.filter { includes($0, kind: option) }.count,
+                                            selected: kind == option) { kind = option }
                     }
                 }
             }.scrollIndicators(.hidden)
@@ -299,7 +301,7 @@ private struct LibraryInteraction: ViewModifier {
     @FocusState private var keyboardFocus: Bool
     @Environment(\.attachmentWindow) private var state
     func body(content: Content) -> some View {
-        content.contentShape(Rectangle())
+        content.attachmentPreviewSource(entry.file).contentShape(Rectangle())
             .contentShape(.focusEffect, .rect(cornerRadius: 11))
             .focusable().focused($keyboardFocus)
             .onChange(of: keyboardFocus) { if keyboardFocus { state?.select(entry.file, among: files) } }

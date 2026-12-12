@@ -165,6 +165,7 @@ struct AttachmentCard: View {
                 emphasizeSelection && state?.selectedID == file.id ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.separator),
                 lineWidth: emphasizeSelection && state?.selectedID == file.id ? 1.6 : 0.7)
         }
+        .attachmentPreviewSource(file)
         .contentShape(.rect(cornerRadius: 11))
         .focusable().focusEffectDisabled().focused($keyboardFocus)
         .onChange(of: keyboardFocus) { if keyboardFocus { state?.select(file, among: context(), owner: spaceOwner) } }

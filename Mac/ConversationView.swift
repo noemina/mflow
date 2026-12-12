@@ -93,11 +93,12 @@ private struct SidebarSelectionAppearance: NSViewRepresentable {
 }
 
 private extension View {
-    func sidebarRoute(_ route: WorkspaceDestination, current: WorkspaceDestination) -> some View {
+    func sidebarRoute(_ route: WorkspaceDestination, current: WorkspaceDestination?) -> some View {
         padding(.horizontal, 7).padding(.vertical, 4)
             .foregroundStyle(Color(nsColor: .labelColor))
             .background(route == current ? Color.accentColor.opacity(0.17) : .clear,
                         in: RoundedRectangle(cornerRadius: 7))
+            .padding(.top, route == .inbox ? 6 : 0)
             .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
             .tag(route)
     }
@@ -306,6 +307,10 @@ struct ConversationView: View {
         }
     }
 
+    private var selectedSidebarDestination: WorkspaceDestination? {
+        store.navigation == .files && scopedFiles != nil ? nil : store.navigation
+    }
+
     private var sidebar: some View {
         let teams = store.workspaceTeams
         let currentTeam = teams.first { $0.id == teamID }
@@ -321,74 +326,80 @@ struct ConversationView: View {
         }
         let followed = sections[.everything, default: []]
         let remaining = sections[.mentions, default: []] + sections[.muted, default: []]
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                teamButton(currentTeam)
-                Button("New direct message", systemImage: "square.and.pencil") { composing = true }
-                    .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
-                    .help("New direct message")
-            }.padding(.leading, 8).padding(.trailing, 14).padding(.top, 8)
-            Button { palette = true } label: {
-                HStack { Image(systemName: "magnifyingglass"); Text("Jump to…"); Spacer(); Text("⌘K").font(.caption) }
-                    .foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(.quaternary.opacity(0.55), in: Capsule())
-            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 4)
-            List(selection: Binding<WorkspaceDestination?>(
-                get: { store.navigation },
-                set: { value in
-                    guard let value, value != store.navigation else { return }
-                    scopedFiles = nil
-                    inspectedThread = nil
-                    store.navigate(value)
+        return List(selection: Binding<WorkspaceDestination?>(
+            get: { selectedSidebarDestination },
+            set: { value in
+                guard let value, value != selectedSidebarDestination else { return }
+                scopedFiles = nil
+                inspectedThread = nil
+                store.navigate(value)
+            }
+        )) {
+            Section {
+                shortcut("Inbox", "tray", .inbox, store.inbox.totalUnread)
+                    .background { SidebarSelectionAppearance().frame(width: 0, height: 0) }
+                shortcut("Threads", "bubble.left.and.bubble.right", .threads,
+                         store.inbox.count(for: .thread))
+                shortcut("Files", "doc.on.doc", .files)
+                // Drafts earn a row only while there is something in them.
+                if !store.draftChannelIDs.isEmpty || store.navigation == .drafts {
+                    shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)
                 }
-            )) {
+            }
+            if !followed.isEmpty {
+                Section("Following") { ForEach(followed) { channelRow($0, teamBadge: teamBadges[$0.teamID]) } }
+            }
+            if !direct.isEmpty {
+                let shown = visibleDirect(direct)
+                Section("Direct messages") {
+                    ForEach(shown) { channelRow($0) }
+                    if shown.count < direct.count || showAllDirect {
+                        disclosure(showAllDirect ? "Show fewer" : "\(direct.count - shown.count) more", open: showAllDirect) { showAllDirect.toggle() }
+                    }
+                }
+            }
+            if !remaining.isEmpty {
+                let quiet = Set(remaining.filter(isQuiet).map(\.id))
                 Section {
-                    shortcut("Inbox", "tray", .inbox, store.inbox.totalUnread)
-                        .background { SidebarSelectionAppearance().frame(width: 0, height: 0) }
-                    shortcut("Threads", "bubble.left.and.bubble.right", .threads,
-                             store.inbox.count(for: .thread))
-                    // Drafts earn a row only while there is something in them.
-                    if !store.draftChannelIDs.isEmpty || store.navigation == .drafts {
-                        shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)
+                    ForEach(remaining.filter { showQuiet || !quiet.contains($0.id) }) { channel in
+                        channelRow(channel, teamBadge: teamBadges[channel.teamID])
+                    }
+                    if !quiet.isEmpty {
+                        disclosure(showQuiet ? "Hide quiet channels" : "^[\(quiet.count) quiet channel](inflect: true)", open: showQuiet) { showQuiet.toggle() }
+                    }
+                } header: {
+                    HStack {
+                        Text("Channels")
+                        Spacer()
+                        Menu {
+                            Button("Mark All as Read…", systemImage: "envelope.open") {
+                                store.requestRead(WorkspaceReadScope(channels: remaining, team: currentTeam))
+                            }.disabled(store.isOffline || store.markingTeamRead)
+                        } label: { Label("Channel actions", systemImage: "ellipsis") }
+                        .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden)
+                        .fixedSize().help("Channel actions")
                     }
                 }
-                if !followed.isEmpty {
-                    Section("Following") { ForEach(followed) { channelRow($0, teamBadge: teamBadges[$0.teamID]) } }
-                }
-                if !direct.isEmpty {
-                    let shown = visibleDirect(direct)
-                    Section("Direct messages") {
-                        ForEach(shown) { channelRow($0) }
-                        if shown.count < direct.count || showAllDirect {
-                            disclosure(showAllDirect ? "Show fewer" : "\(direct.count - shown.count) more", open: showAllDirect) { showAllDirect.toggle() }
-                        }
-                    }
-                }
-                if !remaining.isEmpty {
-                    let quiet = Set(remaining.filter(isQuiet).map(\.id))
-                    Section {
-                        ForEach(remaining.filter { showQuiet || !quiet.contains($0.id) }) { channel in
-                            channelRow(channel, teamBadge: teamBadges[channel.teamID])
-                        }
-                        if !quiet.isEmpty {
-                            disclosure(showQuiet ? "Hide quiet channels" : "^[\(quiet.count) quiet channel](inflect: true)", open: showQuiet) { showQuiet.toggle() }
-                        }
-                    } header: {
-                        HStack {
-                            Text("Channels")
-                            Spacer()
-                            Menu {
-                                Button("Mark All as Read…", systemImage: "envelope.open") {
-                                    store.requestRead(WorkspaceReadScope(channels: remaining, team: currentTeam))
-                                }.disabled(store.isOffline || store.markingTeamRead)
-                            } label: { Label("Channel actions", systemImage: "ellipsis") }
-                            .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden)
-                            .fixedSize().help("Channel actions")
-                        }
-                    }
-                }
-            }.listStyle(.sidebar)
-        }.safeAreaInset(edge: .bottom, spacing: 0) {
+            }
+        }.listStyle(.sidebar)
+        .contentMargins(.top, 8, for: .scrollContent)
+        .scrollEdgeEffectStyle(.hard, for: .top)
+        .safeAreaBar(edge: .top, spacing: 4) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    teamButton(currentTeam)
+                    Button("New direct message", systemImage: "square.and.pencil") { composing = true }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
+                        .help("New direct message")
+                }.padding(.leading, 8).padding(.trailing, 14).padding(.top, 8)
+                Button { palette = true } label: {
+                    HStack { Image(systemName: "magnifyingglass"); Text("Jump to…"); Spacer(); Text("⌘K").font(.caption) }
+                        .foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 7)
+                        .glassEffect(.regular, in: Capsule())
+                }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 4)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let user = store.user {
                 HStack(spacing: 9) {
                     WorkspaceAvatar(name: user.displayName, id: user.id, size: 26, user: user.id)
@@ -480,7 +491,7 @@ struct ConversationView: View {
                 default: Text(count.formatted()).monospacedDigit().font(.caption.weight(.semibold))
                 }
             }
-        }.sidebarRoute(route, current: store.navigation)
+        }.sidebarRoute(route, current: selectedSidebarDestination)
     }
     private func channelRow(_ channel: MMChannel, teamBadge: WorkspaceTeam? = nil) -> some View {
         let muted = !channel.isDM && store.inbox.level(for: channel) == .muted
@@ -534,8 +545,10 @@ struct ConversationView: View {
             InboxThreadsView(store: store, openThread: openThread)
         case .files:
             AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles, initialFileID: initialFileID,
+                              backToChannel: scopedFiles.map { id in { open(.channel(id), .current) } },
                               jump: { open(.message(channelID: $0, postID: $1), .current) },
                               forward: { forwarding = ForwardFile(url: $0) })
+                .id(scopedFiles)
         case .drafts:
             DraftsShelf(store: store) { open($0, .current) }
         case .saved:

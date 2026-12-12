@@ -188,6 +188,28 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(store.inbox.snapshot.threads["directroot"]?.unreadReplies, 0)
     }
 
+    func testVisibleThreadRowLoadsReplyCountBeforeSelection() async throws {
+        let store = ChatStore()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        store.apply(try PresentationFixture.snapshot(), client: client)
+        let initialRequests = PresentationProtocol.handbookDetailRequests.withLock { $0 }
+        let view = InboxThreadsView(store: store, openThread: { _ in XCTFail("Unexpected navigation") })
+        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 720, height: 480))
+        window.orderFront(nil)
+        defer { window.close() }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while PresentationProtocol.handbookDetailRequests.withLock({ $0 }) == initialRequests, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThan(PresentationProtocol.handbookDetailRequests.withLock { $0 }, initialRequests,
+                             "The visible row should request its reply count before selection")
+    }
+
     func testUpInEmptyComposerEditsLatestOwnMessageInItsConversation() async throws {
         let store = ChatStore()
         let config = URLSessionConfiguration.ephemeral
@@ -1567,6 +1589,7 @@ private final class HeldTranscriptProtocol: URLProtocol {
 }
 
 final class PresentationProtocol: URLProtocol {
+    static let handbookDetailRequests = OSAllocatedUnfairLock(initialState: 0)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -1602,7 +1625,10 @@ final class PresentationProtocol: URLProtocol {
             client?.urlProtocolDidFinishLoading(self)
             return
         case "/api/v4/users/sam/teams/physics/threads/handbook":
-            payload = PresentationFixture.followed("handbook", in: "tracking")
+            Self.handbookDetailRequests.withLock { $0 += 1 }
+            payload = PresentationFixture.followed("handbook", in: "tracking").merging(["reply_count": 2]) { _, new in new }
+        case "/api/v4/users/sam/teams/physics/threads/directroot":
+            payload = PresentationFixture.followed("directroot", in: "direct")
         case "/api/v4/users/sam/teams/physics/threads/supportroot",
              "/api/v4/users/sam/teams/physics/threads/releasecheck",
              "/api/v4/users/sam/teams/physics/threads/longroot":

@@ -1,6 +1,28 @@
 import MFlowCore
 import SwiftUI
 
+struct WorkspaceFilterPill: View {
+    let title: String
+    var count: Int? = nil
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                if let count { Text(count.formatted()).fontWeight(.regular).monospacedDigit().opacity(0.75) }
+            }
+            .font(.caption.weight(.semibold)).fixedSize()
+            .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary.opacity(0.7)), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 struct InboxView: View {
     let store: ChatStore
     var open: (JumpRoute) -> Void
@@ -12,6 +34,7 @@ struct InboxView: View {
     @State private var editRequest: UUID?
     @State private var messageEdit = ComposerMessageEdit()
     @State private var spaceOwner = UUID()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var listFocus: Bool
     @Environment(\.attachmentWindow) private var attachmentWindow
     @State private var expanded: Set<String> = []
@@ -126,12 +149,6 @@ struct InboxView: View {
     /// Every conversation that needs attention is a card, read from top to bottom.
     private var feed: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    filterPill("All", nil)
-                    ForEach(InboxSelection.order.filter { inbox.count(for: $0) > 0 || selection.filter == $0 }, id: \.self) { filterPill($0.short, $0) }
-                }.padding(.horizontal, 18).padding(.vertical, 8)
-            }.scrollIndicators(.hidden)
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
@@ -151,11 +168,13 @@ struct InboxView: View {
                         }
                         if inbox.snoozedCount > 0 { snoozedNote.padding(.horizontal, 12) }
                     }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selectedConversation?.id)
                     .padding(.horizontal, 18).padding(.bottom, 14)
                 }
+                .safeAreaBar(edge: .top, spacing: 0) { filters }
                 .transcriptHoverViewport()
                 .onChange(of: selectedConversation?.id) { _, id in
-                    if let id { withAnimation(.easeOut(duration: 0.15)) { reader.scrollTo(id) } }
+                    if let id { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { reader.scrollTo(id) } }
                 }
             }
             Text("J K move · E done · R reply · → open")
@@ -164,23 +183,21 @@ struct InboxView: View {
         }
     }
 
+    private var filters: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 6) {
+                filterPill("All", nil)
+                ForEach(InboxSelection.order.filter { inbox.count(for: $0) > 0 || selection.filter == $0 }, id: \.self) { filterPill($0.short, $0) }
+            }.padding(.horizontal, 18).padding(.vertical, 8)
+        }.scrollIndicators(.hidden)
+    }
+
     private func filterPill(_ title: String, _ kind: InboxKind?) -> some View {
-        let on = selection.filter == kind
-        return Button {
+        let count = kind.map(inbox.count(for:)) ?? inbox.totalUnread
+        return WorkspaceFilterPill(title: title, count: count > 0 ? count : nil, selected: selection.filter == kind) {
             selection.filter = kind
             selection.focusedID = filtered.first?.id
-        } label: {
-            let count = kind.map(inbox.count(for:)) ?? inbox.totalUnread
-            HStack(spacing: 4) {
-                Text(title)
-                if count > 0 { Text(count.formatted()).fontWeight(.regular).monospacedDigit().opacity(0.75) }
-            }
-            .font(.caption.weight(.semibold)).foregroundStyle(on ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(on ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary.opacity(0.7)), in: Capsule())
-                .contentShape(Capsule())
         }
-        .buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
     }
 
     private func author(_ post: MMPost) -> String {

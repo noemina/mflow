@@ -172,8 +172,15 @@ final class AttachmentTests: XCTestCase {
                            mimeType: "application/pdf", fileExtension: "pdf")
         await store.prepare(large)
         XCTAssertTrue(store.downloading.isEmpty)
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        let responder = AttachmentPanelResponder(store: store)
+        window.contentView = responder
+        store.quickLook(large, among: [large], in: responder.state)
+        responder.present(try XCTUnwrap(responder.state.previewRequest))
         let download = Task { try await store.url(for: large) }
         while !store.downloading.contains(large.id) { await Task.yield() }
+        XCTAssertFalse(responder.acceptsPreviewPanelControl(QLPreviewPanel.shared()))
+        responder.dismiss()
         store.cancelDownload(large)
         do { _ = try await download.value; XCTFail("Expected cancellation") }
         catch { XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled) }
@@ -272,6 +279,9 @@ final class AttachmentTests: XCTestCase {
         }
         let initiallyEditing = try await waitFor { window.firstResponder is NSTextView }
         XCTAssertTrue(initiallyEditing)
+        let anchor = try XCTUnwrap(state.previewSources.allObjects.first { $0.fileID == file.id })
+        XCTAssertTrue(anchor.window === window)
+        XCTAssertGreaterThan(anchor.visibleRect.width, 100)
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
         func clickPlot() throws {
             let point = NSPoint(x: controller.view.bounds.midX, y: controller.view.bounds.height - 65)
@@ -371,6 +381,14 @@ final class AttachmentTests: XCTestCase {
         XCTAssertTrue(panel.delegate === responder)
         XCTAssertEqual(responder.numberOfPreviewItems(in: panel), 3)
         XCTAssertEqual(panel.currentPreviewItemIndex, 1)
+        let anchor = AttachmentSourceView(frame: NSRect(x: 16, y: 24, width: 100, height: 80))
+        anchor.fileID = files[1].id
+        responder.addSubview(anchor)
+        responder.state.previewSources.add(anchor)
+        let item = try XCTUnwrap(panel.currentPreviewItem)
+        XCTAssertEqual(panel.delegate?.previewPanel?(panel, sourceFrameOnScreenFor: item), window.convertToScreen(anchor.frame))
+        anchor.isHidden = true
+        XCTAssertEqual(panel.delegate?.previewPanel?(panel, sourceFrameOnScreenFor: item), .zero)
         XCTAssertEqual(panel.currentPreviewItem?.previewItemURL?.lastPathComponent, "second.pdf")
         let right = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 124))

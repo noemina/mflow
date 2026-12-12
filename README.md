@@ -7,7 +7,7 @@ MFlow is a native macOS 26+ client for CERN Mattermost. It connects directly to 
 Development uses Xcode 27.2, XcodeGen, just and xcbeautify. From the project directory, run:
 
 ```sh
-just run         # Build and open the signed Debug app
+just open        # Open the project in Xcode, then press ⌘R to run MFlow
 just release     # Build the signed Release app in DerivedData/Build/Products/Release/
 just install     # Install the Release app in /Applications
 ```

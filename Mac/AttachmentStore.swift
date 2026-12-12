@@ -26,6 +26,7 @@ struct StagedAttachment: Codable, Hashable, Identifiable, Sendable {
 /// Selection and preview navigation belong to the originating window, including detached threads.
 @MainActor @Observable
 final class AttachmentWindowState {
+    let previewSources = NSHashTable<AttachmentSourceView>.weakObjects()
     weak var window: NSWindow?
     var selectedID: String?
     var hoveredID: String?
