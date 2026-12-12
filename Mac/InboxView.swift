@@ -251,7 +251,7 @@ struct InboxView: View {
             return item.omittedCount > 0
                 ? Text("^[\(item.unreadCount) mention](inflect: true) · ^[\(item.omittedCount) other message](inflect: true) left out")
                 : Text("^[\(item.unreadCount) mention](inflect: true)")
-        case .following: return Text("\([item.channel.teamDisplayName, "\(item.unreadCount) new"].compactMap { $0 }.joined(separator: " · "))")
+        case .following: return Text("\(item.unreadCount) new")
         }
     }
 
@@ -285,7 +285,10 @@ struct InboxView: View {
                     .onHover { hoveredTitle = $0 ? item.id : hoveredTitle == item.id ? nil : hoveredTitle }.pointerStyle(.link)
                     .help(item.root == nil ? "Open conversation" : "Open thread")
                     .accessibilityHint(item.root == nil ? "Opens this conversation" : "Opens this thread")
-                    subtitle(item).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    HStack(spacing: 5) {
+                        ChannelTeamTag(store: store, channel: item.channel, separator: true)
+                        subtitle(item).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 8)
                 if let last = item.posts.last { Text(last.createdAt, style: .time).font(.caption).foregroundStyle(.secondary) }

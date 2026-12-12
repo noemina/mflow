@@ -67,6 +67,38 @@ extension ChatStore {
     }
 }
 
+/// Names the team a channel belongs to, with its icon. Direct messages have no team.
+/// Like the sidebar, it only appears while All Teams is selected.
+struct ChannelTeamTag: View {
+    let store: ChatStore
+    let channel: MMChannel
+    /// A separator after the tag, for a line that continues with other text.
+    var separator = false
+    @AppStorage("sidebarTeam") private var selectedTeam = ""
+
+    var body: some View {
+        if !store.workspaceTeams.contains(where: { $0.id == selectedTeam }) {
+            tag
+            if separator, !channel.isDM, channel.teamDisplayName != nil || store.workspaceTeams.contains(where: { $0.id == channel.teamID }) {
+                Text(verbatim: "·").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+        }
+    }
+
+    @ViewBuilder private var tag: some View {
+        if !channel.isDM, let team = store.workspaceTeams.first(where: { $0.id == channel.teamID }) {
+            HStack(spacing: 4) {
+                TeamIcon(team: team, size: 14)
+                Text(verbatim: team.name).lineLimit(1)
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine).accessibilityLabel(Text("Team \(team.name)"))
+        } else if !channel.isDM, let name = channel.teamDisplayName {
+            Text(verbatim: name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+    }
+}
+
 struct InboxThreadsView: View {
     let store: ChatStore
     var openThread: (MMPost) -> Void
@@ -268,9 +300,7 @@ struct InboxThreadsView: View {
                             .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                             .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(.quaternary.opacity(0.7), in: Capsule())
-                            if !channel.isDM, let team = channel.teamDisplayName {
-                                Text(verbatim: team).font(.caption2).foregroundStyle(.tertiary).lineLimit(1).layoutPriority(-1)
-                            }
+                            ChannelTeamTag(store: store, channel: channel).layoutPriority(-1)
                         }
                         Spacer(minLength: 4)
                         Text(thread.lastReplyAt, format: .relative(presentation: .named))
