@@ -110,7 +110,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
                 for action in pending where action.account == store.user?.id { await perform(action, in: store) }
             }
         }
-        let count = store.inbox.totalUnread
+        let count = store.inbox.conversationCount
         NSApp.dockTile.badgeLabel = store.inbox.settings.showBadge && count > 0 ? String(count) : nil
         statusItem?.button?.title = count == 0 ? "" : " " + String(count)
         if authorizedAccount != user.id {

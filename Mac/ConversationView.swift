@@ -286,7 +286,7 @@ struct ConversationView: View {
         .sheet(item: Binding(get: { store.teamReadRequest }, set: { store.teamReadRequest = $0 })) { scope in
             ReadConfirmation(store: store, scope: scope)
         }
-        .sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.url) }
+        .sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.lease.url) }
         .onReceive(NotificationCenter.default.publisher(for: .mflowShowJumpPalette)) { _ in palette.toggle() }
         .onReceive(NotificationCenter.default.publisher(for: .mflowCompose)) { _ in composing = true }
         .onReceive(NotificationCenter.default.publisher(for: .mflowSignOut)) { _ in requestSignOut() }
@@ -336,7 +336,7 @@ struct ConversationView: View {
             }
         )) {
             Section {
-                shortcut("Inbox", "tray", .inbox, store.inbox.totalUnread)
+                shortcut("Inbox", "tray", .inbox, store.inbox.conversationCount)
                     .background { SidebarSelectionAppearance().frame(width: 0, height: 0) }
                 shortcut("Threads", "bubble.left.and.bubble.right", .threads,
                          store.inbox.count(for: .thread))
@@ -547,7 +547,7 @@ struct ConversationView: View {
             AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles, initialFileID: initialFileID,
                               backToChannel: scopedFiles.map { id in { open(.channel(id), .current) } },
                               jump: { open(.message(channelID: $0, postID: $1), .current) },
-                              forward: { forwarding = ForwardFile(url: $0) })
+                              forward: { forwarding = ForwardFile(lease: $0) })
                 .id(scopedFiles)
         case .drafts:
             DraftsShelf(store: store) { open($0, .current) }

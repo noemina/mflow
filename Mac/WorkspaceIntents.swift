@@ -31,7 +31,7 @@ struct MFlowFocusFilter: SetFocusFilterIntent {
 struct InboxCountIntent: AppIntent {
     static let title: LocalizedStringResource = "Get MFlow Inbox Count"
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<Int> {
-        if let store = WorkspaceIntegration.shared.store, store.user != nil { return .result(value: store.inbox.totalUnread) }
+        if let store = WorkspaceIntegration.shared.store, store.user != nil { return .result(value: store.inbox.conversationCount) }
         return .result(value: try TransferMailbox.directory().unread)
     }
 }

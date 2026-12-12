@@ -11,7 +11,12 @@ struct AttachmentInfo: Codable, Hashable, Sendable {
     var isImage = false
     var isLocked = false
     var textPages: [String] = []
-    var isPlot: Bool { isImage || pageCount == 1 }
+    var isPlot: Bool {
+        if isImage { return true }
+        guard pageCount == 1, let width, let height, width > 0, height > 0 else { return false }
+        // PDF dimensions are in points. Allow two points around rounded A4 sizes in either orientation.
+        return abs(min(width, height) - 595.28) > 2 || abs(max(width, height) - 841.89) > 2
+    }
     var aspect: Double { max(1, width ?? 4) / max(1, height ?? 3) }
     var text: String { textPages.joined(separator: "\n") }
 }
@@ -52,16 +57,16 @@ actor AttachmentRenderer {
     }
 
     /// Width is expressed in backing pixels; cap the longest side for unusually tall plots.
-    func image(_ url: URL, pdf: Bool, page index: Int = 0, pixelWidth: Int) -> CGImage? {
-        let width = min(4096, max(16, ((pixelWidth + 15) / 16) * 16))
-        let key = "\(url.path)|\(index)|\(width)" as NSString
+    func image(_ url: URL, pdf: Bool, page index: Int = 0, pixelWidth: Int, maxDimension: Int = 4096) -> CGImage? {
+        let width = min(maxDimension, max(16, ((pixelWidth + 15) / 16) * 16))
+        let key = "\(url.path)|\(index)|\(width)|\(maxDimension)" as NSString
         if let hit = rasters.object(forKey: key) { return hit }
         let image: CGImage?
         if pdf {
             guard let doc = PDFDocument(url: url), !doc.isLocked, let page = doc.page(at: index)?.pageRef else { return nil }
             let natural = Self.displaySize(of: page)
             guard natural.width.isFinite, natural.height.isFinite, natural.width > 0, natural.height > 0 else { return nil }
-            let factor = min(Double(width) / natural.width, 4096 / natural.height)
+            let factor = min(Double(width) / natural.width, Double(maxDimension) / natural.height)
             let w = max(1, Int((natural.width * factor).rounded()))
             let h = max(1, Int((natural.height * factor).rounded()))
             guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
@@ -83,7 +88,7 @@ actor AttachmentRenderer {
         } else {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
             let info = inspect(url, pdf: false)
-            let longest = min(4096.0, ceil(Double(width) * max(1, 1 / info.aspect)))
+            let longest = min(Double(maxDimension), ceil(Double(width) * max(1, 1 / info.aspect)))
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                               kCGImageSourceCreateThumbnailWithTransform: true,
                                               kCGImageSourceShouldCacheImmediately: true,
@@ -94,11 +99,16 @@ actor AttachmentRenderer {
         return image
     }
 
-    func png(_ url: URL, pdf: Bool, pixelWidth: Int = 2048) -> Data? {
-        guard let cg = image(url, pdf: pdf, pixelWidth: pixelWidth) else { return nil }
+    func png(_ url: URL, pdf: Bool, pixelWidth: Int = 2048, maxDimension: Int = 4096) -> Data? {
+        guard let cg = image(url, pdf: pdf, pixelWidth: pixelWidth, maxDimension: maxDimension) else { return nil }
         let bytes = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(dest, cg, nil)
         return CGImageDestinationFinalize(dest) ? (bytes as Data) : nil
+    }
+
+    /// Two backing pixels per point for a 500-point conversation card.
+    func thumbnail(_ url: URL, pdf: Bool) -> Data? {
+        png(url, pdf: pdf, pixelWidth: 1024, maxDimension: 1024)
     }
 }

@@ -112,7 +112,12 @@ private struct AttachmentPanelHost: NSViewRepresentable {
     func updateNSView(_ view: AttachmentPanelResponder, context: Context) {
         view.store = store
         guard let request = state.previewRequest else {
-            if view.lastRequest != nil { view.dismiss(); view.lastRequest = nil }
+            if view.lastRequest != nil {
+                view.lastRequest = nil
+                Task { @MainActor in
+                    if state.previewRequest == nil { view.dismiss() }
+                }
+            }
             return
         }
         guard request.id != view.lastRequest,
@@ -133,14 +138,15 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
     let state: AttachmentWindowState
     var lastRequest: UUID?
     private var files: [MMFile] = []
-    private var selectedIndex = 0
+    private var displayedIndex = 0
+    private var displayedFile: AttachmentOriginalLease?
     private weak var panel: QLPreviewPanel?
     private weak var previousResponder: NSResponder?
     private var monitor: Any?
     private var observation: NSKeyValueObservation?
-    private var fetch: Task<Void, Never>?
-    private var opening: Task<Void, Never>?
-    private var currentFileID: String?
+    private var windowClosing: (any NSObjectProtocol)?
+    private var loading: Task<Void, Never>?
+    private var settingSelection = false
 
     init(store: AttachmentStore, state: AttachmentWindowState = AttachmentWindowState()) {
         self.store = store
@@ -153,20 +159,37 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+        if let windowClosing { NotificationCenter.default.removeObserver(windowClosing); self.windowClosing = nil }
         store.bind(state, to: window)
-        guard window != nil else {
+        guard let window else {
             dismiss()
             return
         }
+        windowClosing = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismiss() }
+        }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
-            guard let self, let window = self.window, event.window === window else { return event }
+            guard let self, let window = self.window else { return event }
+            if let panel = self.panel, panel.isKeyWindow, event.window === panel, event.type == .keyDown,
+               panel.currentController as? AttachmentPanelResponder === self, !(panel.firstResponder is NSTextView) {
+                let changesFile = [123, 124].contains(event.keyCode)
+                let cancelsLoad = self.state.pendingPreviewID != nil && [49, 53].contains(event.keyCode)
+                if (changesFile || cancelsLoad), self.previewPanel(panel, handle: event) { return nil }
+            }
+            guard event.window === window else { return event }
             if event.type == .leftMouseDown {
                 self.state.mouseDown()
                 return event
             }
-            guard window.isKeyWindow, !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField) else { return event }
+            guard window.isKeyWindow else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let focus = self.state
+            let editing = window.firstResponder is NSTextView || window.firstResponder is NSTextField
+            if flags.isEmpty, (event.keyCode == 49 && !editing || event.keyCode == 53), focus.pendingPreviewID != nil {
+                self.cancelPending()
+                return nil
+            }
+            guard !editing else { return event }
             let files = focus.selectedID != nil ? focus.selectedFiles : focus.hoveredFiles
             if event.keyCode == 49 && flags.isEmpty && focus.spaceOwner == nil,
                let file = files.first(where: { $0.id == (focus.selectedID ?? focus.hoveredID) }) {
@@ -182,53 +205,86 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
     }
 
     func present(_ request: AttachmentStore.PreviewRequest) {
-        opening?.cancel()
         guard let window, window === request.window else { return }
-        if let url = store.localFiles[request.file.id], FileManager.default.fileExists(atPath: url.path) {
-            show(request)
+        if state.pendingPreviewID == request.file.id {
+            cancelPending()
             return
         }
-        opening = Task {
+        if let panel, panel.isVisible, panel.currentController as? AttachmentPanelResponder === self,
+           files.indices.contains(displayedIndex), files[displayedIndex].id == request.file.id {
+            dismiss()
+            return
+        }
+        load(request.file, among: request.files, window: window)
+    }
+
+    /// A pending target is separate from the item currently offered to Quick Look.
+    /// The panel only changes its current document after a complete original has a live lease.
+    private func load(_ file: MMFile, among order: [MMFile], window: NSWindow) {
+        cancelPending()
+        state.pendingPreviewID = file.id
+        let requestID = state.previewRequest?.id
+        let requiresFocus = window.isKeyWindow || panel?.isKeyWindow == true
+        loading = Task {
+            defer {
+                if !Task.isCancelled {
+                    state.pendingPreviewID = nil
+                    loading = nil
+                }
+            }
             do {
-                _ = try await store.url(for: request.file)
-                guard !Task.isCancelled, state.previewRequest?.id == request.id,
-                      window.isKeyWindow || panel?.isKeyWindow == true else { return }
-                show(request)
+                let original = try await store.acquireOriginal(file)
+                let previewHasFocus = panel?.isKeyWindow == true && panel?.dataSource === self
+                guard !Task.isCancelled, state.previewRequest?.id == requestID, self.window === window,
+                      !requiresFocus || window.isKeyWindow || previewHasFocus,
+                      let index = order.firstIndex(where: { $0.id == file.id }),
+                      let panel = QLPreviewPanel.shared() else {
+                    original.release()
+                    return
+                }
+                let previousFile = displayedFile
+                displayedFile = original
+                files = order
+                displayedIndex = index
+                self.panel = panel
+                if panel.isVisible, panel.dataSource === self {
+                    selectReadyItem(in: panel)
+                } else {
+                    previousResponder = window.firstResponder
+                    window.makeFirstResponder(self)
+                    panel.updateController()
+                    panel.makeKeyAndOrderFront(nil)
+                }
+                previousFile?.release()
             } catch {
-                guard !Task.isCancelled, state.previewRequest?.id == request.id else { return }
-                store.message = store.failures[request.file.id] ?? error.localizedDescription
+                guard !Task.isCancelled, state.previewRequest?.id == requestID else { return }
+                if let panel, panel.dataSource === self { selectReadyItem(in: panel) }
+                store.message = store.failures[file.id] ?? error.localizedDescription
             }
         }
     }
 
-    private func show(_ request: AttachmentStore.PreviewRequest) {
-        guard let window, window === request.window, let panel = QLPreviewPanel.shared() else { return }
-        files = request.files
-        selectedIndex = files.firstIndex(where: { $0.id == request.file.id }) ?? 0
-        self.panel = panel
-        if panel.isVisible, panel.currentController as? AttachmentPanelResponder === self {
-            if currentFileID == request.file.id { panel.close(); return }
-            panel.reloadData()
-            panel.currentPreviewItemIndex = selectedIndex
-            materialize(selectedIndex)
-            return
-        }
-        previousResponder = window.firstResponder
-        window.makeFirstResponder(self)
-        panel.updateController()
-        panel.makeKeyAndOrderFront(nil)
+    private func cancelPending() {
+        loading?.cancel()
+        loading = nil
+        state.pendingPreviewID = nil
+    }
+
+    private func clearPreview() {
+        cancelPending()
+        displayedFile?.release()
+        displayedFile = nil
+        files = []
+        displayedIndex = 0
     }
 
     func dismiss() {
-        opening?.cancel()
         if let panel, panel.currentController as? AttachmentPanelResponder === self { panel.close() }
-        fetch?.cancel()
-        currentFileID = nil
-        files = []
+        clearPreview()
     }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        MainActor.assumeIsolated { window != nil && !files.isEmpty }
+        MainActor.assumeIsolated { window != nil && displayedFile != nil }
     }
 
     override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
@@ -239,13 +295,37 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
         self.panel = panel
         panel.dataSource = self
         panel.delegate = self
+        selectReadyItem(in: panel)
         observation = panel.observe(\.currentPreviewItemIndex, options: [.new]) { [weak self] _, change in
             guard let index = change.newValue else { return }
-            Task { @MainActor in self?.materialize(index) }
+            Task { @MainActor in
+                // Toolbar and trackpad navigation can change the native index directly.
+                guard let self, let panel = self.panel, panel.dataSource === self,
+                      index == panel.currentPreviewItemIndex, index != self.displayedIndex else { return }
+                self.navigate(to: index, in: panel)
+            }
         }
+    }
+
+    private func selectReadyItem(in panel: QLPreviewPanel) {
+        settingSelection = true
+        defer { settingSelection = false }
+        panel.currentPreviewItemIndex = displayedIndex
         panel.reloadData()
-        panel.currentPreviewItemIndex = selectedIndex
-        materialize(selectedIndex)
+        // Replacing a shorter list may have clamped the index before reload.
+        if panel.currentPreviewItemIndex != displayedIndex { panel.currentPreviewItemIndex = displayedIndex }
+    }
+
+    private func navigate(to index: Int, in panel: QLPreviewPanel) {
+        guard files.indices.contains(index), let window else { return }
+        // Native controls already changed the index. Restore the displayed item until
+        // the new target is ready, just as when advancing with an arrow key.
+        if panel.currentPreviewItemIndex != displayedIndex { panel.currentPreviewItemIndex = displayedIndex }
+        if index == displayedIndex {
+            cancelPending()
+        } else if state.pendingPreviewID != files[index].id {
+            load(files[index], among: files, window: window)
+        }
     }
 
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
@@ -254,9 +334,9 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
 
     private func releaseControl(of panel: QLPreviewPanel) {
         observation = nil
-        fetch?.cancel(); fetch = nil
         panel.dataSource = nil; panel.delegate = nil
-        self.panel = nil; currentFileID = nil
+        self.panel = nil
+        clearPreview()
         if window?.firstResponder === self, let previousResponder { window?.makeFirstResponder(previousResponder) }
     }
 
@@ -264,32 +344,22 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
         guard files.indices.contains(index) else { return nil }
-        let file = files[index]
-        if let url = store.localFiles[file.id] { return url as NSURL }
-        if index == panel.currentPreviewItemIndex {
-            Task { @MainActor in self.materialize(index) }
+        if let displayedFile, index == displayedIndex || index == panel.currentPreviewItemIndex || (settingSelection && index == 0) {
+            return displayedFile.url as NSURL
         }
-        return PendingPreview(name: file.name, error: store.failures[file.id])
+        // Quick Look may query its entire index. Only an actual selection starts a download.
+        let file = files[index]
+        return IndexPreview(name: file.name, thumbnail: store.thumbnailURLs[file.id])
     }
 
-    private func materialize(_ index: Int) {
-        guard files.indices.contains(index), let panel, panel.currentPreviewItemIndex == index else { return }
-        let file = files[index]
-        guard currentFileID != file.id else { return }
-        currentFileID = file.id
-        fetch?.cancel()
-        guard store.localFiles[file.id] == nil else { return }
-        fetch = Task {
-            do { _ = try await store.url(for: file) } catch { /* The panel displays the transfer error in the pending item's title. */ }
-            guard !Task.isCancelled, currentFileID == file.id, self.panel === panel else { return }
-            panel.reloadData()
-            panel.refreshCurrentPreviewItem()
-        }
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? QLPreviewPanel === panel { clearPreview() }
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
-        guard let window, let url = item?.previewItemURL,
-              let file = files.first(where: { store.localFiles[$0.id] == url }) else { return .zero }
+        guard let window, let url = item?.previewItemURL, displayedFile?.url == url,
+              files.indices.contains(displayedIndex) else { return .zero }
+        let file = files[displayedIndex]
         let sources = state.previewSources.allObjects.filter {
             $0.fileID == file.id && $0.window === window && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleSourceRect.isEmpty
         }
@@ -301,24 +371,28 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
         guard event.type == .keyDown, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         switch event.keyCode {
         case 49, 53:
-            panel.close()
+            if state.pendingPreviewID != nil {
+                cancelPending()
+                if panel.currentPreviewItemIndex != displayedIndex { panel.currentPreviewItemIndex = displayedIndex }
+            } else { panel.close() }
             return true
         case 123, 124, 125, 126:
             guard !files.isEmpty else { return false }
             let direction = [124, 125].contains(event.keyCode) ? 1 : -1
-            let current = files.indices.contains(panel.currentPreviewItemIndex) ? panel.currentPreviewItemIndex : selectedIndex
+            let current = files.firstIndex { $0.id == state.pendingPreviewID } ?? displayedIndex
             let index = max(0, min(files.count - 1, current + direction))
-            selectedIndex = index
-            panel.currentPreviewItemIndex = index
-            materialize(index)
+            navigate(to: index, in: panel)
             return true
         default: return false
         }
     }
 }
 
-private final class PendingPreview: NSObject, QLPreviewItem {
-    let previewItemURL: URL? = nil
+private final class IndexPreview: NSObject, QLPreviewItem {
+    let previewItemURL: URL?
     let previewItemTitle: String?
-    init(name: String, error: String?) { previewItemTitle = error.map { "\(name) — \($0)" } ?? "Downloading \(name)…" }
+    init(name: String, thumbnail: URL?) {
+        previewItemTitle = name
+        previewItemURL = thumbnail
+    }
 }

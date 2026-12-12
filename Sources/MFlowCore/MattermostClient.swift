@@ -2,7 +2,17 @@ import Foundation
 
 // Authenticated API endpoints return JSON directly. An HTTP redirect (including
 // a redirect to an identity provider) must never forward this session's token.
-private final class RefuseRedirects: NSObject, URLSessionTaskDelegate {
+final class RefuseRedirects: NSObject, URLSessionTaskDelegate {
+    let onTaskCreated: (@Sendable (URLSessionTask) -> Void)?
+
+    init(onTaskCreated: (@Sendable (URLSessionTask) -> Void)? = nil) {
+        self.onTaskCreated = onTaskCreated
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        onTaskCreated?(task)
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

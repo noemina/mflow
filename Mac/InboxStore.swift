@@ -194,7 +194,14 @@ final class InboxStore {
     }
     @ObservationIgnored private var unreadByChannel: [String: Int]?
     @ObservationIgnored private var threadRepliesByChannel: [String: Int]?
-    @ObservationIgnored private var visibleCounts: (total: Int, byKind: [InboxKind: Int], expires: Date)?
+    private struct VisibleCounts {
+        var messages = 0
+        var conversations = 0
+        var messagesByKind: [InboxKind: Int] = [:]
+        var conversationsByKind: [InboxKind: Int] = [:]
+        var expires = Date.distantFuture
+    }
+    @ObservationIgnored private var visibleCounts: VisibleCounts?
     private(set) var errorMessage: String?
     private(set) var busy = false
     private(set) var loadProgress: (completed: Int, total: Int)?
@@ -252,27 +259,33 @@ final class InboxStore {
             return ($0.since, $0.id) < ($1.since, $1.id)
         }
     }
-    var totalUnread: Int { visibleUnreadCount() }
-    func count(for kind: InboxKind) -> Int { visibleUnreadCount(kind: kind) }
-    private func visibleUnreadCount(kind: InboxKind? = nil) -> Int {
+    var totalUnread: Int { counts.messages }
+    func count(for kind: InboxKind) -> Int { counts.messagesByKind[kind] ?? 0 }
+    var conversationCount: Int { counts.conversations }
+    func conversationCount(for kind: InboxKind) -> Int { counts.conversationsByKind[kind] ?? 0 }
+
+    private var counts: VisibleCounts {
         let now = Date.now
         let state = snapshot
-        if now >= (visibleCounts?.expires ?? .distantPast) {
-            var posts = Set<String>()
-            var byKind = [InboxKind: Int]()
-            var expires = Date.distantFuture
-            for item in state.items {
-                if let until = state.snoozed[item.id], until > now {
-                    expires = min(expires, until)
-                } else {
-                    posts.formUnion(item.posts.lazy.map(\.id))
-                    byKind[item.kind, default: 0] += item.unreadCount
-                }
+        if let visibleCounts, now < visibleCounts.expires { return visibleCounts }
+        var result = VisibleCounts()
+        var posts = Set<String>()
+        var visible: [InboxItem] = []
+        for item in state.items {
+            if let until = state.snoozed[item.id], until > now {
+                result.expires = min(result.expires, until)
+            } else {
+                visible.append(item)
+                posts.formUnion(item.posts.lazy.map(\.id))
+                result.messagesByKind[item.kind, default: 0] += item.unreadCount
+                // Each single-kind filter displays one card per matching item.
+                result.conversationsByKind[item.kind, default: 0] += 1
             }
-            visibleCounts = (posts.count, byKind, expires)
         }
-        if let kind { return visibleCounts?.byKind[kind] ?? 0 }
-        return visibleCounts?.total ?? 0
+        result.messages = posts.count
+        result.conversations = InboxConversation.rows(for: visible).count
+        visibleCounts = result
+        return result
     }
     func isFollowing(thread rootID: String) -> Bool { snapshot.threads[rootID] != nil }
     func threadReadDate(_ rootID: String, in channelID: String) -> Date? {

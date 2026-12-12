@@ -286,9 +286,9 @@ final class ChatStore {
             do {
                 if keepWork, let user {
                     try disk.save(WorkspaceSnapshot(user: user, drafts: drafts.filter { $0.value.needsSync }, outbox: queuedMessages))
-                    attachments.purgeCachedAttachments()
+                    await attachments.purgeCachedAttachments()
                 } else {
-                    attachments.purgeCurrentAccount()
+                    await attachments.purgeCurrentAccount()
                     try disk.remove(oldAccount)
                 }
             } catch { eraseError = error }

@@ -12,7 +12,7 @@ struct StatusInbox: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Button { integration.reveal(.inbox) } label: { Label("Inbox · \(store.inbox.totalUnread)", systemImage: "tray.full") }
+                Button { integration.reveal(.inbox) } label: { Label("Inbox · \(store.inbox.conversationCount)", systemImage: "tray.full") }
                     .buttonStyle(.plain).font(.headline)
                 Spacer()
                 Text("⌃⌥M").foregroundStyle(.secondary).font(.caption)

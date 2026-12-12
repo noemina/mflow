@@ -141,7 +141,7 @@ struct InboxView: View {
         .onChange(of: inbox.focusedItemID) { _, _ in consumeExternalFocus() }
         .navigationTitle("Inbox")
         .navigationSubtitle(inbox.items.isEmpty ? Text("Nothing unread")
-                            : Text("\(inbox.totalUnread) unread in ^[\(InboxConversation.rows(for: inbox.items).count) conversation](inflect: true)"))
+                            : Text("^[\(inbox.totalUnread) unread message](inflect: true) in ^[\(inbox.conversationCount) conversation](inflect: true)"))
     }
 
     // MARK: List
@@ -187,13 +187,13 @@ struct InboxView: View {
         ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 filterPill("All", nil)
-                ForEach(InboxSelection.order.filter { inbox.count(for: $0) > 0 || selection.filter == $0 }, id: \.self) { filterPill($0.short, $0) }
+                ForEach(InboxSelection.order.filter { inbox.conversationCount(for: $0) > 0 || selection.filter == $0 }, id: \.self) { filterPill($0.short, $0) }
             }.padding(.horizontal, 18).padding(.vertical, 8)
         }.scrollIndicators(.hidden)
     }
 
     private func filterPill(_ title: String, _ kind: InboxKind?) -> some View {
-        let count = kind.map(inbox.count(for:)) ?? inbox.totalUnread
+        let count = kind.map(inbox.conversationCount(for:)) ?? inbox.conversationCount
         return WorkspaceFilterPill(title: title, count: count > 0 ? count : nil, selected: selection.filter == kind) {
             selection.filter = kind
             selection.focusedID = filtered.first?.id
@@ -272,20 +272,25 @@ struct InboxView: View {
         }
     }
 
+    private func activityTab(_ label: Text, id: String, selected: String) -> some View {
+        let active = id == selected
+        return Button {
+            guard !active else { return }
+            selection.focusedID = id
+            endEditing()
+        } label: {
+            label.font(.caption.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(active ? Color.accentColor.opacity(0.12) : .clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
     private func card(_ conversation: InboxConversation, item: InboxItem, focused: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if focused, let thread = conversation.relatedThread {
-                Picker("Read", selection: Binding(get: { item.id }, set: { id in
-                    selection.focusedID = id
-                    endEditing()
-                })) {
-                    Text("^[\(conversation.primary.unreadCount) mention](inflect: true)").tag(conversation.id)
-                    Text("^[\(thread.unreadCount) thread reply](inflect: true)").tag(thread.id)
-                }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14).padding(.top, 10)
-            }
             HStack(spacing: 10) {
                 lead(item)
                 VStack(alignment: .leading, spacing: 1) {
@@ -302,9 +307,13 @@ struct InboxView: View {
                     .onHover { hoveredTitle = $0 ? item.id : hoveredTitle == item.id ? nil : hoveredTitle }.pointerStyle(.link)
                     .help(item.root == nil ? "Open conversation" : "Open thread")
                     .accessibilityHint(item.root == nil ? "Opens this conversation" : "Opens this thread")
-                    HStack(spacing: 5) {
-                        ChannelTeamTag(store: store, channel: item.channel, separator: true)
-                        subtitle(item).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if focused, conversation.relatedThread != nil {
+                        ChannelTeamTag(store: store, channel: item.channel)
+                    } else {
+                        HStack(spacing: 5) {
+                            ChannelTeamTag(store: store, channel: item.channel, separator: true)
+                            subtitle(item).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
                 }
                 Spacer(minLength: 8)
@@ -324,6 +333,19 @@ struct InboxView: View {
                 OpenConversationWindowButton(route: item.openRoute)
                 Button("Reply") { beginEditing(item) }
                 Button("Mark unread") { Task { await inbox.keepUnread(item) } }
+            }
+            if focused, let thread = conversation.relatedThread {
+                HStack(spacing: 5) {
+                    activityTab(Text("^[\(conversation.primary.unreadCount) mention](inflect: true)"),
+                                id: conversation.primary.id, selected: item.id)
+                    activityTab(Text("^[\(thread.unreadCount) thread reply](inflect: true)"),
+                                id: thread.id, selected: item.id)
+                }
+                .padding(.leading, 56).padding(.trailing, 10)
+                if item.kind == .mentions, item.omittedCount > 0 {
+                    Text("^[\(item.omittedCount) other message](inflect: true) left out")
+                        .font(.caption).foregroundStyle(.secondary).padding(.leading, 56)
+                }
             }
             transcript(item)
             if focused { replyField(item, focused: true) }

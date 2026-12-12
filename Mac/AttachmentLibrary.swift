@@ -10,10 +10,10 @@ struct AttachmentLibrary: View {
     var initialFileID: String? = nil
     var backToChannel: (() -> Void)? = nil
     let jump: (String, String) -> Void
-    let forward: (URL) -> Void
+    let forward: (AttachmentOriginalLease) -> Void
 
     private enum Kind: String, CaseIterable, Identifiable {
-        case all = "All", plots = "Plots", documents = "Slides and documents", images = "Images", other = "Data and code"
+        case all = "All", pictures = "Pictures", documents = "Slides and documents", other = "Data and code"
         var id: Self { self }
     }
     private enum Period: String, CaseIterable, Identifiable {
@@ -67,14 +67,19 @@ struct AttachmentLibrary: View {
         }.sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }
     }
 
+    private var allowThumbnailSourceDownload: Bool {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && kind == .all && sender.isEmpty && conversation.isEmpty && period == .all
+    }
+
+    private func isPicture(_ file: MMFile) -> Bool { file.isImage || store.info(for: file)?.isPlot == true }
+
     private func includes(_ item: AttachmentRecord, kind: Kind) -> Bool {
         switch kind {
         case .all: true
-        case .plots: item.file.isImage || store.info(for: item.file)?.pageCount == 1
-        case .documents: item.file.isPDF && store.info(for: item.file)?.pageCount != 1 ||
+        case .pictures: isPicture(item.file)
+        case .documents: (item.file.isPDF && !isPicture(item.file)) ||
             ["doc", "docx", "ppt", "pptx", "odt", "odp", "key", "pages"].contains(item.file.fileExtension.lowercased())
-        case .images: item.file.isImage
-        case .other: !includes(item, kind: .documents) && !item.file.isImage && !item.file.isPDF
+        case .other: !isPicture(item.file) && !includes(item, kind: .documents)
         }
     }
 
@@ -105,13 +110,19 @@ struct AttachmentLibrary: View {
                 LazyVStack(spacing: 0) {
                     ForEach(entries) { entry in
                         HStack(spacing: 10) {
-                            Thumbnail(file: entry.file, store: store).frame(width: 60, height: 44)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: entry.file.name).fontWeight(.semibold).lineLimit(1)
-                                attribution(entry)
+                            if isPicture(entry.file) {
+                                thumbnail(entry).aspectRatio(store.info(for: entry.file)?.aspect ?? 4.0 / 3.0, contentMode: .fit)
+                                    .frame(maxWidth: 200, maxHeight: 100, alignment: .leading)
+                                Spacer()
+                            } else {
+                                thumbnail(entry).frame(width: 60, height: 44)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: entry.file.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                                    attribution(entry)
+                                }
+                                Spacer()
+                                Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 12).padding(.vertical, 5)
                         .background(selection == entry.id ? Color.accentColor.opacity(0.12) : .clear)
@@ -124,12 +135,19 @@ struct AttachmentLibrary: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: 300), spacing: 12)], alignment: .leading, spacing: 14) {
                     ForEach(entries) { entry in
                         VStack(alignment: .leading, spacing: 0) {
-                            Thumbnail(file: entry.file, store: store).frame(maxWidth: .infinity).frame(height: 114)
-                            Divider()
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: entry.file.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
-                                attribution(entry)
-                            }.padding(8)
+                            if isPicture(entry.file) {
+                                thumbnail(entry)
+                                    .aspectRatio(store.info(for: entry.file)?.aspect ?? 4.0 / 3.0, contentMode: .fit)
+                                    .frame(maxWidth: .infinity, maxHeight: 300)
+                            } else {
+                                thumbnail(entry).frame(maxWidth: .infinity).frame(height: 114)
+                                Divider()
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: entry.file.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
+                                    Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
+                                    attribution(entry)
+                                }.padding(8)
+                            }
                         }
                         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 11))
                         .clipShape(RoundedRectangle(cornerRadius: 11))
@@ -169,19 +187,6 @@ struct AttachmentLibrary: View {
             do { try await Task.sleep(for: .milliseconds(query.isEmpty ? 0 : 220)) } catch { return }
             await fetch(terms, page: 0)
         }
-        .task(id: entriesToClassify) {
-            // Only small, not-yet-classified PDFs are fetched when a page of results arrives.
-            for id in entriesToClassify {
-                guard !Task.isCancelled, let record = store.records[id] else { return }
-                await store.prepare(record.file)
-            }
-        }
-    }
-
-    private var entriesToClassify: [String] {
-        guard kind == .plots || kind == .documents else { return [] }
-        return matches.filter { $0.file.isPDF && $0.file.size <= AttachmentStore.automaticDownloadLimit
-            && store.info(for: $0.file) == nil && store.failures[$0.id] == nil }.map(\.id)
     }
 
     private func fetch(_ submitted: String, page: Int) async {
@@ -239,16 +244,18 @@ struct AttachmentLibrary: View {
         Text([users[entry.userID]?.displayName, channelName(entry.channelID)].compactMap { $0 }.joined(separator: " · "))
             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
     }
+    private func thumbnail(_ entry: AttachmentRecord) -> some View {
+        AttachmentThumbnail(file: entry.file, store: store, allowOriginal: allowThumbnailSourceDownload)
+    }
+
     private func fileSummary(_ entry: AttachmentRecord) -> String {
-        let size = ByteCountFormatter.string(fromByteCount: entry.file.size, countStyle: .file)
-        if let pages = store.info(for: entry.file)?.pageCount { return "\(pages) \(pages == 1 ? "page" : "pages") · \(size)" }
-        return "\(entry.file.fileExtension.uppercased()) · \(size)"
+        entry.file.displaySummary(info: store.info(for: entry.file))
     }
 
     private func detail(_ entry: AttachmentRecord, files: [MMFile]) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Thumbnail(file: entry.file, store: store).frame(maxWidth: .infinity).frame(height: 165)
+                thumbnail(entry).frame(maxWidth: .infinity).frame(height: 165)
                     .clipShape(RoundedRectangle(cornerRadius: 9))
                 Text(verbatim: entry.file.name).font(.headline).textSelection(.enabled)
                 Text(fileSummary(entry)).foregroundStyle(.secondary)
@@ -274,16 +281,16 @@ struct AttachmentLibrary: View {
                 Button("Quick Look") { store.quickLook(entry.file, among: files, in: state) }.buttonStyle(.borderedProminent)
                 Button("Jump to message") { jump(entry.channelID, entry.postID) }
                     .disabled(entry.channelID.isEmpty || entry.postID.isEmpty)
-                if store.info(for: entry.file)?.isPlot == true {
+                if entry.file.isImage || store.info(for: entry.file)?.isPlot == true {
                     Button("Copy as PNG") { store.copyPNG(entry.file) }
-                    Button("Pin Plot") { store.pin(entry.file) }
+                    Button("Pin Image") { store.pin(entry.file) }
                 }
                 Button(entry.file.isPDF ? "Open in Preview" : "Open in Default App") { store.open(entry.file) }
                 Button("Save As…") { store.saveAs(entry.file) }
                 if store.downloading.contains(entry.id) { Button("Cancel Download") { store.cancelDownload(entry.file) } }
                 Button("Forward…") {
                     Task {
-                        do { forward(try await store.url(for: entry.file)) }
+                        do { forward(try await store.acquireOriginal(entry.file)) }
                         catch { store.message = error.localizedDescription }
                     }
                 }
@@ -308,7 +315,7 @@ private struct LibraryInteraction: ViewModifier {
             .onKeyPress(.escape) { deselect(); return .handled }
             .onTapGesture(count: 2) { store.open(entry.file) }
             .onTapGesture {
-                if NSEvent.modifierFlags.contains(.option), store.info(for: entry.file)?.isPlot == true { store.pin(entry.file); return }
+                if NSEvent.modifierFlags.contains(.option), entry.file.isImage || store.info(for: entry.file)?.isPlot == true { store.pin(entry.file); return }
                 if selection == entry.id { deselect(); return }
                 keyboardFocus = true
                 selection = entry.id
@@ -323,7 +330,7 @@ private struct LibraryInteraction: ViewModifier {
                 Button("Quick Look") { store.quickLook(entry.file, among: files, in: state) }
                 Button("Save As…") { store.saveAs(entry.file) }
                 Button("Open in Default App") { store.open(entry.file) }
-                if store.info(for: entry.file)?.isPlot == true { Button("Copy as PNG") { store.copyPNG(entry.file) } }
+                if entry.file.isImage || store.info(for: entry.file)?.isPlot == true { Button("Copy as PNG") { store.copyPNG(entry.file) } }
             }
             .accessibilityLabel(entry.file.name)
     }
@@ -331,24 +338,5 @@ private struct LibraryInteraction: ViewModifier {
         selection = nil
         state?.deselect()
         keyboardFocus = false
-    }
-}
-
-private struct Thumbnail: View {
-    let file: MMFile
-    let store: AttachmentStore
-    var body: some View {
-        ZStack {
-            Rectangle().fill(.background.secondary)
-            if let url = store.localFiles[file.id], let info = store.info(for: file), info.isPlot || (info.pageCount ?? 0) > 0 {
-                AttachmentRaster(url: url, pdf: file.isPDF)
-            } else {
-                VStack(spacing: 4) {
-                    Image(systemName: file.isPDF ? "doc.richtext" : file.isImage ? "photo" : "doc")
-                        .font(.title).foregroundStyle(.secondary)
-                    Text(file.fileExtension.uppercased()).font(.caption2.bold()).foregroundStyle(.secondary)
-                }
-            }
-        }.task(id: file) { await store.prepare(file) }
     }
 }

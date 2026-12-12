@@ -2,6 +2,8 @@
 
 This document is for the agent that implements the redesign. It describes what to build, in what order, and how to tell when each part is done. The mockups in `Design/screens/` are the visual reference; this text is the behavioural reference. Where the two disagree, this text wins.
 
+The current policy for attachment downloads, presentation, retention, and Quick Look is in [Attachment previews and local storage](attachment-policy.md).
+
 ## What you are building
 
 MFlow is a native SwiftUI client for CERN Mattermost (see the top-level `README.md`). Today it signs in, lists channels, shows one conversation as plain text, sends text, and polls every four seconds. The redesign keeps Mattermost's feature set and adds three things the owner cares about most:

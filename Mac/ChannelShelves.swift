@@ -180,7 +180,7 @@ struct NewDirectMessage: View {
     }
 }
 
-struct ForwardFile: Identifiable { let id = UUID(); let url: URL }
+struct ForwardFile: Identifiable { let id = UUID(); let lease: AttachmentOriginalLease }
 
 struct ForwardAttachment: View {
     let store: ChatStore
@@ -315,7 +315,7 @@ struct WorkspaceSecondaryView: View {
             case .files:
                 AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles,
                                   backToChannel: scopedFiles.map { id in { navigate(.channel(id)) } },
-                                  jump: { navigate(.message(channelID: $0, postID: $1)) }, forward: { forwarding = ForwardFile(url: $0) })
+                                  jump: { navigate(.message(channelID: $0, postID: $1)) }, forward: { forwarding = ForwardFile(lease: $0) })
                     .id(scopedFiles)
             case .drafts: DraftsShelf(store: store, open: navigate)
             case .saved: SavedShelf(store: store) { navigate(.message(channelID: $0.channelID, postID: $0.id)) }
@@ -333,7 +333,7 @@ struct WorkspaceSecondaryView: View {
                         store.previewFile(file, channelID: id, in: attachmentWindow)
                     }
             }
-        }.sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.url) }
+        }.sheet(item: $forwarding) { file in ForwardAttachment(store: store, file: file.lease.url) }
     }
     @ViewBuilder private func channelScreen(_ id: String, post: String?) -> some View {
         if let channel = store.channels.first(where: { $0.id == id }) {

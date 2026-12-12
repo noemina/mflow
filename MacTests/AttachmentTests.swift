@@ -73,6 +73,28 @@ final class AttachmentTests: XCTestCase {
         }
     }
 
+    func testA4DocumentAndFigureClassificationUsesPhysicalSize() async throws {
+        let dir = try tempDirectory()
+        let formats: [(width: CGFloat, height: CGFloat, picture: Bool)] = [
+            (595, 842, false), (842, 595, false), (297.5, 421, true)
+        ]
+        for (index, format) in formats.enumerated() {
+            let url = dir.appending(path: "format-\(index).pdf")
+            var box = CGRect(x: 0, y: 0, width: format.width, height: format.height)
+            let context = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &box, nil))
+            context.beginPDFPage(nil)
+            context.fill(box)
+            context.endPDFPage()
+            context.closePDF()
+            let info = await AttachmentRenderer.shared.inspect(url, pdf: true)
+            XCTAssertEqual(info.isPlot, format.picture)
+            let bytes = await AttachmentRenderer.shared.thumbnail(url, pdf: true)
+            let bitmap = try XCTUnwrap(bytes.flatMap { NSBitmapImageRep(data: $0) })
+            XCTAssertEqual(max(bitmap.pixelsWide, bitmap.pixelsHigh), 1024)
+            XCTAssertEqual(CGFloat(bitmap.pixelsWide) / CGFloat(bitmap.pixelsHigh), format.width / format.height, accuracy: 0.005)
+        }
+    }
+
     func testMultiPageStripLocalTextAndDamagedFallback() async throws {
         let dir = try tempDirectory()
         let url = dir.appending(path: "slides.pdf")
@@ -105,7 +127,7 @@ final class AttachmentTests: XCTestCase {
         let file = MMFile(id: "plot1", name: "A plot.pdf", size: 1000, mimeType: "application/pdf", fileExtension: "pdf")
         store.configure(client: nil, accountID: "user1")
         try await store.importLocal(source, as: file)
-        let path = try await store.url(for: file)
+        let path = try await store.acquireOriginal(file).url
         XCTAssertEqual(path.suffixComponents(3), ["user1", "plot1", "A plot.pdf"])
         let export = dir.appending(path: "Exported plot.pdf")
         try await store.export(file, to: export)
@@ -125,7 +147,7 @@ final class AttachmentTests: XCTestCase {
         store.configure(client: nil, accountID: "user1")
         XCTAssertEqual(store.staged(for: "channel").first?.id, staged.id)
         XCTAssertEqual(store.info(for: file)?.pageCount, 1)
-        store.purgeCachedAttachments()
+        await store.purgeCachedAttachments()
         XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
         store.configure(client: nil, accountID: "user1")
         XCTAssertNil(store.info(for: file))
@@ -168,8 +190,8 @@ final class AttachmentTests: XCTestCase {
         let dir = try tempDirectory()
         let store = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
         store.configure(client: client, accountID: "user")
-        let large = MMFile(id: "large", name: "large.pdf", size: AttachmentStore.automaticDownloadLimit + 1,
-                           mimeType: "application/pdf", fileExtension: "pdf")
+        let large = MMFile(id: "large", name: "large.zip", size: 24 * 1024 * 1024,
+                           mimeType: "application/zip", fileExtension: "zip")
         await store.prepare(large)
         XCTAssertTrue(store.downloading.isEmpty)
         let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
@@ -177,9 +199,13 @@ final class AttachmentTests: XCTestCase {
         window.contentView = responder
         store.quickLook(large, among: [large], in: responder.state)
         responder.present(try XCTUnwrap(responder.state.previewRequest))
-        let download = Task { try await store.url(for: large) }
+        let download = Task { try await store.acquireOriginal(large) }
         while !store.downloading.contains(large.id) { await Task.yield() }
+        XCTAssertEqual(responder.state.pendingPreviewID, large.id)
         XCTAssertFalse(responder.acceptsPreviewPanelControl(QLPreviewPanel.shared()))
+        store.quickLook(large, among: [large], in: responder.state)
+        responder.present(try XCTUnwrap(responder.state.previewRequest))
+        XCTAssertNil(responder.state.pendingPreviewID, "A second request cancels a pending preview")
         responder.dismiss()
         store.cancelDownload(large)
         do { _ = try await download.value; XCTFail("Expected cancellation") }
@@ -331,13 +357,18 @@ final class AttachmentTests: XCTestCase {
     func testNativeQuickLookPanelOrdersOriginalURLsAndNavigates() async throws {
         let dir = try tempDirectory()
         let store = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
-        store.configure(client: nil, accountID: "user")
-        let files = ["first", "second", "third"].map { MMFile(id: $0, name: $0 + ".pdf", size: 1000, mimeType: "application/pdf", fileExtension: "pdf") }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [WaitingFileProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://attachments.invalid")!, token: "fixture", configuration: config)
+        store.configure(client: client, accountID: "user")
+        var files = ["first", "second", "third"].map { MMFile(id: $0, name: $0 + ".pdf", size: 1000, mimeType: "application/pdf", fileExtension: "pdf") }
         for file in files {
             let src = dir.appending(component: file.name)
             try Self.pdf(at: src)
             try await store.importLocal(src, as: file)
         }
+        let uncached = MMFile(id: "remote", name: "remote.pdf", size: 5000, mimeType: "application/pdf", fileExtension: "pdf")
+        files.append(uncached)
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 280, height: 150), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let responder = AttachmentPanelResponder(store: store)
@@ -363,7 +394,10 @@ final class AttachmentTests: XCTestCase {
             let sourceIsKey = try await waitFor { NSApp.keyWindow === window }
             guard sourceIsKey else { return XCTFail("The test host could not focus the source window") }
         }
-        responder.present(AttachmentStore.PreviewRequest(file: files[1], files: files, window: window))
+        store.quickLook(files[1], among: files, in: responder.state)
+        responder.present(try XCTUnwrap(responder.state.previewRequest))
+        let ready = try await waitFor { responder.acceptsPreviewPanelControl(panel) }
+        XCTAssertTrue(ready)
         if foreground {
             let acquired = try await waitFor { panel.currentController as? AttachmentPanelResponder === responder }
             XCTAssertTrue(acquired, "Quick Look did not acquire the focused window’s responder")
@@ -379,7 +413,7 @@ final class AttachmentTests: XCTestCase {
         XCTAssertTrue(panel.isVisible)
         XCTAssertTrue(panel.dataSource === responder)
         XCTAssertTrue(panel.delegate === responder)
-        XCTAssertEqual(responder.numberOfPreviewItems(in: panel), 3)
+        XCTAssertEqual(responder.numberOfPreviewItems(in: panel), 4)
         XCTAssertEqual(panel.currentPreviewItemIndex, 1)
         let anchor = AttachmentSourceView(frame: NSRect(x: 16, y: 24, width: 100, height: 80))
         anchor.fileID = files[1].id
@@ -393,10 +427,23 @@ final class AttachmentTests: XCTestCase {
         let right = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                    windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 124))
         XCTAssertTrue(responder.previewPanel(panel, handle: right))
+        let moved = try await waitFor { panel.currentPreviewItemIndex == 2 }
+        XCTAssertTrue(moved)
+        XCTAssertEqual(panel.currentPreviewItem?.previewItemURL?.lastPathComponent, "third.pdf")
+
+        XCTAssertTrue(responder.previewPanel(panel, handle: right))
+        let pending = try await waitFor { store.downloading.contains(uncached.id) }
+        XCTAssertTrue(pending)
+        XCTAssertEqual(responder.state.pendingPreviewID, uncached.id)
         XCTAssertEqual(panel.currentPreviewItemIndex, 2)
         XCTAssertEqual(panel.currentPreviewItem?.previewItemURL?.lastPathComponent, "third.pdf")
         let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                     windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53))
+        XCTAssertTrue(responder.previewPanel(panel, handle: escape))
+        XCTAssertNil(responder.state.pendingPreviewID)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.currentPreviewItemIndex, 2)
+        store.cancelDownload(uncached)
         XCTAssertTrue(responder.previewPanel(panel, handle: escape))
         if !locked {
             let dismissed = try await waitFor { !panel.isVisible }

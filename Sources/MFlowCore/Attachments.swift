@@ -48,10 +48,20 @@ extension MattermostClient {
     }
 
     /// Transfer straight to disk. The caller owns the destination directory.
-    public func downloadFile(_ id: String, to destination: URL) async throws {
-        var request = try authenticatedRequest(["files", id])
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        let (temp, response) = try await session.download(for: request)
+    public func downloadFile(_ id: String, to destination: URL,
+                             onTaskCreated: (@Sendable (URLSessionTask) -> Void)? = nil) async throws {
+        try await download(["files", id], to: destination, accept: "*/*", onTaskCreated: onTaskCreated)
+    }
+
+    public func downloadThumbnail(_ id: String, to destination: URL) async throws {
+        try await download(["files", id, "thumbnail"], to: destination, accept: "image/*", onTaskCreated: nil)
+    }
+
+    private func download(_ path: [String], to destination: URL, accept: String,
+                          onTaskCreated: (@Sendable (URLSessionTask) -> Void)?) async throws {
+        var request = try authenticatedRequest(path)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        let (temp, response) = try await session.download(for: request, delegate: RefuseRedirects(onTaskCreated: onTaskCreated))
         defer { try? FileManager.default.removeItem(at: temp) }
         try validate(response)
         try Task.checkCancellation()

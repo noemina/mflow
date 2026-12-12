@@ -34,6 +34,7 @@ final class AttachmentWindowState {
     var hoveredFiles: [MMFile] = []
     @ObservationIgnored private(set) var selectionAtMouseDown: String?
     private(set) var spaceOwner: UUID?
+    var pendingPreviewID: String?
     var previewRequest: AttachmentStore.PreviewRequest?
 
     func select(_ file: MMFile, among files: [MMFile], owner: UUID? = nil) {
@@ -61,6 +62,7 @@ final class AttachmentWindowState {
     }
     func resetFocus() {
         selectedID = nil; hoveredID = nil; selectedFiles = []; hoveredFiles = []
+        pendingPreviewID = nil
         previewRequest = nil
     }
 
@@ -68,16 +70,48 @@ final class AttachmentWindowState {
 
 @MainActor @Observable
 final class AttachmentStore {
-    static let automaticDownloadLimit: Int64 = 20 * 1024 * 1024
+    private struct PreviewKey: Hashable {
+        let id: String
+        let allowOriginal: Bool
+    }
+    private final class PreviewJob {
+        let task: Task<Void, Never>
+        var users = Set<UUID>()
+        init(_ task: Task<Void, Never>) { self.task = task }
+    }
+    private final class Download {
+        let priority: AttachmentTransferPriority
+        let task: Task<AttachmentTransferFile, Error>
+        var users = Set<UUID>()
+
+        init(client: MattermostClient, file: MMFile, cache: AttachmentCache, explicit: Bool) {
+            let priority = AttachmentTransferPriority(explicit: explicit)
+            self.priority = priority
+            task = Task.detached(priority: explicit ? .userInitiated : .utility) {
+                let source = try await cache.transferFile()
+                try await client.downloadFile(file.id, to: source.url, onTaskCreated: priority.attach)
+                return source
+            }
+        }
+    }
     private(set) var records: [String: AttachmentRecord] = [:]
     private(set) var details: [String: AttachmentInfo] = [:]
+    private(set) var thumbnailURLs: [String: URL] = [:]
     private(set) var localFiles: [String: URL] = [:]
     private(set) var failures: [String: String] = [:]
     private(set) var downloading: Set<String> = []
     var message: String?
     @ObservationIgnored private let windows = NSMapTable<NSWindow, AttachmentWindowState>.weakToWeakObjects()
     private var staging: [String: [StagedAttachment]] = [:]
-    @ObservationIgnored private var jobs: [String: Task<URL, Error>] = [:]
+    @ObservationIgnored private var jobs: [String: Download] = [:]
+    @ObservationIgnored private var previews: [PreviewKey: PreviewJob] = [:]
+    @ObservationIgnored private var indexing = Set<String>()
+    @ObservationIgnored private var unavailableThumbnails = Set<String>()
+    @ObservationIgnored private var unrenderable = Set<String>()
+    @ObservationIgnored private var cache: AttachmentCache?
+    @ObservationIgnored private var maintenance: Task<Void, Never>?
+    @ObservationIgnored private let previewQueue = AttachmentPreviewQueue()
+    @ObservationIgnored private var externalFiles: [URL: (AttachmentOriginalLease, NSKeyValueObservation)] = [:]
     @ObservationIgnored private var metadataJobs: Set<String> = []
     @ObservationIgnored private var removedPosts: Set<String> = []
     @ObservationIgnored private var revokedFiles: Set<String> = []
@@ -110,7 +144,12 @@ final class AttachmentStore {
     func configure(client: MattermostClient?, accountID: String?) {
         self.client = client
         guard self.accountID != accountID else { return }
-        for job in jobs.values { job.cancel() }
+        for job in jobs.values { job.task.cancel() }
+        for job in previews.values { job.task.cancel() }
+        previews = [:]; indexing = []; unavailableThumbnails = []; unrenderable = []
+        thumbnailURLs = [:]; externalFiles = [:]
+        if let old = cache { scheduleMaintenance { await old.invalidate() } }
+        cache = nil
         jobs = [:]; downloading = []; metadataJobs = []
         removedPosts = []; revokedFiles = []; permittedChannels = nil
         generation = UUID()
@@ -132,22 +171,44 @@ final class AttachmentStore {
             do { try disk.withDatabase(accountID) { try $0.removeAbandonedStaging(in: stagingDirectory) } }
             catch { message = "Could not clean up old uploads. \(error.localizedDescription)" }
         }
-        for record in records.values {
-            if let path = try? cachedURL(record.file), FileManager.default.fileExists(atPath: path.path) { localFiles[record.id] = path }
+        let session = generation
+        let cache = AttachmentCache(root: cacheRoot, accountID: accountID, onEviction: { [weak self] kind, id, url in
+            Task { @MainActor in
+                guard let self, self.generation == session else { return }
+                switch kind {
+                case .original: if self.localFiles[id] == url { self.localFiles[id] = nil }
+                case .thumbnail: if self.thumbnailURLs[id] == url { self.thumbnailURLs[id] = nil }
+                }
+            }
+        })
+        self.cache = cache
+        scheduleMaintenance { try await cache.sweep() }
+    }
+
+    // Serialize destructive cache operations with the next session, even on a rapid sign-out/sign-in.
+    @discardableResult private func scheduleMaintenance(_ work: @escaping @Sendable () async throws -> Void) -> Task<Void, Never> {
+        let previous = maintenance
+        let task = Task {
+            await previous?.value
+            do { try await work() }
+            catch { message = "Could not maintain the attachment cache. \(error.localizedDescription)" }
         }
+        maintenance = task
+        return task
     }
 
-    func purgeCurrentAccount() {
-        purge(keepingStagedFiles: false)
+    func purgeCurrentAccount() async {
+        await purge(keepingStagedFiles: false)
     }
 
-    func purgeCachedAttachments() {
-        purge(keepingStagedFiles: true)
+    func purgeCachedAttachments() async {
+        await purge(keepingStagedFiles: true)
     }
 
-    private func purge(keepingStagedFiles: Bool) {
+    private func purge(keepingStagedFiles: Bool) async {
         guard let accountID, Self.safeID(accountID), let support else { return }
-        let files = cacheRoot.appending(component: accountID, directoryHint: .isDirectory)
+        let oldCache = cache
+        cache = nil
         configure(client: nil, accountID: nil)
         do {
             try disk.withDatabase(accountID) { db in
@@ -160,11 +221,11 @@ final class AttachmentStore {
                 }
             }
         } catch { message = "Could not clear the local file index. \(error.localizedDescription)" }
-        let directories = keepingStagedFiles ? [files] : [files, support]
-        for directory in directories where FileManager.default.fileExists(atPath: directory.path) {
-            do { try FileManager.default.removeItem(at: directory) }
-            catch { message = "Could not clear local attachments. \(error.localizedDescription)" }
+        if !keepingStagedFiles, FileManager.default.fileExists(atPath: support.path) {
+            do { try FileManager.default.removeItem(at: support) }
+            catch { message = "Could not clear staged attachments. \(error.localizedDescription)" }
         }
+        if let oldCache { await scheduleMaintenance { try await oldCache.purge() }.value }
     }
 
     func prune(keepingChannels ids: Set<String>) {
@@ -186,9 +247,12 @@ final class AttachmentStore {
         let ids = Set(removed.map(\.id))
         revokedFiles.formUnion(ids)
         for item in removed {
-            jobs[item.id]?.cancel()
+            jobs[item.id]?.task.cancel()
+            for (key, job) in previews where key.id == item.id { job.task.cancel() }
+            thumbnailURLs[item.id] = nil
+            unavailableThumbnails.remove(item.id); unrenderable.remove(item.id)
             metadataJobs.remove(item.id)
-            if let url = try? cachedURL(item.file) { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            if let cache { scheduleMaintenance { try await cache.remove(fileID: item.id) } }
             records[item.id] = nil; details[item.id] = nil; localFiles[item.id] = nil; failures[item.id] = nil
         }
         let spotlightIDs = removed.map { "mflow://file/" + $0.channelID + "/" + $0.postID + "/" + $0.id }
@@ -286,78 +350,231 @@ final class AttachmentStore {
 
     func info(for file: MMFile) -> AttachmentInfo? { details[file.id] }
 
-    private func cachedURL(_ file: MMFile) throws -> URL {
-        guard let accountID, Self.safeID(accountID), Self.safeID(file.id) else { throw MattermostError.invalidIdentifier }
-        let name = (file.name as NSString).lastPathComponent
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
-            throw CocoaError(.fileReadInvalidFileName)
-        }
-        return cacheRoot.appending(component: accountID).appending(component: file.id).appending(component: name)
+    private func check(_ cache: AttachmentCache, file: MMFile) throws {
+        try Task.checkCancellation()
+        guard self.cache === cache else { throw CancellationError() }
+        guard !revokedFiles.contains(file.id) else { throw CocoaError(.fileReadNoPermission) }
     }
 
-    func url(for file: MMFile) async throws -> URL {
-        guard !revokedFiles.contains(file.id) else { throw CocoaError(.fileReadNoPermission) }
-        let path = try cachedURL(file)
-        if let job = jobs[file.id] { return try await job.value }
-        if details[file.id] != nil, let local = localFiles[file.id], FileManager.default.fileExists(atPath: local.path) { return local }
-        let current = generation
-        let job = Task<URL, Error> {
-            let fm = FileManager.default
-            if !fm.fileExists(atPath: path.path) {
-                guard let client else { throw URLError(.notConnectedToInternet) }
-                try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try await client.downloadFile(file.id, to: path)
-            }
-            try Task.checkCancellation()
-            guard current == generation else { throw CancellationError() }
-            localFiles[file.id] = path
-            if details[file.id] == nil || (file.isPDF && details[file.id]?.pageCount == nil) {
-                await inspect(path, file: file, generation: current)
-            }
-            return path
+    private func lease(_ entry: AttachmentCache.Lease, in cache: AttachmentCache) -> AttachmentOriginalLease {
+        AttachmentOriginalLease(url: entry.url) { Task { await cache.release(entry) } }
+    }
+
+    private func cached(_ kind: AttachmentCache.Kind, file: MMFile, cache: AttachmentCache) async throws -> AttachmentOriginalLease? {
+        try check(cache, file: file)
+        guard let entry = try await cache.acquire(kind, file: file) else { return nil }
+        let result = lease(entry, in: cache)
+        try check(cache, file: file)
+        switch kind {
+        case .original: localFiles[file.id] = entry.url
+        case .thumbnail: thumbnailURLs[file.id] = entry.url
         }
-        jobs[file.id] = job; downloading.insert(file.id); failures[file.id] = nil
-        defer { if current == generation { jobs[file.id] = nil; downloading.remove(file.id) } }
-        do { return try await job.value } catch {
-            if current == generation { failures[file.id] = job.isCancelled ? "Download cancelled" : error.localizedDescription }
+        return result
+    }
+
+    private func install(_ kind: AttachmentCache.Kind, file: MMFile, source: URL,
+                         cache: AttachmentCache) async throws -> AttachmentOriginalLease {
+        try check(cache, file: file)
+        let entry = try await cache.store(kind, file: file, copying: source)
+        let result = lease(entry, in: cache)
+        try check(cache, file: file)
+        switch kind {
+        case .original: localFiles[file.id] = entry.url
+        case .thumbnail: thumbnailURLs[file.id] = entry.url
+        }
+        return result
+    }
+
+    /// A shared temporary original stays alive through rasterization or promotion to the original cache.
+    private func download(_ file: MMFile, cache: AttachmentCache, explicit: Bool) async throws -> AttachmentOriginalLease {
+        try check(cache, file: file)
+        guard let client else { throw URLError(.notConnectedToInternet) }
+        let job: Download
+        if let running = jobs[file.id] {
+            job = running
+            if explicit { job.priority.promote() }
+        } else {
+            job = Download(client: client, file: file, cache: cache, explicit: explicit)
+            jobs[file.id] = job
+            downloading.insert(file.id)
+            failures[file.id] = nil
+        }
+        let token = UUID()
+        job.users.insert(token)
+        let release: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in self?.finishDownload(file.id, token: token) }
+        }
+        do {
+            let source = try await withTaskCancellationHandler { try await job.task.value } onCancel: { release() }
+            try check(cache, file: file)
+            return AttachmentOriginalLease(url: source.url) {
+                withExtendedLifetime(source) { release() }
+            }
+        } catch {
+            finishDownload(file.id, token: token)
             throw error
         }
     }
 
-    private func inspect(_ url: URL, file: MMFile, generation current: UUID) async {
-        let info = await AttachmentRenderer.shared.inspect(url, pdf: file.isPDF)
-        guard current == generation, !revokedFiles.contains(file.id) else { return }
+    private func finishDownload(_ id: String, token: UUID) {
+        guard let job = jobs[id], job.users.remove(token) != nil, job.users.isEmpty else { return }
+        job.task.cancel()
+        jobs[id] = nil
+        downloading.remove(id)
+    }
+
+    func acquireOriginal(_ file: MMFile) async throws -> AttachmentOriginalLease {
+        guard let cache else { throw URLError(.userAuthenticationRequired) }
+        await maintenance?.value
+        do {
+            let original: AttachmentOriginalLease
+            if let hit = try await cached(.original, file: file, cache: cache) {
+                original = hit
+            } else {
+                let source = try await download(file, cache: cache, explicit: true)
+                defer { source.release() }
+                original = try await install(.original, file: file, source: source.url, cache: cache)
+            }
+            failures[file.id] = nil
+            if (file.isPDF || file.isImage), indexing.insert(file.id).inserted {
+                // Hold an independent lease for indexing. The user's open can proceed immediately.
+                Task(priority: .utility) {
+                    defer { if self.cache === cache { indexing.remove(file.id) } }
+                    guard let retained = try? await cached(.original, file: file, cache: cache) else { return }
+                    defer { retained.release() }
+                    try? await inspectOriginal(retained.url, file: file, cache: cache, indexText: true)
+                }
+            }
+            return original
+        } catch {
+            if self.cache === cache, !Task.isCancelled, !revokedFiles.contains(file.id),
+               !(error is CancellationError), (error as? URLError)?.code != .cancelled {
+                failures[file.id] = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    private func saveInfo(_ info: AttachmentInfo, for file: MMFile) {
+        guard details[file.id] != info else { return }
         details[file.id] = info
         updateIndex { try $0.storeAttachmentDetails(info, for: file.id) }
-        if file.isPDF && info.pageCount != nil {
-            Task {
-                let pages = await AttachmentRenderer.extractText(url)
-                guard current == generation, !revokedFiles.contains(file.id) else { return }
-                guard var detailsWithText = details[file.id] else { return }
-                detailsWithText.textPages = pages
-                details[file.id] = detailsWithText
-                updateIndex { [detailsWithText] in try $0.storeAttachmentDetails(detailsWithText, for: file.id) }
-                if let accountID, let record = records[file.id] {
-                    WorkspaceIntegration.shared.indexAttachment(id: file.id, name: file.name, text: pages.joined(separator: "\n"),
-                                                                 channel: record.channelID, post: record.postID, account: accountID)
-                }
+    }
+
+    private func inspectOriginal(_ source: URL, file: MMFile, cache: AttachmentCache, indexText: Bool) async throws {
+        let renderer = AttachmentRenderer.shared
+        let info: AttachmentInfo
+        if let previous = details[file.id], previous.isImage || previous.pageCount != nil || previous.isLocked {
+            info = previous
+        } else {
+            info = await renderer.inspect(source, pdf: file.isPDF)
+        }
+        if try await cached(.thumbnail, file: file, cache: cache) == nil {
+            if let bytes = await renderer.thumbnail(source, pdf: file.isPDF) {
+                let temp = try await cache.transferFile()
+                try await Task.detached(priority: .utility) { try bytes.write(to: temp.url) }.value
+                _ = try await install(.thumbnail, file: file, source: temp.url, cache: cache)
+            } else {
+                try check(cache, file: file)
+                unrenderable.insert(file.id)
+            }
+        }
+        try check(cache, file: file)
+        // Publishing the classification can replace the visible card. Its successor must find the thumbnail on disk.
+        if details[file.id]?.textPages.isEmpty != false { saveInfo(info, for: file) }
+        if indexText, file.isPDF, let count = details[file.id]?.pageCount, details[file.id]?.textPages.count != count {
+            let pages = await AttachmentRenderer.extractText(source)
+            try check(cache, file: file)
+            guard var info = details[file.id] else { return }
+            info.textPages = pages
+            saveInfo(info, for: file)
+            if let accountID, let record = records[file.id] {
+                WorkspaceIntegration.shared.indexAttachment(id: file.id, name: file.name, text: pages.joined(separator: "\n"),
+                                                           channel: record.channelID, post: record.postID, account: accountID)
             }
         }
     }
 
     func importLocal(_ localURL: URL, as file: MMFile) async throws {
-        let current = generation
-        let dest = try cachedURL(file)
-        try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: dest.path) { try FileManager.default.copyItem(at: localURL, to: dest) }
-        localFiles[file.id] = dest
-        await inspect(dest, file: file, generation: current)
+        guard let cache else { throw URLError(.userAuthenticationRequired) }
+        await maintenance?.value
+        let original = try await install(.original, file: file, source: localURL, cache: cache)
+        defer { original.release() }
+        if file.isImage || file.isPDF { try await inspectOriginal(original.url, file: file, cache: cache, indexText: true) }
     }
 
-    func prepare(_ file: MMFile) async {
-        guard failures[file.id] == nil,
-              localFiles[file.id] != nil || ((file.isPDF || file.isImage) && file.size <= Self.automaticDownloadLimit) else { return }
-        _ = try? await url(for: file)
+    func prepare(_ file: MMFile, allowOriginal: Bool = true) async {
+        guard (file.isPDF || file.isImage), let cache, !Task.isCancelled else { return }
+        let key = PreviewKey(id: file.id, allowOriginal: allowOriginal)
+        let job: PreviewJob
+        if let running = previews[key] {
+            job = running
+        } else {
+            job = PreviewJob(Task(priority: .utility) {
+                await maintenance?.value
+                do {
+                    try await previewQueue.enter()
+                    defer { previewQueue.leave() }
+                    try await prepareThumbnail(file, allowOriginal: allowOriginal, cache: cache)
+                } catch {
+                    // An unavailable derivative still leaves the file's explicit open action available.
+                }
+            })
+            previews[key] = job
+        }
+        let token = UUID()
+        job.users.insert(token)
+        await withTaskCancellationHandler { await job.task.value } onCancel: {
+            Task { @MainActor in self.finishPreview(key, token: token) }
+        }
+        finishPreview(key, token: token)
+    }
+
+    func acquireVisibleThumbnail(_ file: MMFile, allowOriginal: Bool) async -> AttachmentOriginalLease? {
+        guard let cache else { return nil }
+        await prepare(file, allowOriginal: allowOriginal)
+        return try? await cached(.thumbnail, file: file, cache: cache)
+    }
+
+    private func finishPreview(_ key: PreviewKey, token: UUID) {
+        guard let job = previews[key], job.users.remove(token) != nil, job.users.isEmpty else { return }
+        previews[key] = nil
+        job.task.cancel()
+    }
+
+    private func prepareThumbnail(_ file: MMFile, allowOriginal: Bool, cache: AttachmentCache) async throws {
+        let thumbnail = try await cached(.thumbnail, file: file, cache: cache)
+        defer { thumbnail?.release() }
+        let needsPageInfo = file.isPDF && allowOriginal && details[file.id] == nil
+        if (thumbnail != nil && !needsPageInfo) || unrenderable.contains(file.id) { return }
+        if let original = try await cached(.original, file: file, cache: cache) {
+            defer { original.release() }
+            try await inspectOriginal(original.url, file: file, cache: cache, indexText: false)
+            return
+        }
+        if thumbnail == nil, !unavailableThumbnails.contains(file.id), let client {
+            let temp = try await cache.transferFile()
+            do {
+                try await client.downloadThumbnail(file.id, to: temp.url)
+                let info = await AttachmentRenderer.shared.inspect(temp.url, pdf: false)
+                try check(cache, file: file)
+                if info.isImage {
+                    if file.isImage { saveInfo(info, for: file) }
+                    _ = try await install(.thumbnail, file: file, source: temp.url, cache: cache)
+                    if !needsPageInfo { return }
+                } else {
+                    unavailableThumbnails.insert(file.id)
+                }
+            } catch let MattermostError.http(status, _) where [400, 404, 501].contains(status) {
+                try check(cache, file: file)
+                unavailableThumbnails.insert(file.id)
+            }
+        }
+        if allowOriginal {
+            let source = try await download(file, cache: cache, explicit: false)
+            defer { source.release() }
+            try await inspectOriginal(source.url, file: file, cache: cache, indexText: false)
+        }
     }
 
     private var windowStates: [AttachmentWindowState] {
@@ -379,7 +596,7 @@ final class AttachmentStore {
         state.previewRequest = PreviewRequest(file: file, files: items, window: window)
     }
 
-    func cancelDownload(_ file: MMFile) { jobs[file.id]?.cancel() }
+    func cancelDownload(_ file: MMFile) { jobs[file.id]?.task.cancel() }
 
     func saveAs(_ file: MMFile) {
         let panel = NSSavePanel()
@@ -396,7 +613,9 @@ final class AttachmentStore {
     }
 
     func export(_ file: MMFile, to destination: URL) async throws {
-        let origin = try await url(for: file)
+        let original = try await acquireOriginal(file)
+        defer { original.release() }
+        let origin = original.url
         let scope = destination.startAccessingSecurityScopedResource()
         defer { if scope { destination.stopAccessingSecurityScopedResource() } }
         try await Task.detached(priority: .userInitiated) {
@@ -415,20 +634,35 @@ final class AttachmentStore {
     func open(_ file: MMFile) {
         Task {
             do {
-                let fileURL = try await url(for: file)
-                if !NSWorkspace.shared.open(fileURL) { throw CocoaError(.fileReadUnknown) }
+                let original = try await acquireOriginal(file)
+                let app = try await NSWorkspace.shared.open(original.url, configuration: NSWorkspace.OpenConfiguration())
+                // The external application can lazily read the file until it exits.
+                keepExternalFile(original, for: app)
             } catch { message = "Could not open \(file.name). \(error.localizedDescription)" }
         }
     }
 
+    private func keepExternalFile(_ file: AttachmentOriginalLease, for app: NSRunningApplication) {
+        let observation = app.observe(\.isTerminated, options: [.initial, .new]) { [weak self, weak file] app, _ in
+            guard app.isTerminated else { return }
+            Task { @MainActor in
+                guard let file, self?.externalFiles[file.url]?.0 === file else { return }
+                self?.externalFiles[file.url] = nil
+            }
+        }
+        externalFiles[file.url] = (file, observation)
+    }
+
     func notificationImage(for file: MMFile) async -> URL? {
-        guard file.isPDF || file.isImage, file.size <= Self.automaticDownloadLimit || localFiles[file.id] != nil else { return nil }
+        guard let cache, file.isImage || (file.isPDF && info(for: file)?.isPlot == true) else { return nil }
         do {
-            let source = try await url(for: file)
-            guard info(for: file)?.isPlot == true,
-                  let data = await AttachmentRenderer.shared.png(source, pdf: file.isPDF, pixelWidth: 640) else { return nil }
+            await maintenance?.value
+            guard let thumbnail = try await cached(.thumbnail, file: file, cache: cache) else { return nil }
+            defer { thumbnail.release() }
+            guard let data = await AttachmentRenderer.shared.png(thumbnail.url, pdf: false, pixelWidth: 640) else { return nil }
+            try check(cache, file: file)
             let output = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString + ".png")
-            try data.write(to: output, options: .atomic)
+            try await Task.detached(priority: .utility) { try data.write(to: output, options: .atomic) }.value
             return output
         } catch { return nil }
     }
@@ -436,7 +670,9 @@ final class AttachmentStore {
     func copyPNG(_ file: MMFile) {
         Task {
             do {
-                let fileURL = try await url(for: file)
+                let original = try await acquireOriginal(file)
+                defer { original.release() }
+                let fileURL = original.url
                 guard let data = await AttachmentRenderer.shared.png(fileURL, pdf: file.isPDF) else { throw CocoaError(.fileReadCorruptFile) }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setData(data, forType: .png)
@@ -448,7 +684,9 @@ final class AttachmentStore {
         let current = generation
         Task { [self] in
             do {
-                let fileURL = try await url(for: file)
+                let original = try await acquireOriginal(file)
+                defer { original.release() }
+                let fileURL = original.url
                 guard let cg = await AttachmentRenderer.shared.image(fileURL, pdf: file.isPDF, pixelWidth: 1800),
                       current == generation, !revokedFiles.contains(file.id) else { return }
                 let size = NSSize(width: 430, height: min(600, max(130, 430 / Double(cg.width) * Double(cg.height))) + 36)
