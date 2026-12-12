@@ -109,3 +109,76 @@ struct TimelinePostContent<Content: View>: View {
         .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed"))
     }
 }
+
+/// One screen's derived data. Swift arrays compare shared storage cheaply and still
+/// detect edits to a post even when its ID and the number of messages stay the same.
+final class ChannelTimelineCache {
+    private var source: [MMPost] = []
+    private var roots: [MMPost] = []
+    private var activity: (id: UUID, rows: UnreadActivityRows)?
+    private var counts: [String: Int]?
+    private var summaries: [String: ThreadSummary] = [:]
+    private struct RowKey: Equatable {
+        let unread: String?
+        let expanded: Set<String>
+        let target: String?
+        let calendar: Calendar
+    }
+    private var rowKey: RowKey?
+    private var rows: [ChannelTimelineRow] = []
+
+    func roots(in posts: [MMPost]) -> [MMPost] {
+        if source != posts {
+            source = posts
+            roots = ThreadSummary.roots(in: posts)
+            activity = nil
+            counts = nil
+            rowKey = nil
+        }
+        return roots
+    }
+
+    func unreadRows(request: ChannelUnreadRequest, posts: [MMPost]) -> UnreadActivityRows {
+        _ = roots(in: posts)
+        if let activity, activity.id == request.id { return activity.rows }
+        let rows = UnreadActivityRows(request: request, posts: posts)
+        activity = (request.id, rows)
+        return rows
+    }
+
+    func threads(in posts: [MMPost], unread: [String: Int]) -> [String: ThreadSummary] {
+        _ = roots(in: posts)
+        if counts != unread {
+            counts = unread
+            summaries = ThreadSummary.summaries(in: posts) { unread[$0] ?? 0 }
+        }
+        return summaries
+    }
+
+    func rows(in posts: [MMPost], firstUnreadID: String?, expandedIDs: Set<String>, revealing target: String?) -> [ChannelTimelineRow] {
+        let roots = roots(in: posts)
+        let key = RowKey(unread: firstUnreadID, expanded: expandedIDs, target: target, calendar: .current)
+        if rowKey != key {
+            rowKey = key
+            rows = ChannelTimelineRow.rows(in: roots, firstUnreadID: firstUnreadID, expandedIDs: expandedIDs,
+                                           revealing: target, calendar: key.calendar)
+        }
+        return rows
+    }
+}
+
+extension ChannelTimelineRow {
+    /// Keep the opening anchor reachable, including a followed thread with an old root.
+    static func openingRows(_ rows: [Self], unread: String?, threads: [String: Int],
+                            keeping first: String? = nil) -> ArraySlice<Self> {
+        let start = max(0, rows.count - 40)
+        // Position older unread anchors in the full transcript. Prepending rows while
+        // SwiftUI aligns the divider would change the measured offset beneath it.
+        if rows.prefix(start + 1).contains(where: { $0.id == unread || (threads[$0.id] ?? 0) > 0 }) {
+            return rows[...]
+        }
+        // Live arrivals must not evict rows the user is reading.
+        let retained = rows[..<start].firstIndex { $0.id == first }
+        return rows[(retained ?? start)...]
+    }
+}

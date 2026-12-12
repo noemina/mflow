@@ -581,8 +581,16 @@ struct InboxView: View {
         }.buttonStyle(.borderless).padding(8).background(.orange.opacity(0.09))
     }
     private func undoRead() {
+        // A quick Undo can restore the row before the dismissal animation finishes.
+        // Route keys to it as soon as it reappears, even during the ensuing refresh.
+        guard let restoring = inbox.lastReadItem else { return }
+        let previous = selection.focusedID
+        selection.focusedID = restoring.id
         Task {
-            guard let restored = await inbox.undoLastRead() else { return }
+            guard let restored = await inbox.undoLastRead() else {
+                if selection.focusedID == restoring.id { selection.focusedID = previous }
+                return
+            }
             if let filter = selection.filter, filter != restored.kind { selection.filter = nil }
             selection.focusedID = restored.id
             endEditing()

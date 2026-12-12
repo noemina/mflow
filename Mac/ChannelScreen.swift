@@ -9,6 +9,10 @@ struct ChannelScreen: View {
     var targetPostID: String?
     var inspectedThread: Binding<String?>?
 
+    @State private var timelineCache = ChannelTimelineCache()
+    @State private var showFullTimeline = false
+    @State private var firstPresentedID: String?
+    @State private var opening: ConversationOpening
     @State private var localPosts: [MMPost] = []
     @State private var localCanPage = false
     @State private var loading = false
@@ -66,6 +70,7 @@ struct ChannelScreen: View {
         self.independent = independent
         self.targetPostID = targetPostID
         self.inspectedThread = inspectedThread
+        _opening = State(initialValue: independent ? ConversationOpening() : store.opening)
         if independent {
             let cached = store.openingTimeline(in: channel.id)
             let hasOlder = store.cachedHasOlder(in: channel.id)
@@ -85,7 +90,7 @@ struct ChannelScreen: View {
     private var readBoundary: Date? { firstUnreadBoundary ?? store.inbox.memberships[channel.id]?.lastViewedAt }
     private var unreadRows: UnreadActivityRows? {
         guard let request = unreadRequest, request.snapshot.userID == store.user?.id else { return nil }
-        return resolvedUnread ?? UnreadActivityRows(request: request, posts: posts)
+        return resolvedUnread ?? timelineCache.unreadRows(request: request, posts: posts)
     }
     private var readyToPosition: Bool {
         let loaded = independent ? loadedIndependentTimeline : store.hasLoadedTimeline
@@ -266,21 +271,23 @@ struct ChannelScreen: View {
     @ViewBuilder private func timeline(unreadRows: UnreadActivityRows?, openingThreads: [ChannelThreadActivity]) -> some View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
         let allPosts = posts
-        let timelinePosts = ThreadSummary.roots(in: allPosts)
+        let timelinePosts = timelineCache.roots(in: allPosts)
         let queued = viewingHistory ? [] : store.queuedPosts(in: channel.id, rootID: nil, excluding: allPosts)
         let markedIDs = unreadRows.map { Set($0.messages.map(\.id)) }
         let firstUnread = firstUnreadRoot(in: timelinePosts, identified: markedIDs)
         let firstUnreadID = firstUnread?.id
         let target = selectedAnchor.flatMap { id in allPosts.first { $0.id == id } }
         let targetRoot = target.flatMap { post in post.rootID.isEmpty ? post : timelinePosts.first { $0.id == post.rootID } }
-        let rows = ChannelTimelineRow.rows(in: timelinePosts, firstUnreadID: firstUnreadID,
-                                           expandedIDs: expandedMembershipIDs, revealing: targetRoot?.id)
+        let allRows = timelineCache.rows(in: allPosts, firstUnreadID: firstUnreadID,
+                                         expandedIDs: expandedMembershipIDs, revealing: targetRoot?.id)
         let hasUnread = store.inbox.unread(in: channel) > 0 || store.inbox.unreadThreadReplies(in: channel) > 0 ||
             store.inbox.mentions(in: channel) > 0
         let unreadThreads = hasUnread ? store.inbox.snapshot.channelThreadActivity(in: channel, posts: allPosts) : []
         let unreadByRoot = Dictionary((openingThreads + unreadThreads).map { ($0.id, $0.unreadCount) },
                                       uniquingKeysWith: { _, current in current })
-        let threads = ThreadSummary.summaries(in: allPosts) { unreadByRoot[$0] ?? 0 }
+        let threads = timelineCache.threads(in: allPosts, unread: unreadByRoot)
+        let rows = showFullTimeline || viewingHistory || targetRoot != nil ? allRows[...]
+            : ChannelTimelineRow.openingRows(allRows, unread: firstUnreadID, threads: unreadByRoot, keeping: firstPresentedID)
         if timelinePosts.isEmpty && queued.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
             TranscriptLoadingView()
         } else if timelinePosts.isEmpty && queued.isEmpty {
@@ -291,7 +298,7 @@ struct ChannelScreen: View {
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if independent ? localCanPage : store.canLoadOlder {
+                        if rows.startIndex == 0 && (independent ? localCanPage : store.canLoadOlder) {
                             Button("Load older messages") {
                                 openingMarkerID = nil
                                 let anchor = timelinePosts.first
@@ -304,7 +311,7 @@ struct ChannelScreen: View {
                         ForEach(rows) { row in
                             let index = row.index
                             let post = timelinePosts[index]
-                            let prior = index > 0 ? timelinePosts[index - 1] : nil
+                            let prior = index > 0 && row.id != rows.first?.id ? timelinePosts[index - 1] : nil
                             VStack(alignment: .leading, spacing: 0) {
                                 let unread = post.id == firstUnreadID
                                 let day = prior.map { !Calendar.current.isDate($0.createdAt, inSameDayAs: post.createdAt) } ?? true
@@ -330,7 +337,9 @@ struct ChannelScreen: View {
                                     let grouped = !unread && post.groups(with: prior)
                                     messageRow(post, context: allPosts, summary: threads[post.id], grouped: grouped)
                                 }
-                            }.id(post.id)
+                            }
+                            .id(post.id)
+                            .onAppear { opening.record("first row appeared") }
                         }
                         ForEach(queued) { entry in QueuedTranscriptRow(entry: entry, store: store).padding(10) }
                         Color.clear.frame(height: 8).id("timeline-bottom")
@@ -349,8 +358,23 @@ struct ChannelScreen: View {
                 }
                 .transcriptHoverViewport()
                 .scrollPosition($scrollPosition)
+                .onChange(of: rows.first?.id, initial: true) { _, id in
+                    if !showFullTimeline { firstPresentedID = id }
+                }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.containerSize.height > 0 && geometry.contentSize.height > 0 && !rows.isEmpty
+                } action: { _, visible in
+                    if visible { opening.record("first transcript layout") }
+                }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    rows.startIndex > 0 && geometry.containerSize.height > 0 && geometry.visibleRect.minY <= 2
+                } action: { _, atTop in
+                    guard atTop, !showFullTimeline, let first = rows.first else { return }
+                    showFullTimeline = true
+                    scrollPosition.scrollTo(id: first.id, anchor: .top)
+                }
                 // Start layout at the nearer end before aligning the unread row precisely.
-                .defaultScrollAnchor(firstUnread.map { $0.createdAt <= timelinePosts[timelinePosts.count / 2].createdAt } == true
+                .defaultScrollAnchor(rows.startIndex == 0 && firstUnread.map { $0.createdAt <= timelinePosts[timelinePosts.count / 2].createdAt } == true
                                      ? .top : .bottom, for: .initialOffset)
                 .onChange(of: firstUnreadID, initial: true) { _, id in
                     // A cached transcript can open at the marker while its latest page is in flight.
@@ -391,6 +415,7 @@ struct ChannelScreen: View {
                 .onChange(of: targetRoot?.id, initial: true) { _, id in
                     guard let id else { return }
                     openingMarkerID = nil
+                    showFullTimeline = true
                     if targetRoot?.isMembershipNotice == true { expandedMembershipIDs.insert(id) }
                     scrollPosition.scrollTo(id: id, anchor: .center)
                     selectedAnchor = nil
@@ -648,7 +673,7 @@ struct ChannelScreen: View {
     }
 
     private func positionOnOpen() async {
-        let rows = ThreadSummary.roots(in: posts)
+        let rows = timelineCache.roots(in: posts)
         var anchor = firstUnreadRoot(in: rows, identified: unreadRows.map { Set($0.messages.map(\.id)) })
         var fetchedContext: [MMPost] = []
         if let boundary = readBoundary, boundary.timeIntervalSince1970 > 0 {
@@ -686,6 +711,7 @@ struct ChannelScreen: View {
             rows.contains { $0.id == activity.id }
         }) { scrollPosition.scrollTo(id: unreadThread.id, anchor: .center) }
         else { scrollPosition.scrollTo(edge: .bottom) }
+        opening.record("scroll target set")
         if !fetchedContext.isEmpty { await store.resolveAuthors(fetchedContext) }
     }
 
@@ -716,8 +742,10 @@ struct ChannelScreen: View {
     }
     private func refreshIndependent() async {
         guard let client = store.client else { return }
+        let request = independentAnchor == nil ? store.latestPageRequest(in: channel.id, using: client) : nil
         if localPosts.isEmpty {
             let cached = await store.loadCachedTimeline(in: channel.id)
+            opening.record(cached.isEmpty ? "disk miss" : "disk ready")
             guard !Task.isCancelled, store.client === client else { return }
             localPosts = localPosts.isEmpty ? cached : store.merged(cached, localPosts)
             let hasOlder = store.cachedHasOlder(in: channel.id)
@@ -738,7 +766,9 @@ struct ChannelScreen: View {
                 } else { localPosts = page; localCanPage = true }
             } else {
                 let boundary = store.timelineBoundary(for: localPosts, in: channel.id)
-                let page = try await store.latestPage(in: channel.id, using: client)
+                guard let request else { return }
+                let page = try await request.value
+                opening.record("latest page ready")
                 try Task.checkCancellation()
                 guard independentAnchor == nil else { return }
                 localPosts = store.reconcile(page, with: localPosts, boundary: boundary)

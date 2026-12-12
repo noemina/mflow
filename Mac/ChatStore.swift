@@ -2,6 +2,21 @@ import Combine
 import Foundation
 import MFlowCore
 import Observation
+import OSLog
+
+/// Correlate opening stages without logging conversation identifiers or content.
+@MainActor final class ConversationOpening {
+    static let log = Logger(subsystem: "com.paulgessinger.MFlow", category: "ConversationOpen")
+    private let start = ContinuousClock.now
+    private let token = UUID().uuidString.prefix(8).description
+    private var stages: Set<String> = []
+
+    func record(_ stage: String) {
+        guard stages.insert(stage).inserted else { return }
+        let duration = start.duration(to: .now)
+        Self.log.info("\(self.token, privacy: .public) \(stage, privacy: .public) after \(duration.description, privacy: .public)")
+    }
+}
 
 struct WorkspaceTeam: Identifiable, Equatable, Sendable {
     let id: String
@@ -188,6 +203,7 @@ final class ChatStore {
     private var sending: Set<String> = []
     private(set) var client: MattermostClient?
     private(set) var selectionVersion = 0
+    @ObservationIgnored private(set) var opening = ConversationOpening()
     @ObservationIgnored private var selectedCacheRead: Task<Void, Never>?
     private var fetchingRecent = false
     @ObservationIgnored private var latestRequests: [String: Task<MMPostPage, Error>] = [:]
@@ -339,7 +355,9 @@ final class ChatStore {
     }
 
     private func changeSelection(to channelID: String?) {
+        opening = ConversationOpening()
         let cached = channelID.flatMap { openingTimeline(in: $0) }
+        if channelID != nil { opening.record(cached == nil ? "memory miss" : "memory hit") }
         let hasOlder = channelID.flatMap { historyHasOlder[$0] }
         selectedCacheRead?.cancel()
         selectedCacheRead = nil
@@ -521,16 +539,28 @@ final class ChatStore {
         } catch { await report(error, from: client) }
     }
 
+    private func fetchLatest(in id: String, using client: MattermostClient) async throws -> MMPostPage {
+        let start = ContinuousClock.now
+        let page = try await client.postPage(in: id)
+        let elapsed = start.duration(to: .now)
+        ConversationOpening.log.debug("HTTP and decode: \(page.posts.count) posts in \(elapsed.description, privacy: .public)")
+        return page
+    }
+
     // All windows share the latest-page request and a single contiguous cached timeline.
-    func latestPage(in id: String, using client: MattermostClient) async throws -> MMPostPage {
-        if let request = latestRequests[id] { return try await request.value }
+    func latestPageRequest(in id: String, using client: MattermostClient) -> Task<MMPostPage, Error> {
+        if let request = latestRequests[id] { return request }
         let request = Task { () throws -> MMPostPage in
             defer { if self.client === client { latestRequests[id] = nil } }
+            try Task.checkCancellation()
+            guard self.client === client, directory.byID[id] != nil else { throw CancellationError() }
+            // Start the HTTP request while the disk queue restores the cached transcript.
+            async let response = fetchLatest(in: id, using: client)
             let initial = await loadCachedTimeline(in: id)
             try Task.checkCancellation()
             guard self.client === client, channels.contains(where: { $0.id == id }) else { throw CancellationError() }
             let boundary = timelineBoundary(for: initial, in: id)
-            let page = try await client.postPage(in: id)
+            let page = try await response
             let cached = await loadCachedTimeline(in: id)
             try Task.checkCancellation()
             guard self.client === client, channels.contains(where: { $0.id == id }) else { throw CancellationError() }
@@ -545,7 +575,7 @@ final class ChatStore {
             return page
         }
         latestRequests[id] = request
-        return try await request.value
+        return request
     }
 
     struct TimelineBoundary {
@@ -586,6 +616,7 @@ final class ChatStore {
         guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
         let cached = await loadCachedTimeline(in: id)
         guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
+        opening.record(cached.isEmpty ? "disk miss" : "disk ready")
         if !cached.isEmpty { posts = posts.isEmpty ? cached : merged(cached, posts) }
         if !posts.isEmpty || historyHasOlder[id] == false { isLoadingPosts = false }
     }
@@ -598,14 +629,16 @@ final class ChatStore {
             if selectionVersion == version { fetchingRecent = false; isLoadingPosts = false }
         }
         do {
+            let request = latestPageRequest(in: id, using: client)
             if let selectedCacheRead { await selectedCacheRead.value }
             else if posts.isEmpty { await restoreSelectedTimeline(in: id, version: version) }
             guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
             let boundary = timelineBoundary(for: posts, in: id)
-            let page = try await latestPage(in: id, using: client)
+            let page = try await request.value
             guard selectionVersion == version, !isViewingHistory, !Task.isCancelled else { return }
             let recent = page.posts
             if !page.hasOlder || !boundary.overlaps(page) { canLoadOlder = page.hasOlder }
+            opening.record("latest page ready")
             hasLoadedTimeline = true
             let refreshed = reconcile(page, with: posts, boundary: boundary)
             if posts != refreshed { posts = refreshed }

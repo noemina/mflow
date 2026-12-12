@@ -122,6 +122,7 @@ struct WorkspaceChanges: Sendable {
 // All access to the connection, including sign-out and background saves, is serialized on queue.
 final class WorkspaceDisk: @unchecked Sendable {
     private let queue = DispatchQueue(label: "MFlow.workspace", qos: .utility)
+    private static let log = Logger(subsystem: "com.paulgessinger.MFlow", category: "ConversationOpen")
     private let root: URL
     private var connection: (account: String, database: WorkspaceDatabase)?
     private struct DecodedTimeline: Sendable {
@@ -179,6 +180,9 @@ final class WorkspaceDisk: @unchecked Sendable {
                 return nil
             }
             guard user.id == account else { throw CocoaError(.coderReadCorrupt) }
+            if let bytes = try? db.query("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", [], { $0.integer(0) }).first {
+                Self.log.info("Workspace SQLite size: \(bytes, privacy: .public) bytes")
+            }
             var state = WorkspaceSnapshot(user: user)
             state.channels = try db.ordered(.channels, as: MMChannel.self)
             state.users = try db.keyed(.users, as: MMUser.self)
@@ -215,9 +219,12 @@ final class WorkspaceDisk: @unchecked Sendable {
         if let posts = warmHistory(account, channelID: channelID) { return posts }
         guard FileManager.default.fileExists(atPath: try file(account).path) else { return [] }
         let db = try database(account)
+        let start = ContinuousClock.now
         let posts = try db.query("SELECT payload FROM posts WHERE channel = ? AND in_timeline = 1 ORDER BY created, id", [.text(channelID)]) {
             try $0.decode(MMPost.self, 0)
         }
+        let elapsed = start.duration(to: .now)
+        Self.log.debug("SQLite read and decode: \(posts.count) posts in \(elapsed.description, privacy: .public)")
         remember(posts, account: account, channel: channelID)
         return posts
     }

@@ -259,6 +259,35 @@ final class ChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testLatestRequestStartsWhileDiskIsBusyAndIsSharedAcrossWindows() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        let decoder = JSONDecoder()
+        let user = try decoder.decode(MMUser.self, from: Data(#"{"id":"me","username":"sam"}"#.utf8))
+        let channel = try decoder.decode(MMChannel.self, from: JSONSerialization.data(withJSONObject: group("c1", time: 1)))
+        let store = ChatStore(disk: disk)
+        let started = expectation(description: "Network request started before disk was released")
+        var step = try Step("GET", "channels/c1/posts", page([post("new", by: "me", text: "Latest", time: 2)]))
+        step.started = started
+        let connection = try client(steps: [step])
+        store.apply(WorkspaceSnapshot(user: user, channels: [channel], historyHasOlder: ["c1": false]), client: connection)
+        let release = DispatchSemaphore(value: 0)
+        disk.enqueueWrite("me", { _ in
+            _ = release.wait(timeout: .now() + 5)
+        }, onError: { XCTFail($0.localizedDescription) })
+        store.select("c1")
+        let reload = Task { await store.reloadPosts() }
+        await fulfillment(of: [started], timeout: 2)
+        let shared = store.latestPageRequest(in: "c1", using: connection)
+        release.signal()
+        await reload.value
+        let page = try await shared.value
+        XCTAssertEqual(store.posts, page.posts)
+        XCTAssertEqual(store.posts.map(\.id), ["new"])
+    }
+
+    @MainActor
     func testCanSwitchChatWhileThreadAndAttachmentWritesAreWaitingForDisk() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -484,6 +513,7 @@ final class ChatStoreTests: XCTestCase {
 }
 
 private struct Step: Sendable {
+    var started: XCTestExpectation?
     let method: String
     let path: String
     let body: Data
@@ -520,6 +550,7 @@ private final class ChatFixture: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
             return
         }
+        step.started?.fulfill()
         XCTAssertEqual(request.httpMethod, step.method)
         XCTAssertEqual(url.path, step.path)
         if let error = step.networkError { client?.urlProtocol(self, didFailWithError: URLError(error)); return }

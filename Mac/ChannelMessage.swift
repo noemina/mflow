@@ -289,6 +289,12 @@ private struct ReactionPillAppearance: ViewModifier {
         let opacity = selected ? 0.18 : 0.12
         content
             .background(tint.opacity(hovered ? opacity * 2 : opacity), in: Capsule())
+            .overlay {
+                if selected {
+                    Capsule().strokeBorder(Color.accentColor, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Capsule())
             .onTranscriptHover { hovered = $0 }
             .pointerStyle(hovered ? .link : .default)

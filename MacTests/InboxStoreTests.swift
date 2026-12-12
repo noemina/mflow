@@ -51,6 +51,32 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(sparse["root"]?.unread, 2)
     }
 
+    func testOpeningWindowIncludesEarlierUnreadMessagesAndThreads() {
+        let cache = ChannelTimelineCache()
+        let posts = (1...100).map { post("p" + String($0), text: "Message", time: $0) }
+        let rows = cache.rows(in: posts, firstUnreadID: nil, expandedIDs: [], revealing: nil)
+        let recent = ChannelTimelineRow.openingRows(rows, unread: nil, threads: [:])
+        XCTAssertEqual(recent.count, 40)
+        XCTAssertEqual(recent.first?.index, 60)
+        XCTAssertEqual(ChannelTimelineRow.openingRows(rows, unread: nil, threads: [:], keeping: "p5").first?.id, "p5")
+        XCTAssertEqual(ChannelTimelineRow.openingRows(rows, unread: "p10", threads: [:]).count, 100)
+        XCTAssertEqual(ChannelTimelineRow.openingRows(rows, unread: "p90", threads: ["p5": 1]).count, 100)
+        XCTAssertTrue(ChannelTimelineRow.openingRows([], unread: nil, threads: [:]).isEmpty)
+    }
+
+    func testTimelineCacheInvalidatesOnEditsAndReadChanges() {
+        let cache = ChannelTimelineCache()
+        let root = post("root", text: "Original", time: 1)
+        let reply = post("reply", text: "First", time: 2, root: "root")
+        let posts = [root, reply]
+        XCTAssertEqual(cache.threads(in: posts, unread: ["root": 1])["root"]?.unread, 1)
+        XCTAssertEqual(cache.threads(in: posts, unread: [:])["root"]?.unread, 0)
+        let edited = post("reply", text: "Edited", time: 2, root: "root")
+        XCTAssertEqual(cache.threads(in: [root, edited], unread: [:])["root"]?.latest, edited)
+        XCTAssertEqual(cache.roots(in: [root]), [root])
+        XCTAssertTrue(cache.threads(in: [root], unread: [:]).isEmpty)
+    }
+
     func testMembershipDisclosuresRespectDatesUnreadBoundariesAndMessageTargets() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
@@ -203,7 +229,9 @@ final class InboxStoreTests: XCTestCase {
         let channelPost = post("channel", text: "Unread channel message", time: 4)
         store.apply(WorkspaceSnapshot(user: try user(), channels: [room], history: ["c": [first, channelPost]], inbox: state), client: client)
         let request = ChannelUnreadRequest(store: store, channel: room)
-        let rows = UnreadActivityRows(request: request, posts: [
+        let cache = ChannelTimelineCache()
+        XCTAssertEqual(cache.unreadRows(request: request, posts: []).messages, [channelPost])
+        let rows = cache.unreadRows(request: request, posts: [
             first, post("second", text: "Second reply", time: 7, root: "root"),
             post("later-reply", text: "After the captured thread membership", time: 8, root: "root"),
             post("mine", text: "My own", time: 9, author: "self"),

@@ -584,6 +584,29 @@ final class WorkspacePresentationTests: XCTestCase {
             let row = try XCTUnwrap(messageView("Message \(index)", in: document), "Missing message \(index) after opening at \(minute)")
             let frame = document.convert(row.bounds, from: row)
             XCTAssertTrue(visible.intersects(frame), "Expected message \(index) on screen")
+            if minute == 0 {
+                // Reaching the top of the initial window should reveal older cached
+                // messages without waiting for the network or a second click.
+                let initialHeight = document.frame.height
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
+                let deadline = ContinuousClock.now + .seconds(2)
+                while document.frame.height <= initialHeight * 1.3, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                XCTAssertGreaterThan(document.frame.height, initialHeight * 1.3)
+                // Let the anchor move to its new position before scrolling again.
+                while scroll.documentVisibleRect.minY < 100, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 100)
+                while messageView("Message 0", in: document) == nil, ContinuousClock.now < deadline {
+                    scroll.contentView.scroll(to: .zero)
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                XCTAssertNotNil(messageView("Message 0", in: document), "The oldest cached row should be reachable")
+            }
             if minute == 32 && target == nil {
                 XCTAssertLessThan(frame.minY - visible.minY, 100, "The first unread row should start just below the marker at the top")
                 // This restored workspace is offline. The pending send still belongs at the visible end.
