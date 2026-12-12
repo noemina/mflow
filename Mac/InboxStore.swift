@@ -341,7 +341,17 @@ final class InboxStore {
     }
     func restore(_ value: InboxSnapshot) {
         guard me == nil || me?.id == value.userID else { return }
-        snapshot = value
+        // Older snapshots can contain membership-only cards even when offline.
+        var restored = value
+        restored.items = value.items.compactMap { item in
+            let posts = item.posts.filter { !$0.isMembershipNotice }
+            guard !posts.isEmpty else { return nil }
+            guard posts.count != item.posts.count else { return item }
+            return InboxItem(channel: item.channel, kind: item.kind, posts: posts, root: item.root,
+                             omittedCount: item.omittedCount, firstUnreadPostID: item.firstUnreadPostID,
+                             sentReplies: item.sentReplies)
+        }
+        snapshot = restored
         keywords = value.authors[value.userID]?.mentionKeys.joined(separator: ", ") ?? ""
         loadSettings(userID: value.userID)
     }
@@ -741,7 +751,7 @@ final class InboxStore {
         let match = InboxMentionMatcher(user: user, keywords: keys, directOnly: level == .quiet,
                                         broadcast: member.notifyProps["ignore_channel_mentions"] != "on")
         let unread = posts.filter { p in
-            p.channelID == channel.id && p.userID != user.id && p.createdAt > member.lastViewedAt
+            p.channelID == channel.id && !p.isMembershipNotice && p.userID != user.id && p.createdAt > member.lastViewedAt
                 && (p.rootID.isEmpty || !followedThreadIDs.contains(p.rootID) || (!direct && level == .quiet))
         }
         let selected = unread.filter { p in
@@ -755,7 +765,10 @@ final class InboxStore {
     }
 
     nonisolated static func threadItem(channel: MMChannel, thread: MMFollowedThread, posts: [MMPost], userID: String) -> InboxItem? {
-        let replies = posts.filter { $0.channelID == channel.id && $0.rootID == thread.id && $0.userID != userID && $0.createdAt > thread.lastViewedAt }
+        let replies = posts.filter {
+            $0.channelID == channel.id && $0.rootID == thread.id && !$0.isMembershipNotice
+                && $0.userID != userID && $0.createdAt > thread.lastViewedAt
+        }
             .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         guard !replies.isEmpty else { return nil }
         let first = posts.filter { $0.channelID == channel.id && $0.rootID == thread.id && $0.createdAt > thread.lastViewedAt }

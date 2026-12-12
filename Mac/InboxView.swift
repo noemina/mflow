@@ -98,8 +98,10 @@ struct InboxView: View {
                     else { caughtUp }
                 } else {
                     feed
+                        .transition(.opacity)
                 }
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: inbox.lastReadItem?.id)
     }
 
     var body: some View {
@@ -161,7 +163,9 @@ struct InboxView: View {
                         ForEach(items) { conversation in
                             let focused = selectedID.map(conversation.contains) == true
                             let item = focused && conversation.relatedThread?.id == selectedID ? conversation.relatedThread ?? conversation.primary : conversation.primary
-                            card(conversation, item: item, focused: focused).id(conversation.id)
+                            card(conversation, item: item, focused: focused)
+                                .transition(.asymmetric(insertion: .identity, removal: .opacity.combined(with: .offset(x: 24))))
+                                .id(conversation.id)
                         }
                         if !inbox.skimChannels.isEmpty && selection.filter == nil {
                             VStack(alignment: .leading, spacing: 1) { quietSection }

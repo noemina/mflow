@@ -147,6 +147,35 @@ final class InboxStoreTests: XCTestCase {
         }
     }
 
+    @MainActor func testInboxExcludesMembershipChangesFromLiveAndCachedCards() throws {
+        let join = try decode(MMPost.self, ["id": "join", "channel_id": "c", "user_id": "peer",
+            "type": "system_join_channel", "message": "@sam joined.", "create_at": 3000])
+        let mention = post("mention", text: "@sam hello", time: 4)
+        let plain = post("plain", text: "Lee joined.", time: 5)
+        func item(_ level: FollowLevel, _ posts: [MMPost]) throws -> InboxItem? {
+            try InboxStore.channelItem(channel: channel("c"), member: membership("c", level: level),
+                                       posts: posts, user: user(), keys: "", followedThreadIDs: [])
+        }
+        for level in FollowLevel.allCases {
+            XCTAssertNil(try item(level, [join]))
+        }
+        let card = try XCTUnwrap(item(.mentions, [plain, mention, join]))
+        XCTAssertEqual(card.transcript().map(\.id), ["mention"])
+        XCTAssertEqual(card.unreadCount, 1)
+        XCTAssertEqual(card.omittedCount, 1)
+        XCTAssertEqual(card.openRoute, .message(channelID: "c", postID: "mention"))
+        XCTAssertEqual(try item(.quiet, [join, mention])?.transcript(), [mention])
+        XCTAssertEqual(try item(.everything, [join, plain])?.transcript(), [plain])
+        XCTAssertEqual(card.firstUnreadPostID, "join", "Undo preserves the server read boundary")
+
+        var cached = InboxSnapshot()
+        cached.items = [InboxItem(channel: try channel("c"), kind: .following, posts: [join], root: nil, omittedCount: 0)]
+        let store = InboxStore()
+        store.restore(cached)
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertEqual(store.totalUnread, 0)
+    }
+
     func testThreadUsesItsOwnReadBoundaryAndExcludesAuthor() throws {
         let thread = try decode(MMFollowedThread.self, ["id": "root", "last_viewed_at": 3000, "last_reply_at": 8000,
             "unread_replies": 1, "post": ["id": "root", "channel_id": "c", "user_id": "peer", "create_at": 1000, "message": "Root"]])
