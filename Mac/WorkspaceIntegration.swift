@@ -184,21 +184,21 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
         guard store.inbox.settings.notificationsEnabled, !pending.isEmpty, let me = store.user else { return }
         let focus = await MFlowFocusFilter.activeMode(fallback: store.inbox.settings.focusMode)
         for post in pending {
-            guard let item = store.inbox.items.first(where: { $0.posts.contains { $0.id == post.id } }),
-                  post.userID != me.id, !offered.contains(post.id) else { continue }
-            let direct = InboxStore.isDirect(item.channel)
+            guard let channel = store.channel(withID: post.channelID), !offered.contains(post.id),
+                  store.inbox.shouldNotify(post, in: channel, user: me) else { continue }
+            let direct = channel.isDM
             if focus == .directOnly && !direct { continue }
-            // Follow-everything adds ordinary channel messages to Inbox without banners.
-            if item.kind == .following && !InboxMentionMatcher(user: me, keywords: store.inbox.keywords, directOnly: false,
-                broadcast: store.inbox.memberships[item.channel.id]?.notifyProps["ignore_channel_mentions"] != "on").matches(post.message) { continue }
+            let root = store.inbox.isFollowing(thread: post.rootID) ? post.rootID : ""
+            let key = root.isEmpty ? channel.id : "thread-" + root
+            let item = store.inbox.items.first { $0.id == key }
             let content = UNMutableNotificationContent()
             content.categoryIdentifier = post.files.isEmpty ? "message" : "attachment"
-            content.threadIdentifier = item.id
-            content.targetContentIdentifier = (direct ? "direct." : "channel.") + item.id
-            content.title = focus == .hideText ? "MFlow" : item.title
+            content.threadIdentifier = key
+            content.targetContentIdentifier = (direct ? "direct." : "channel.") + key
+            content.title = focus == .hideText ? "MFlow" : (item?.title ?? channel.workspaceTitle)
             content.body = focus == .hideText ? "New message" : (post.message.isEmpty ? (post.files.first?.name ?? "New attachment") : post.message)
-            content.userInfo = ["account": me.id, "item": item.id, "channel": post.channelID, "post": post.id,
-                                "root": item.root?.id ?? "", "file": post.files.first?.id ?? ""]
+            content.userInfo = ["account": me.id, "item": key, "channel": post.channelID, "post": post.id,
+                                "root": post.rootID, "file": post.files.first?.id ?? ""]
             if focus != .hideText, let file = post.files.first,
                let imageURL = await store.attachments.notificationImage(for: file),
                let attachment = try? UNNotificationAttachment(identifier: file.id, url: imageURL) { content.attachments = [attachment] }
@@ -243,6 +243,10 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
             catch { store.showError(error) }
         case "read":
             if let item = store.inbox.items.first(where: { $0.id == request.item }) { await store.inbox.markRead(item) }
+            else if let channel = store.channel(withID: request.channel) {
+                let thread = root.flatMap { store.inbox.snapshot.threads[$0] }
+                _ = await store.inbox.markRead(channel: channel, rootID: thread?.id, through: thread?.lastReplyAt ?? channel.lastPostAt)
+            }
         case "preview":
             if let file = request.file, !file.isEmpty { reveal(.file(channelID: request.channel, postID: request.post, fileID: file)) }
         default:

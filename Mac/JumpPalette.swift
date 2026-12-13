@@ -139,8 +139,8 @@ struct JumpPalette: View {
             for (name, symbol, route) in destinations where matches("Go to " + name) {
                 list.append(.init(id: "go" + name, section: .commands, title: "Go to " + name, icon: symbol, action: .open(route)))
             }
-            if let ch = store.channels.first(where: { !$0.isDM && (q.text.isEmpty ? $0.id == store.selectedID : matches("Follow everything in " + $0.workspaceTitle)) }) {
-                list.append(.init(id: "follow" + ch.id, section: .commands, title: "Follow everything in #\(ch.workspaceTitle)", icon: "bell", action: .follow(ch)))
+            if let ch = store.channels.first(where: { !$0.isDM && (q.text.isEmpty ? $0.id == store.selectedID : matches("Include all messages in Inbox for " + $0.workspaceTitle)) }) {
+                list.append(.init(id: "follow" + ch.id, section: .commands, title: "Include all messages in Inbox for #\(ch.workspaceTitle)", icon: "tray", action: .follow(ch)))
             }
             let words = terms.split(whereSeparator: \.isWhitespace)
             for team in store.workspaceTeams {
@@ -264,7 +264,7 @@ struct JumpPalette: View {
         switch hit.action {
         case .open(let route): open(route, location)
         case .follow(let channel):
-            Task { await store.inbox.setLevel(.everything, for: channel) }
+            Task { await store.inbox.setRule(.all, for: channel) }
             open(.channel(channel.id), location)
         case .markTeamRead(let team):
             close()

@@ -231,7 +231,7 @@ struct InboxView: View {
         let channels = inbox.skimChannels
         let shown = moreQuiet ? channels : Array(channels.prefix(4))
         HStack {
-            Text("Quiet channels")
+            Text("Other activity")
             Spacer()
             Text(channels.count.formatted()).fontWeight(.regular).monospacedDigit()
         }
@@ -323,6 +323,7 @@ struct InboxView: View {
                 }
                 Spacer(minLength: 8)
                 if let last = item.posts.last { Text(last.createdAt, style: .time).font(.caption).foregroundStyle(.secondary) }
+                InboxExplanation(store: store, item: item)
                 Button("Remind me in an hour", systemImage: "clock") { Task { await inbox.remind(item) } }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("Remind me in an hour (H)")
                 Button { Task { await inbox.markRead(item) } } label: { Label("Done", systemImage: "checkmark") }
@@ -529,7 +530,7 @@ struct InboxView: View {
         let shown = limit.map { Array(channels.prefix($0)) } ?? channels
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Quiet channels with news").font(.headline)
+                Text("Other activity").font(.headline)
                 Text("^[\(channels.count) channel](inflect: true) you do not follow closely. Nothing here needs you.")
                     .font(.callout).foregroundStyle(.secondary)
             }.padding(.horizontal, 14).padding(.vertical, 11)
@@ -565,7 +566,7 @@ struct InboxView: View {
                         .frame(width: 64, height: 64).background(Color.accentColor.opacity(0.12), in: Circle())
                         .accessibilityHidden(true)
                     Text("You’re all caught up").font(.title2.bold()).padding(.top, 4)
-                    Text("No unread direct messages, mentions, threads or followed channels.")
+                    Text("No unread conversations in your Inbox.")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 380)
                     if inbox.snoozedCount > 0 { snoozedNote.padding(.top, 4) }
                 }
@@ -668,6 +669,6 @@ struct InboxView: View {
 
 private extension InboxKind {
     var short: String {
-        switch self { case .direct: "Direct"; case .following: "Following"; case .thread: "Threads"; case .mentions: "Mentions" }
+        switch self { case .direct: "Direct"; case .following: "Channels"; case .thread: "Threads"; case .mentions: "Mentions" }
     }
 }

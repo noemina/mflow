@@ -17,6 +17,7 @@ struct InboxItem: Identifiable, Codable, Hashable, Sendable {
     var firstUnreadPostID: String?
     /// Replies sent from this card travel with the conversation, outside its unread count.
     var sentReplies: [MMPost]?
+    var reasons: [InboxReason]?
     var id: String { root.map { "thread-" + $0.id } ?? channel.id }
     var unreadCount: Int { posts.count }
     var title: String {
@@ -69,7 +70,8 @@ enum InboxFocusMode: String, Codable, CaseIterable, Sendable {
     case all = "Everything in Inbox", directOnly = "Direct messages only", hideText = "Hide message text"
 }
 struct InboxSettings: Codable, Equatable {
-    var newChannelLevel = FollowLevel.mentions
+    var rules: [String: InboxRule]?
+    var sidebar: SidebarPreferences?
     var directFirst = true
     var markOnScroll = true
     var collapseThreshold = 10
@@ -113,6 +115,7 @@ struct InboxSnapshot: Codable, Sendable {
     var collapsed = true
     var hasLoadedMemberships = false
     var localThreadReads: [String: [String: Date]]?
+    var favorites: FavoriteDirectory?
 
     func unreadReplyCount(_ thread: MMFollowedThread) -> Int {
         max(thread.unreadReplies, keptUnread?.contains("thread-" + thread.id) == true ? 1 : 0)
@@ -231,6 +234,11 @@ final class InboxStore {
     @ObservationIgnored private var refreshInProgress = false
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var refreshFavorites = true
+    @ObservationIgnored private var favoriteUpdatesDuringLoad: [String: Set<String>] = [:]
+    @ObservationIgnored private var favoriteLoads: [String: Task<Void, Never>] = [:]
+    private(set) var favoritesIncomplete = false
+    private(set) var savingNotifications = false
     @ObservationIgnored private var profileCheckedAt = Date.distantPast
     @ObservationIgnored private var mutations: Set<String> = []
     @ObservationIgnored private var mutationWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
@@ -316,16 +324,31 @@ final class InboxStore {
         if snapshot.localThreadReads == nil { snapshot.localThreadReads = [:] }
         snapshot.localThreadReads?[channelID, default: [:]][rootID] = date
     }
-    func level(for channel: MMChannel) -> FollowLevel {
-        let user = me ?? authors[snapshot.userID]
-        return FollowLevel(notifications: memberships[channel.id]?.notifyProps ?? [:], globalDesktop: user?.notifyProps?["desktop"])
+    func invalidateFavorites() {
+        refreshFavorites = true
+        if refreshInProgress { refreshAgain = true }
     }
+
+    func setRule(_ rule: InboxRule, for channel: MMChannel) async {
+        guard !channel.isDM, !snapshot.userID.isEmpty else { return }
+        var rules = settings.rules ?? [:]
+        rules[channel.id] = rule == .automatic ? nil : rule
+        settings.rules = rules
+        if rule == .off {
+            snapshot.items.removeAll { $0.channel.id == channel.id }
+            snapshot.skim.removeAll { $0.id == channel.id }
+            onChange?()
+        }
+        revision += 1
+        if let client, let me { await refresh(client: client, user: me, channels: channels) }
+    }
+
     /// Unread messages shown beside a conversation. For conversations the Inbox lists in full (direct
-    /// messages and followed channels) this is exactly what the Inbox holds, so the two always agree.
+    /// messages and channels set to All messages) this is exactly what the Inbox holds, so the two always agree.
     /// The server's message counters also count replies in threads that were already read there.
     func unread(in channel: MMChannel) -> Int {
         let minimum = snapshot.keptUnread?.contains(channel.id) == true ? 1 : 0
-        if snapshot.hasLoadedMemberships, Self.isDirect(channel) || level(for: channel) == .everything {
+        if snapshot.hasLoadedMemberships, Self.isDirect(channel) || effectiveRule(for: channel) == .all {
             if unreadByChannel == nil {
                 unreadByChannel = snapshot.items.reduce(into: [:]) { counts, item in
                     counts[item.channel.id, default: 0] += item.unreadCount
@@ -355,11 +378,23 @@ final class InboxStore {
             guard posts.count != item.posts.count else { return item }
             return InboxItem(channel: item.channel, kind: item.kind, posts: posts, root: item.root,
                              omittedCount: item.omittedCount, firstUnreadPostID: item.firstUnreadPostID,
-                             sentReplies: item.sentReplies)
+                             sentReplies: item.sentReplies, reasons: item.reasons)
         }
         snapshot = restored
         keywords = value.authors[value.userID]?.mentionKeys.joined(separator: ", ") ?? ""
         loadSettings(userID: value.userID)
+        // Only migrate explicit old MFlow choices on an existing workspace.
+        // Never turn a global desktop default or a notification mute into an Inbox override.
+        if value.favorites == nil, settings.rules == nil, value.hasLoadedMemberships {
+            var migrated = [String: InboxRule]()
+            for (id, member) in value.memberships {
+                let props = member.notifyProps
+                if props["desktop"] == "all", props["channel_auto_follow_threads"] == "on" { migrated[id] = .all }
+                if props["desktop"] == "mention", props["mark_unread"] == "mention",
+                   props["ignore_channel_mentions"] == "on" { migrated[id] = .directMentions }
+            }
+            settings.rules = migrated
+        }
     }
     /// Apply a confirmed read from another client only while the captured local boundary still matches.
     func confirmReadMembership(_ current: MMMembership, replacing captured: MMMembership, channel: MMChannel, userID: String) {
@@ -417,6 +452,8 @@ final class InboxStore {
         finishWaiters()
         profileCheckedAt = .distantPast
         me = nil; client = nil; channels = []; snapshot = InboxSnapshot()
+        cancelFavoriteLoads()
+        refreshFavorites = true; favoritesIncomplete = false; savingNotifications = false
         manualMarks.removeAll()
         settings = InboxSettings(); keywords = ""; focusedItemID = nil
         clearMutations(); replyIDs = [:]; errorMessage = nil; loadIssue = nil
@@ -437,6 +474,8 @@ final class InboxStore {
             finishWaiters()
             refreshInProgress = false
             profileCheckedAt = .distantPast
+            cancelFavoriteLoads()
+            refreshFavorites = true; savingNotifications = false
             clearMutations()
             sendingUnreadItems = [:]
             lastRead = nil
@@ -476,6 +515,7 @@ final class InboxStore {
             refreshAgain = false
             covered += waiters
             waiters.removeAll()
+            favoriteUpdatesDuringLoad = [:]
             let before = snapshot
             let startedAt = ContinuousClock.now
             let loadRevision = revision
@@ -488,10 +528,13 @@ final class InboxStore {
                         profileCheckedAt = .now
                     }
                 }
+                let fetchStars = refreshFavorites
+                refreshFavorites = false
                 let result = try await Self.load(client: client, user: me ?? user, channels: self.channels,
-                                                 previous: before, keywords: keywords) { partial, completed, total in
+                                                 previous: before, keywords: keywords, rules: settings.rules ?? [:],
+                                                 refreshFavorites: fetchStars) { partial, completed, total in
                     guard account == self.generation, self.client === client, loadRevision == self.revision,
-                          !before.hasLoadedMemberships else { return }
+                          !before.hasLoadedMemberships, self.favoriteUpdatesDuringLoad.isEmpty else { return }
                     self.loadProgress = (completed, total)
                     // A cold store can render completed rows immediately. Keep warm snapshots intact until commit.
                     if self.snapshot.items.isEmpty && !partial.items.isEmpty {
@@ -506,7 +549,12 @@ final class InboxStore {
                 try Task.checkCancellation()
                 guard account == generation, self.client === client else { return }
                 // A triage mutation which completed during loading takes precedence.
-                if loadRevision != revision { refreshAgain = true; continue }
+                if loadRevision != revision {
+                    if fetchStars { refreshFavorites = true }
+                    refreshAgain = true
+                    continue
+                }
+                if fetchStars { favoritesIncomplete = result.partialFavorites }
                 var updated = result.snapshot
                 // Posting can advance the server's read cursor before the POST
                 // returns. Keep the selected row mounted until its cursor is restored.
@@ -530,21 +578,21 @@ final class InboxStore {
                 for thread in updated.threads.values where thread.unreadReplies > 0 { unreadKeys.insert("thread-" + thread.id) }
                 updated.keptUnread = snapshot.keptUnread?.intersection(unreadKeys)
                 manualMarks = manualMarks.filter { updated.keptUnread?.contains($0.key) == true }
-                let newlyJoined = before.hasLoadedMemberships ? Set(updated.memberships.keys).subtracting(before.memberships.keys) : []
+                // A category event or PUT can finish while this snapshot is in flight.
+                // Reapply just those team changes against its fresh read boundaries.
+                let changes = favoriteUpdatesDuringLoad
+                cancelFavoriteLoads()
                 snapshot = updated
+                for (team, ids) in changes { acceptFavorites(ids, team: team) }
+                favoriteUpdatesDuringLoad = [:]
                 Self.log.info("Inbox refresh finished after \(String(describing: startedAt.duration(to: .now)), privacy: .public); partial error: \(result.issue != nil, privacy: .public)")
                 updateLoadIssue(result.issue)
                 onChange?()
                 for waiter in covered { waiter.resume() }
                 covered.removeAll()
-                for channel in self.channels where newlyJoined.contains(channel.id) && !Self.isDirect(channel) {
-                    guard let member = memberships[channel.id] else { continue }
-                    if (member.notifyProps["desktop"] ?? "default") == "default", level(for: channel) != settings.newChannelLevel {
-                        await setLevel(settings.newChannelLevel, for: channel)
-                    }
-                }
             } catch {
                 guard account == generation, !Task.isCancelled else { return }
+                refreshFavorites = true
                 updateLoadIssue(error.localizedDescription)
                 return
             }
@@ -556,7 +604,7 @@ final class InboxStore {
         loadIssue = issue
     }
 
-    private struct LoadResult: Sendable { var snapshot: InboxSnapshot; var issue: String? }
+    private struct LoadResult: Sendable { var snapshot: InboxSnapshot; var issue: String?; var partialFavorites: Bool }
     private enum Job: Sendable {
         case channel(MMChannel, MMMembership), thread(MMChannel, MMFollowedThread)
         var channel: MMChannel {
@@ -565,8 +613,106 @@ final class InboxStore {
         var id: String { if case let .thread(_, t) = self { return "thread-" + t.id }; return channel.id }
     }
 
+    /// A favorite only changes the automatic channel card. DMs, explicit
+    /// overrides and followed threads keep their own eligibility and cursors.
+    func acceptFavorites(_ ids: Set<String>, team: String) {
+        var directory = favorites
+        guard directory.byTeam[team] != ids else { return }
+        let changed = ids.symmetricDifference(directory.byTeam[team] ?? [])
+        directory.byTeam[team] = ids
+        snapshot.favorites = directory
+        if refreshInProgress { favoriteUpdatesDuringLoad[team] = ids }
+        for channel in channels where channel.teamID == team && changed.contains(channel.id) &&
+            !channel.isDM && rule(for: channel) == .automatic {
+            updateFavoriteCard(channel, adding: ids.contains(channel.id))
+        }
+        onChange?()
+    }
+
+    private func cancelFavoriteLoads() {
+        favoriteUpdatesDuringLoad = [:]
+        for load in favoriteLoads.values { load.cancel() }
+        favoriteLoads = [:]
+    }
+
+    private func updateFavoriteCard(_ channel: MMChannel, adding: Bool) {
+        let id = channel.id
+        favoriteLoads.removeValue(forKey: id)?.cancel()
+        guard let client, let me, let member = memberships[id] else { return }
+        let old = snapshot.items.first { $0.id == id }
+        if !adding {
+            // The full card already contains the eligible mentions. Refilter
+            // locally without touching thread cards or sending any receipts.
+            if let old, old.kind == .following {
+                var filtered = Self.channelItem(channel: channel, member: member, posts: old.posts, user: me,
+                    keys: keywords, rule: .automatic, followedThreadIDs: [])
+                filtered?.firstUnreadPostID = old.firstUnreadPostID
+                replaceChannelCard(channel, item: filtered)
+            }
+            return
+        }
+        guard member.unread(in: channel, collapsed: false) > 0 || member.mentionCount > 0 else { return }
+        let followed = Set(snapshot.threads.keys)
+        favoriteLoads[id] = Task {
+            defer { if !Task.isCancelled { favoriteLoads[id] = nil } }
+            do {
+                let item = try await Self.fetchChannelItem(client: client, channel: channel, member: member,
+                    user: me, keywords: keywords, rule: .automatic, favorite: true, followed: followed)
+                try Task.checkCancellation()
+                let missing = Set(item?.posts.map(\.userID) ?? []).subtracting(snapshot.authors.keys)
+                let authors = missing.isEmpty ? [:] : (try? await client.users(ids: Array(missing))) ?? [:]
+                guard !Task.isCancelled, self.client === client, memberships[id]?.lastViewedAt == member.lastViewedAt,
+                      rule(for: channel) == .automatic, favorites.byTeam[channel.teamID]?.contains(id) == true,
+                      !mutations.contains(id), !sendingUnreadItems.values.contains(where: { $0.id == id }) else { return }
+                snapshot.authors.merge(authors) { _, new in new }
+                replaceChannelCard(channel, item: item)
+                onChange?()
+            } catch {
+                if !Task.isCancelled, self.client === client { errorMessage = error.localizedDescription }
+            }
+        }
+    }
+
+    private func replaceChannelCard(_ channel: MMChannel, item: InboxItem?) {
+        let id = channel.id
+        let sent = snapshot.items.first { $0.id == id }?.sentReplies
+        snapshot.items.removeAll { $0.id == id }
+        snapshot.skim.removeAll { $0.id == id }
+        if var item {
+            item.sentReplies = sent?.filter { $0.createdAt >= item.since }
+            snapshot.items.append(item)
+        } else if effectiveRule(for: channel) == .mentions,
+                  let member = memberships[id], member.unread(in: channel, collapsed: snapshot.collapsed) > 0 {
+            snapshot.skim.append(channel)
+            snapshot.skim.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+        }
+    }
+
+    private nonisolated static func fetchChannelItem(client: MattermostClient, channel: MMChannel, member: MMMembership,
+        user: MMUser, keywords: String, rule: InboxRule, favorite: Bool, followed: Set<String>,
+        dmTeam: String? = nil, cachedFollows: Set<String> = []) async throws -> InboxItem? {
+        let posts = try await client.unreadPosts(userID: user.id, channelID: channel.id, since: member.lastViewedAt, collapsed: false)
+        func card(excluding roots: Set<String>) -> InboxItem? {
+            channelItem(channel: channel, member: member, posts: posts, user: user, keys: keywords,
+                        rule: rule, favorite: favorite, followedThreadIDs: roots)
+        }
+        let item = card(excluding: followed)
+        // A followed thread read elsewhere can still have replies after the channel's
+        // read boundary. Resolve only roots that would actually appear in this card.
+        guard rule.resolved(favorite: favorite, direct: isDirect(channel)).includesThreads, let item else { return item }
+        var hidden = followed
+        let team = channel.teamID.isEmpty ? dmTeam : channel.teamID
+        for root in Set(item.posts.map(\.rootID)).subtracting([""]) {
+            try Task.checkCancellation()
+            if let team {
+                if try await client.followedThread(root, teamID: team, userID: user.id) != nil { hidden.insert(root) }
+            } else if cachedFollows.contains(root) { hidden.insert(root) }
+        }
+        return hidden == followed ? item : card(excluding: hidden)
+    }
+
     private nonisolated static func load(client: MattermostClient, user: MMUser, channels: [MMChannel],
-                                          previous: InboxSnapshot, keywords: String,
+                                          previous: InboxSnapshot, keywords: String, rules: [String: InboxRule], refreshFavorites: Bool,
                                           progress: @MainActor @Sendable (InboxSnapshot, Int, Int) -> Void) async throws -> LoadResult {
         async let preferences = try? client.collapsedThreadsEnabled(userID: user.id)
         let members = try await client.memberships(userID: user.id)
@@ -588,6 +734,9 @@ final class InboxStore {
                 teams = Set(previous.threadTeams.values)
             }
         }
+        let cached = previous.favorites ?? FavoriteDirectory()
+        let knownTeams = teams
+        async let stars = refreshFavorites ? cached.refreshed(client: client, userID: user.id, knownTeams: knownTeams) : (cached, false)
         // A read thread is useful in the Threads view, but it has no inbox work.
         // Ask only for unread threads here. Each team also includes the shared DMs.
         var unreadThreads: [String: MMFollowedThread] = [:]
@@ -640,19 +789,26 @@ final class InboxStore {
         }
         state.threads.merge(unreadThreads) { _, fresh in fresh }
 
+        let (directory, partialFavorites) = await stars
+        state.favorites = directory
+        @Sendable func favorite(_ channel: MMChannel) -> Bool {
+            directory.byTeam[channel.teamID]?.contains(channel.id) == true
+        }
+        @Sendable func rule(_ channel: MMChannel) -> InboxRule {
+            (rules[channel.id] ?? .automatic).resolved(favorite: favorite(channel), direct: isDirect(channel))
+        }
         var jobs: [Job] = []
         for channel in channels {
             guard let m = state.memberships[channel.id] else { continue }
-            let level = FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"])
-            if (isDirect(channel) || level == .everything) && m.unread(in: channel, collapsed: false) > 0
-                || (level != .muted && m.mentionCount > 0) {
+            let level = rule(channel)
+            if level == .all && m.unread(in: channel, collapsed: false) > 0
+                || (level != .off && m.mentionCount > 0) {
                 jobs.append(.channel(channel, m))
             } else if level == .mentions && m.unread(in: channel, collapsed: collapsed) > 0 { state.skim.append(channel) }
         }
         for thread in unreadThreads.values where thread.unreadReplies > 0 {
-            guard let c = byID[thread.post.channelID], let m = state.memberships[c.id] else { continue }
-            let level = FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"])
-            if isDirect(c) || level == .everything || level == .mentions { jobs.append(.thread(c, thread)) }
+            guard let c = byID[thread.post.channelID], state.memberships[c.id] != nil else { continue }
+            if rule(c).includesThreads { jobs.append(.thread(c, thread)) }
         }
         let followed = Set(unreadThreads.keys)
         let dmTeam = directTeam
@@ -666,30 +822,9 @@ final class InboxStore {
                     do {
                         switch job {
                         case let .channel(c, m):
-                            // Replies in followed threads have their own read boundary. Every other
-                            // reply (including a direct mention in an unfollowed thread) belongs here.
-                            let posts = try await client.unreadPosts(userID: user.id, channelID: c.id, since: m.lastViewedAt, collapsed: false)
-                            var item = Self.channelItem(channel: c, member: m, posts: posts, user: user,
-                                                        keys: keywords, followedThreadIDs: followed)
-                            // A followed thread read elsewhere can still have replies after the channel’s
-                            // read boundary. Resolve only roots that would actually appear in this card.
-                            let level = FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"])
-                            if Self.isDirect(c) || level != .quiet, let candidate = item {
-                                let roots = Set(candidate.posts.map(\.rootID)).subtracting([""])
-                                var hidden = followed
-                                let team = c.teamID.isEmpty ? dmTeam : c.teamID
-                                for root in roots {
-                                    if let team {
-                                        if try await client.followedThread(root, teamID: team, userID: user.id) != nil {
-                                            hidden.insert(root)
-                                        }
-                                    } else if cachedFollows.contains(root) { hidden.insert(root) }
-                                }
-                                if hidden != followed {
-                                    item = Self.channelItem(channel: c, member: m, posts: posts, user: user,
-                                                            keys: keywords, followedThreadIDs: hidden)
-                                }
-                            }
+                            let item = try await Self.fetchChannelItem(client: client, channel: c, member: m, user: user,
+                                keywords: keywords, rule: rules[c.id] ?? .automatic, favorite: favorite(c),
+                                followed: followed, dmTeam: dmTeam, cachedFollows: cachedFollows)
                             return (job, item, nil)
                         case let .thread(c, t):
                             let contents = try await client.thread(t.id, unreadAfter: t.lastViewedAt)
@@ -706,7 +841,7 @@ final class InboxStore {
                         case let .channel(c, m):
                             sameBoundary = previous.memberships[c.id]?.lastViewedAt == m.lastViewedAt
                             fallback = Self.channelItem(channel: c, member: m, posts: cached.posts, user: user,
-                                                        keys: keywords, followedThreadIDs: followed.union(cachedFollows))
+                                                        keys: keywords, rule: rules[c.id] ?? .automatic, favorite: favorite(c), followedThreadIDs: followed.union(cachedFollows))
                         case let .thread(c, t):
                             sameBoundary = previous.threads[t.id]?.lastViewedAt == t.lastViewedAt
                             fallback = Self.threadItem(channel: c, thread: t, posts: cached.posts, userID: user.id)
@@ -727,7 +862,7 @@ final class InboxStore {
                 }
                 else if failure == nil, case let .channel(c, m) = job, !Self.isDirect(c),
                         m.unread(in: c, collapsed: collapsed) > 0,
-                        FollowLevel(notifications: m.notifyProps, globalDesktop: user.notifyProps?["desktop"]) == .mentions {
+                        rule(c) == .mentions {
                     state.skim.append(c)
                 }
                 if let failure { issue = failure }
@@ -744,30 +879,38 @@ final class InboxStore {
             .subtracting(state.authors.keys)
         if !missing.isEmpty, let names = try? await client.users(ids: Array(missing)) { state.authors.merge(names) { _, new in new } }
         state.hasLoadedMemberships = true
-        return LoadResult(snapshot: state, issue: issue)
+        return LoadResult(snapshot: state, issue: issue, partialFavorites: partialFavorites)
     }
 
     nonisolated static func isDirect(_ channel: MMChannel) -> Bool { ["D", "G"].contains(channel.type) }
     nonisolated static func channelItem(channel: MMChannel, member: MMMembership, posts: [MMPost], user: MMUser,
-                                        keys: String, followedThreadIDs: Set<String>) -> InboxItem? {
+                                        keys: String, rule: InboxRule, favorite: Bool = false, followedThreadIDs: Set<String>) -> InboxItem? {
         let direct = isDirect(channel)
-        let level = FollowLevel(notifications: member.notifyProps, globalDesktop: user.notifyProps?["desktop"])
-        guard direct || level != .muted else { return nil }
-        let kind: InboxKind = direct ? .direct : (level == .everything ? .following : .mentions)
-        let match = InboxMentionMatcher(user: user, keywords: keys, directOnly: level == .quiet,
+        let level = rule.resolved(favorite: favorite, direct: direct)
+        guard level != .off else { return nil }
+        let kind: InboxKind = direct ? .direct : (level == .all ? .following : .mentions)
+        let match = InboxMentionMatcher(user: user, keywords: keys, directOnly: level == .directMentions,
                                         broadcast: member.notifyProps["ignore_channel_mentions"] != "on")
         let unread = posts.filter { p in
             p.channelID == channel.id && !p.isMembershipNotice && p.userID != user.id && p.createdAt > member.lastViewedAt
-                && (p.rootID.isEmpty || !followedThreadIDs.contains(p.rootID) || (!direct && level == .quiet))
+                && (p.rootID.isEmpty || !followedThreadIDs.contains(p.rootID) || (!direct && level == .directMentions))
+        }
+        var reasons: [InboxReason] = []
+        if !direct {
+            if rule != .automatic { reasons.append(.override(rule)) }
+            else if favorite { reasons.append(.favorite) }
         }
         let selected = unread.filter { p in
-            kind != .mentions || match.matches(p.message)
+            if direct { return true }
+            let matches = match.reasons(in: p.message, username: user.username)
+            for reason in matches where !reasons.contains(reason) { reasons.append(reason) }
+            return kind != .mentions || !matches.isEmpty
         }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         guard !selected.isEmpty else { return nil }
         let first = posts.filter { $0.channelID == channel.id && $0.createdAt > member.lastViewedAt }
             .min { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         return InboxItem(channel: channel, kind: kind, posts: selected, root: nil,
-                         omittedCount: unread.count - selected.count, firstUnreadPostID: first?.id)
+                         omittedCount: unread.count - selected.count, firstUnreadPostID: first?.id, reasons: reasons)
     }
 
     nonisolated static func threadItem(channel: MMChannel, thread: MMFollowedThread, posts: [MMPost], userID: String) -> InboxItem? {
@@ -783,19 +926,18 @@ final class InboxStore {
                          firstUnreadPostID: first?.id)
     }
 
-    func setLevel(_ level: FollowLevel, for channel: MMChannel) async {
-        guard let client, let me, !Self.isDirect(channel), var m = memberships[channel.id],
-              mutations.insert(channel.id).inserted else { return }
-        defer { if self.client === client { finishMutation(channel.id) } }
+    func setDesktopAlerts(_ alerts: DesktopAlerts, for channel: MMChannel) async {
+        guard let client, let me, !savingNotifications else { return }
+        savingNotifications = true
+        defer { if self.client === client { savingNotifications = false } }
         do {
-            let props = level.applying(to: m.notifyProps)
-            try await client.updateFollowLevel(props, in: channel.id, userID: me.id)
-            guard self.client === client, channels.contains(where: { $0.id == channel.id }) else { return }
+            // A partial update leaves push, unread and thread settings alone.
+            try await client.updateDesktopNotifications(alerts.rawValue, in: channel.id, userID: me.id)
+            guard self.client === client else { return }
+            snapshot.memberships[channel.id]?.notifyProps["desktop"] = alerts.rawValue
             revision += 1
-            m.notifyProps = props; snapshot.memberships[channel.id] = m
             onChange?()
-            if refreshInProgress { refreshAgain = true; return }
-            await refresh(client: client, user: me, channels: channels)
+            if refreshInProgress { refreshAgain = true }
         } catch { if self.client === client { errorMessage = error.localizedDescription } }
     }
 
@@ -935,7 +1077,7 @@ final class InboxStore {
                 else {
                     snapshot.items[index] = InboxItem(channel: channel, kind: item.kind, posts: remaining, root: item.root, omittedCount: 0,
                                                       firstUnreadPostID: remaining.first?.id,
-                                                      sentReplies: item.sentReplies?.filter { $0.createdAt > through })
+                                                      sentReplies: item.sentReplies?.filter { $0.createdAt > through }, reasons: item.reasons)
                 }
             }
             if let rootID {
@@ -1202,6 +1344,17 @@ struct InboxMentionMatcher {
         let alternatives = terms.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
         pattern = try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_@])(?:\(alternatives))(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}_])", options: [.caseInsensitive])
     }
+    func reasons(in text: String, username: String) -> [InboxReason] {
+        guard let pattern else { return [] }
+        return pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let range = Range(match.range, in: text) else { return nil }
+            let term = String(text[range])
+            if term.lowercased() == "@" + username.lowercased() { return .mention }
+            if ["@channel", "@here", "@all"].contains(term.lowercased()) { return .broadcast(term) }
+            return .keyword(term)
+        }
+    }
+
     func matches(_ text: String) -> Bool {
         pattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }

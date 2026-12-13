@@ -106,6 +106,11 @@ public final class MattermostClient: Sendable {
         }
     }
 
+    /// A DM can be starred even in teams with no visible regular channels.
+    public func favoriteTeamNames(userID: String) async throws -> [String: String] {
+        try await teams(for: userID).mapValues(\.displayName)
+    }
+
     private func teams(for userID: String) async throws -> [String: Team] {
         let teams: [Team] = try await get(["users", userID, "teams"])
         return Dictionary(teams.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

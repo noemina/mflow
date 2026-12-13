@@ -81,6 +81,8 @@ struct WorkspaceReadScope: Identifiable {
 @Observable
 final class ChatStore {
     let inbox = InboxStore()
+    var pendingFavorites: [String: [String: PendingFavorite]] = [:]
+    @ObservationIgnored var favoriteWrites: [String: Task<Void, Never>] = [:]
     let attachments: AttachmentStore
     let avatars = AvatarStore()
     let sentPosts = PassthroughSubject<MMPost, Never>()
@@ -315,6 +317,7 @@ final class ChatStore {
         let oldAccount = user?.id
         var eraseError: Error?
         client = nil
+        resetFavoriteWrites()
         avatars.configure(client: nil)
         emoji.configure(client: nil)
         MessageInline.clearCache()
@@ -461,6 +464,7 @@ final class ChatStore {
     }
 
     func refresh() async {
+        inbox.invalidateFavorites()
         dismissError()
         await reloadChannels()
         await reloadPosts()
@@ -1016,6 +1020,7 @@ extension ChatStore {
 
     private func activate(_ client: MattermostClient, user me: MMUser) {
         if self.client !== client {
+            resetFavoriteWrites()
             draftSync.cancel()
             draftConflicts = [:]
             draftSyncError = nil
@@ -1165,7 +1170,7 @@ extension ChatStore {
                         isOffline = false
                         retry = 1
                         // Initial channel discovery already schedules a full refresh.
-                        if confirmedMemberships { scheduleReconcile() }
+                        if confirmedMemberships { inbox.invalidateFavorites(); scheduleReconcile() }
                         Task { await self.drainQueue() }
                     }
                     await receive(event)
@@ -1228,6 +1233,18 @@ extension ChatStore {
 
     func receive(_ event: MMLiveEvent) async {
         switch event.event {
+        case "sidebar_category_updated":
+            guard let categories = event.updatedCategories else {
+                inbox.invalidateFavorites()
+                scheduleReconcile()
+                return
+            }
+            for category in categories where category.userID == user?.id && category.type == "favorites" {
+                inbox.acceptFavorites(Set(category.channelIDs ?? []), team: category.teamID)
+            }
+        case "sidebar_category_created", "sidebar_category_deleted", "added_to_team", "leave_team":
+            inbox.invalidateFavorites()
+            scheduleReconcile()
         case "emoji_added", "emoji_deleted":
             emoji.reset()
         case "typing":

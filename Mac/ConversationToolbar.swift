@@ -60,6 +60,7 @@ struct ConversationToolbar: ViewModifier {
     let route: JumpRoute
     @Binding var thread: String?
     var embedded = false
+    var sidebarTeam: String?
     let offersNewWindow: Bool
     let showFiles: (String) -> Void
     let open: (JumpRoute) -> Void
@@ -81,7 +82,9 @@ struct ConversationToolbar: ViewModifier {
                     if let channel {
                         HStack(spacing: 12) {
                             Spacer()
-                            if !channel.isDM { follow(channel) }
+                            favorite(channel)
+                            if !channel.isDM { inbox(channel) }
+                            alerts(channel)
                             search(channel)
                             pins(channel)
                             files(channel)
@@ -96,9 +99,11 @@ struct ConversationToolbar: ViewModifier {
             } else {
                 body.toolbar {
                     if let channel {
+                        ToolbarItem(id: "conversation.favorite") { favorite(channel) }
                         if !channel.isDM {
-                            ToolbarItem(id: "conversation.follow") { follow(channel) }
+                            ToolbarItem(id: "conversation.inbox") { inbox(channel) }
                         }
+                        ToolbarItem(id: "conversation.notifications") { alerts(channel) }
                         ToolbarItem(id: "conversation.search") { search(channel) }
                         ToolbarItem(id: "conversation.pins") { pins(channel) }
                         ToolbarItem(id: "conversation.files") { files(channel) }
@@ -118,8 +123,19 @@ struct ConversationToolbar: ViewModifier {
         .onChange(of: channel?.id) { _, _ in panels = ConversationPanels(); activity = nil }
     }
 
-    private func follow(_ channel: MMChannel) -> some View {
-        FollowLevelPicker(store: store.inbox, channel: channel).id(channel.id).labelStyle(.iconOnly)
+    private func favorite(_ channel: MMChannel) -> some View {
+        FavoriteControl(store: store, channel: channel, team: sidebarTeam, compact: true)
+            .id(channel.id).modifier(ConversationControlHover())
+    }
+
+    private func inbox(_ channel: MMChannel) -> some View {
+        InboxRulePicker(store: store.inbox, channel: channel, compact: true).id(channel.id)
+            .labelStyle(.iconOnly).modifier(ConversationControlHover())
+    }
+
+    private func alerts(_ channel: MMChannel) -> some View {
+        DesktopAlertPicker(store: store, channel: channel).id(channel.id)
+            .labelStyle(.iconOnly).modifier(ConversationControlHover())
     }
 
     private func search(_ channel: MMChannel) -> some View {

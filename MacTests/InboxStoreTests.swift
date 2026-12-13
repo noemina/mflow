@@ -166,6 +166,240 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(inbox.totalUnread, 1)
     }
 
+    @MainActor
+    private func favoriteStore(host: String, channels: [MMChannel]) async throws -> ChatStore {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let me = try user()
+        let store = ChatStore()
+        store.apply(WorkspaceSnapshot(user: me, channels: channels), client: client)
+        InboxTransport.state.withLock { $0[host, default: .init()].favoriteIDs = [] }
+        await store.inbox.refresh(client: client, user: me, channels: channels)
+        XCTAssertNil(store.inbox.errorMessage)
+        return store
+    }
+
+    @MainActor
+    private func waitForFavorite(_ condition: () -> Bool) async throws {
+        let end = ContinuousClock.now + .seconds(3)
+        while !condition() {
+            guard ContinuousClock.now < end else { throw TransferFailure("Timed out waiting for a favorite change") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @MainActor
+    func testOptimisticStarAndEchoOnlyLoadOneChannel() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let room = try channel("following")
+        let store = try await favoriteStore(host: host, channels: [room, channel("skim"), channel("direct", type: "D")])
+        let before = store.inbox.memberships
+        let gate = DispatchGroup()
+        gate.enter()
+        InboxTransport.state.withLock { $0[host]?.favoriteGate = gate }
+        let write = Task { await store.changeFavorite(room, teams: ["team"], adding: true) }
+        try await waitForFavorite { InboxTransport.state.withLock { $0[host]?.favoriteWrites.count == 1 } }
+        XCTAssertEqual(store.visibleFavorites.teams(for: room.id), ["team"])
+        XCTAssertTrue(store.inbox.favorites.teams(for: room.id).isEmpty, "Persisted snapshot waits for confirmation")
+        XCTAssertTrue(store.inbox.skimChannels.contains(room))
+        let echo = try decode(MMLiveEvent.self, ["event": "sidebar_category_updated",
+            "data": ["updatedCategories": #"[{"type":"favorites","user_id":"self","team_id":"team","channel_ids":["following"]}]"#]])
+        await store.receive(echo)
+        try await waitForFavorite { store.inbox.items.contains { $0.id == room.id && $0.explanations == [.favorite] } }
+        gate.leave()
+        await write.value
+        await store.receive(echo)
+        XCTAssertFalse(store.inbox.skimChannels.contains(room))
+        XCTAssertTrue(store.inbox.skimChannels.contains { $0.id == "skim" })
+        XCTAssertTrue(store.inbox.items.contains { $0.id == "direct" })
+        await store.changeFavorite(room, teams: ["team"], adding: false)
+        XCTAssertTrue(store.inbox.skimChannels.contains(room))
+        XCTAssertFalse(store.inbox.items.contains { $0.id == room.id })
+        XCTAssertEqual(store.inbox.memberships, before)
+        let state = try XCTUnwrap(InboxTransport.state.withLock { $0[host] })
+        XCTAssertEqual(state.pages, 1)
+        XCTAssertEqual(state.categoryReads, ["team", "team", "team"])
+        XCTAssertEqual(state.unreadLoads.sorted(), ["direct", "following", "following"])
+        XCTAssertTrue(state.actions.isEmpty)
+    }
+
+    @MainActor
+    func testUnfavoriteDuringOlderRefreshPreservesMentionsAndThread() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let room = try channel("following")
+        InboxTransport.state.withLock { $0[host, default: .init()].hasUndoFixture = true }
+        let store = try await favoriteStore(host: host, channels: [room])
+        let client = try XCTUnwrap(store.client)
+        let me = try XCTUnwrap(store.user)
+        await store.changeFavorite(room, teams: ["team"], adding: true)
+        try await waitForFavorite { store.inbox.items.contains { $0.kind == .following } }
+        let gate = DispatchGroup()
+        gate.enter()
+        InboxTransport.state.withLock { $0[host]?.followingGate = gate }
+        let refresh = Task { await store.inbox.refresh(client: client, user: me, channels: [room]) }
+        try await waitForFavorite { InboxTransport.state.withLock { $0[host]?.unreadLoads.count == 3 } }
+        await store.changeFavorite(room, teams: ["team"], adding: false)
+        XCTAssertEqual(store.inbox.items.first { $0.id == room.id }?.kind, .mentions)
+        gate.leave()
+        await refresh.value
+        XCTAssertTrue(store.visibleFavorites.teams(for: room.id).isEmpty)
+        XCTAssertEqual(store.inbox.items.first { $0.id == room.id }?.posts.map(\.id), ["p4000"])
+        XCTAssertEqual(store.inbox.items.first { $0.kind == .thread }?.id, "thread-root")
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.pages }, 2, "The older refresh should not need a retry")
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.unreadLoads.count }, 3)
+    }
+
+    @MainActor
+    func testFailedFavoriteRollsBackWithoutChangingInbox() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let room = try channel("skim")
+        let store = try await favoriteStore(host: host, channels: [room])
+        let gate = DispatchGroup()
+        gate.enter()
+        InboxTransport.state.withLock { $0[host]?.favoriteGate = gate; $0[host]?.failFavorite = true }
+        let write = Task { await store.changeFavorite(room, teams: ["team"], adding: true) }
+        try await waitForFavorite { store.visibleFavorites.teams(for: room.id) == ["team"] }
+        gate.leave()
+        await write.value
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertTrue(store.visibleFavorites.teams(for: room.id).isEmpty)
+        XCTAssertTrue(store.inbox.skimChannels.contains(room))
+        XCTAssertTrue(store.pendingFavorites.isEmpty)
+        XCTAssertTrue(store.favoriteWrites.isEmpty)
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.pages }, 1)
+    }
+
+    @MainActor
+    func testRapidFavoriteChangesSerializePerTeamAndKeepLatestIntent() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let dm = try channel("direct", type: "D")
+        let other = try channel("group", type: "G")
+        let store = try await favoriteStore(host: host, channels: [dm, other])
+        let gate = DispatchGroup()
+        gate.enter()
+        InboxTransport.state.withLock { $0[host]?.favoriteGate = gate }
+        let first = Task { await store.changeFavorite(dm, teams: ["team"], adding: true) }
+        try await waitForFavorite { InboxTransport.state.withLock { $0[host]?.favoriteWrites.count == 1 } }
+        let second = Task { await store.changeFavorite(other, teams: ["team"], adding: true) }
+        try await waitForFavorite { store.visibleFavorites.teams(for: other.id) == ["team"] }
+        let last = Task { await store.changeFavorite(dm, teams: ["team"], adding: false) }
+        try await waitForFavorite { store.visibleFavorites.teams(for: dm.id).isEmpty }
+        await store.changeFavorite(dm, teams: ["other"], adding: true)
+        XCTAssertEqual(store.visibleFavorites.teams(for: dm.id), ["other"])
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.categoryReads }, ["team", "team", "other"])
+        gate.leave()
+        await first.value
+        await second.value
+        await last.value
+        XCTAssertEqual(store.inbox.favorites.byTeam, ["team": ["group"], "other": ["direct"]])
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.favoriteWrites }, [["direct"], ["direct"], ["group", "direct"], ["group"]])
+        XCTAssertTrue(store.pendingFavorites.isEmpty)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testStarsAndInboxRulesAreIndependentOfNotifications() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let me = try decode(MMUser.self, ["id": host.filter(\.isLetter), "username": "sam"])
+        defer {
+            InboxTransport.state.withLock { $0[host] = nil }
+            UserDefaults.standard.removeObject(forKey: "inbox.settings." + me.id)
+        }
+        let channel = try channel("following")
+        let store = InboxStore()
+        func load() async { await store.refresh(client: client, user: me, channels: [channel]) }
+        await load()
+        XCTAssertEqual(store.items.first?.explanations, [.favorite])
+        let post = try XCTUnwrap(store.items.first?.posts.first)
+        let before = store.memberships[channel.id]
+        await store.setRule(.off, for: channel)
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertTrue(store.shouldNotify(post, in: channel, user: me))
+        XCTAssertEqual(store.memberships[channel.id], before)
+        XCTAssertEqual(store.favorites.teams(for: channel.id), ["team"])
+        let restored = InboxStore()
+        restored.restore(store.snapshot)
+        XCTAssertEqual(restored.rule(for: channel), .off)
+
+        await store.setRule(.automatic, for: channel)
+        XCTAssertEqual(store.items.first?.unreadCount, 2)
+        InboxTransport.state.withLock { $0[host, default: .init()].favoriteIDs = [] }
+        store.invalidateFavorites()
+        await load()
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertGreaterThan(store.unread(in: channel), 0)
+        XCTAssertEqual(store.memberships[channel.id]?.lastViewedAt, before?.lastViewedAt)
+        await store.setRule(.all, for: channel)
+        XCTAssertEqual(store.items.first?.explanations, [.override(.all)])
+        XCTAssertEqual(InboxTransport.state.withLock { $0[host]?.actions }, [])
+    }
+
+    @MainActor
+    func testOldFollowChoicesMigrateOnceAndMuteDoesNotOptOutOfInbox() async throws {
+        let account = UUID().uuidString
+        defer { UserDefaults.standard.removeObject(forKey: "inbox.settings." + account) }
+        let old = try InboxSnapshot(userID: account, memberships: [
+            "all": membership("all", level: .everything), "silent": membership("silent", level: .muted),
+            "quiet": membership("quiet", level: .quiet)], hasLoadedMemberships: true)
+        let store = InboxStore()
+        store.restore(old)
+        XCTAssertEqual(store.settings.rules, ["all": .all, "quiet": .directMentions])
+        await store.setRule(.automatic, for: try channel("all"))
+        store.restore(old)
+        XCTAssertEqual(store.settings.rules, ["quiet": .directMentions])
+        store.reset()
+        XCTAssertNil(store.settings.rules)
+    }
+
+    @MainActor
+    func testMutedFavoriteIncludesMessagesAndExplainsMatchesWithoutBanners() throws {
+        let me = try user()
+        let room = try channel("c")
+        let member = try membership(room.id, level: .muted)
+        let posts = [post("ordinary", text: "Running", time: 3), post("important", text: "@sam LHCb @here", time: 4)]
+        let item = try XCTUnwrap(InboxStore.channelItem(channel: room, member: member, posts: posts, user: me,
+                                                        keys: "LHCb", rule: .automatic, favorite: true, followedThreadIDs: []))
+        XCTAssertEqual(item.explanations, [.favorite, .mention, .keyword("LHCb"), .broadcast("@here")])
+        XCTAssertEqual(item.posts, posts)
+        let store = InboxStore()
+        store.restore(InboxSnapshot(userID: me.id, memberships: [room.id: member], items: [item],
+                                    favorites: FavoriteDirectory(byTeam: ["team": [room.id]])))
+        XCTAssertFalse(store.shouldNotify(posts[1], in: room, user: me))
+        XCTAssertEqual(store.conversationCount, 1)
+        XCTAssertEqual(store.totalUnread, 2)
+    }
+
+    func testSidebarUnionAndManualOrderingKeepHiddenRowsInPlace() throws {
+        let dm = try channel("dm", type: "D")
+        let group = try channel("group", type: "G")
+        let channels = try [channel("a"), channel("b"), channel("c"), dm, group]
+        var stars = FavoriteDirectory(byTeam: ["team": ["dm", "a", "b", "c"], "other": ["dm", "group"]])
+        var preferences = SidebarPreferences()
+        func rows(_ team: String?) -> SidebarRows {
+            SidebarRows(channels: channels, favorites: stars, team: team, preferences: preferences)
+        }
+        XCTAssertEqual(rows(nil).favorites.map(\.id), ["a", "b", "c", "dm", "group"])
+        XCTAssertTrue(rows(nil).direct.isEmpty)
+        XCTAssertTrue(rows(nil).channels.isEmpty)
+        XCTAssertEqual(rows("team").direct.map(\.id), ["group"])
+        stars.byTeam["team"]?.remove("dm")
+        XCTAssertEqual(stars.teams(for: "dm"), ["other"])
+        XCTAssertTrue(rows(nil).favorites.contains(dm))
+        XCTAssertTrue(rows("team").direct.contains(dm))
+        preferences.move(.favorites, visible: ["a", "c"], all: rows(nil).favorites.map(\.id), from: [1], to: 0)
+        XCTAssertEqual(rows(nil).favorites.map(\.id), ["c", "b", "a", "dm", "group"])
+        XCTAssertEqual(rows("team").favorites.map(\.id), ["c", "b", "a"])
+        XCTAssertEqual(try JSONDecoder().decode(SidebarPreferences.self, from: JSONEncoder().encode(preferences)), preferences)
+    }
+
     func testChannelFilterKeepsExactMentionsAndThreadOwnership() throws {
         let posts = [post("plain", text: "Unrelated", time: 7), post("old", text: "@sam", time: 2),
                      post("keyword", text: "Detector LHCb is live.", time: 3),
@@ -173,19 +407,19 @@ final class InboxStoreTests: XCTestCase {
                      post("direct", text: "Hi @Sam.", time: 4, root: "unfollowed"),
                      post("broadcast", text: "@here", time: 8), post("mine", text: "@sam", time: 9, author: "self"),
                      post("thread", text: "@sam please review", time: 6, root: "followed")]
-        func item(_ level: FollowLevel, _ type: String = "O") throws -> InboxItem? {
-            try InboxStore.channelItem(channel: channel("c", type: type), member: membership("c", level: level),
-                                       posts: posts, user: user(), keys: "LHCb", followedThreadIDs: ["followed"])
+        func item(_ level: InboxRule, _ type: String = "O") throws -> InboxItem? {
+            try InboxStore.channelItem(channel: channel("c", type: type), member: membership("c", level: .mentions),
+                                       posts: posts, user: user(), keys: "LHCb", rule: level, followedThreadIDs: ["followed"])
         }
         let mentions = try XCTUnwrap(item(.mentions))
         XCTAssertEqual(mentions.posts.map(\.id), ["keyword", "direct", "broadcast"])
         XCTAssertEqual(mentions.omittedCount, 2)
-        XCTAssertEqual(try item(.quiet)?.posts.map(\.id), ["direct", "thread"])
-        XCTAssertNil(try item(.muted))
-        XCTAssertEqual(try item(.everything)?.posts.map(\.id), ["keyword", "direct", "similar", "plain", "broadcast"])
+        XCTAssertEqual(try item(.directMentions)?.posts.map(\.id), ["direct", "thread"])
+        XCTAssertNil(try item(.off))
+        XCTAssertEqual(try item(.all)?.posts.map(\.id), ["keyword", "direct", "similar", "plain", "broadcast"])
         for type in ["D", "G"] {
-            XCTAssertEqual(try item(.muted, type)?.kind, .direct)
-            XCTAssertEqual(try item(.muted, type)?.posts.count, 5)
+            XCTAssertEqual(try item(.off, type)?.kind, .direct)
+            XCTAssertEqual(try item(.off, type)?.posts.count, 5)
         }
     }
 
@@ -194,11 +428,11 @@ final class InboxStoreTests: XCTestCase {
             "type": "system_join_channel", "message": "@sam joined.", "create_at": 3000])
         let mention = post("mention", text: "@sam hello", time: 4)
         let plain = post("plain", text: "Lee joined.", time: 5)
-        func item(_ level: FollowLevel, _ posts: [MMPost]) throws -> InboxItem? {
-            try InboxStore.channelItem(channel: channel("c"), member: membership("c", level: level),
-                                       posts: posts, user: user(), keys: "", followedThreadIDs: [])
+        func item(_ level: InboxRule, _ posts: [MMPost]) throws -> InboxItem? {
+            try InboxStore.channelItem(channel: channel("c"), member: membership("c", level: .mentions),
+                                       posts: posts, user: user(), keys: "", rule: level, followedThreadIDs: [])
         }
-        for level in FollowLevel.allCases {
+        for level in InboxRule.allCases {
             XCTAssertNil(try item(level, [join]))
         }
         let card = try XCTUnwrap(item(.mentions, [plain, mention, join]))
@@ -206,8 +440,8 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(card.unreadCount, 1)
         XCTAssertEqual(card.omittedCount, 1)
         XCTAssertEqual(card.openRoute, .message(channelID: "c", postID: "mention"))
-        XCTAssertEqual(try item(.quiet, [join, mention])?.transcript(), [mention])
-        XCTAssertEqual(try item(.everything, [join, plain])?.transcript(), [plain])
+        XCTAssertEqual(try item(.directMentions, [join, mention])?.transcript(), [mention])
+        XCTAssertEqual(try item(.all, [join, plain])?.transcript(), [plain])
         XCTAssertEqual(card.firstUnreadPostID, "join", "Undo preserves the server read boundary")
 
         var cached = InboxSnapshot()
@@ -856,6 +1090,12 @@ final class InboxStoreTests: XCTestCase {
 final class InboxTransport: URLProtocol {
     struct State {
         var failFollowing = false; var actions: [String] = []; var delayFirstPage = false; var pages = 0
+        var favoriteIDs: [String]?
+        var favoriteGate: DispatchGroup?
+        var failFavorite = false
+        var categoryReads: [String] = []
+        var favoriteWrites: [[String]] = []
+        var unreadLoads: [String] = []
         var hasUndoFixture = false
         var failUnread = false
         var unreadPaths: [String] = []
@@ -939,6 +1179,37 @@ final class InboxTransport: URLProtocol {
                 json = [InboxStoreTests.membershipJSON("direct", level: .muted),
                         InboxStoreTests.membershipJSON("following", level: undoFixture ? .mentions : .everything),
                         skim]
+            case "teams": json = [["id": "team", "display_name": "Team"]]
+            case "categories":
+                let team = path[path.count - 3]
+                let key = url.host!
+                if request.httpMethod == "PUT" {
+                    let stream = request.httpBody.map(InputStream.init(data:)) ?? request.httpBodyStream!
+                    stream.open()
+                    defer { stream.close() }
+                    let body = try! JSONSerialization.jsonObject(with: stream) as! [[String: Any]]
+                    let ids = body.first { $0["type"] as? String == "favorites" }!["channel_ids"] as! [String]
+                    let fail = Self.state.withLock { states in
+                        states[key, default: .init()].favoriteWrites.append(ids)
+                        if states[key]?.failFavorite == true { return true }
+                        if team == "team" { states[key]?.favoriteIDs = ids }
+                        return false
+                    }
+                    if fail { status = 503; json = ["message": "Try again"] } else { json = body }
+                } else {
+                    let favorites = Self.state.withLock { states -> [String] in
+                        states[key, default: .init()].categoryReads.append(team)
+                        return team == "team" ? states[key]?.favoriteIDs ?? (undoFixture ? [] : ["following"]) : []
+                    }
+                    func category(_ type: String, _ ids: [String]) -> [String: Any] {
+                        ["type": type, "team_id": team, "user_id": "self", "channel_ids": ids]
+                    }
+                    json = ["categories": [
+                        category("favorites", favorites),
+                        category("channels", ["following", "skim"].filter { !favorites.contains($0) }),
+                        category("direct_messages", ["direct", "group"].filter { !favorites.contains($0) })
+                    ]]
+                }
             case "preferences": json = []
             case "threads":
                 let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
@@ -953,6 +1224,7 @@ final class InboxTransport: URLProtocol {
             case "ids": json = [["id": "peer", "username": "alex"]]
             case "unread":
                 let channel = path[path.count - 3]
+                Self.state.withLock { $0[url.host!, default: .init()].unreadLoads.append(channel) }
                 if channel == "following", Self.state.withLock({ $0[url.host!]?.failFollowing ?? false }) {
                     status = 503; json = ["message": "Temporary disruption"]
                 } else {
@@ -974,7 +1246,10 @@ final class InboxTransport: URLProtocol {
             self.client?.urlProtocol(self, didLoad: data)
             self.client?.urlProtocolDidFinishLoading(self)
         }
-        if path.contains("following"), url.lastPathComponent == "unread",
+        if request.httpMethod == "PUT", url.lastPathComponent == "categories", path.contains("team"),
+           let gate = Self.state.withLock({ $0[url.host!]?.favoriteGate }) {
+            gate.notify(queue: .global(), work: DispatchWorkItem(block: finish))
+        } else if path.contains("following"), url.lastPathComponent == "unread",
            let gate = Self.state.withLock({ $0[url.host!]?.followingGate }) {
             gate.notify(queue: .global(), work: DispatchWorkItem(block: finish))
         } else {

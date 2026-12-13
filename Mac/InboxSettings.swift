@@ -1,86 +1,6 @@
 import MFlowCore
 import SwiftUI
 
-extension FollowLevel {
-    var title: String {
-        switch self {
-        case .everything: "Follow everything"
-        case .mentions: "Mentions and threads"
-        case .quiet: "Quiet"
-        case .muted: "Muted"
-        }
-    }
-    var symbol: String {
-        switch self { case .everything: "bell.fill"; case .mentions: "at"; case .quiet: "bell.badge"; case .muted: "bell.slash" }
-    }
-    var explanation: String {
-        switch self {
-        case .everything: "Every message appears in your Inbox. New threads are followed automatically."
-        case .mentions: "Mentions, keywords and followed threads appear in your Inbox."
-        case .quiet: "Only direct @mentions appear in your Inbox. The channel stays unbolded."
-        case .muted: "The channel stays quiet and moves to the bottom of the sidebar."
-        }
-    }
-    fileprivate var shortcut: KeyEquivalent {
-        switch self { case .everything: "1"; case .mentions: "2"; case .quiet: "3"; case .muted: "4" }
-    }
-}
-
-struct FollowLevelPicker: View {
-    let store: InboxStore
-    let channel: MMChannel
-    @State private var open = false
-    @State private var saving = false
-    var body: some View {
-        if !InboxStore.isDirect(channel) {
-            let current = store.level(for: channel)
-            Button { open.toggle() } label: { Label(current.title, systemImage: current.symbol) }
-                .modifier(ConversationControlHover())
-                .disabled(store.memberships[channel.id] == nil || saving)
-                .help("Choose what reaches your Inbox")
-                .popover(isPresented: $open) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("# " + channel.displayName).font(.headline)
-                        Text("Choose what reaches your Inbox.").font(.callout).foregroundStyle(.secondary)
-                        ForEach(Array(FollowLevel.allCases.enumerated()), id: \.element) { index, level in
-                            Button { apply(level) } label: {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: current == level ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(current == level ? Color.accentColor : .secondary)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(level.title).fontWeight(.semibold)
-                                        Text(level.explanation).font(.callout).foregroundStyle(.secondary)
-                                    }.frame(maxWidth: .infinity, alignment: .leading)
-                                    Text("⌥⌘\(index + 1)").font(.caption).foregroundStyle(.secondary)
-                                }.padding(10).contentShape(Rectangle())
-                                    .background(current == level ? Color.accentColor.opacity(0.1) : .clear,
-                                                in: RoundedRectangle(cornerRadius: 9))
-                                    .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(current == level ? Color.accentColor : .secondary.opacity(0.22)) }
-                            }.buttonStyle(.plain).disabled(saving)
-                        }
-                        if let problem = store.errorMessage {
-                            Text(verbatim: problem).foregroundStyle(.red).font(.callout)
-                        }
-                    }.padding(16).frame(width: 350)
-                }
-                .background {
-                    ForEach(FollowLevel.allCases, id: \.self) { level in
-                        Button(level.title) { apply(level) }.keyboardShortcut(level.shortcut, modifiers: [.option, .command])
-                    }.frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
-                }
-        }
-    }
-    private func apply(_ level: FollowLevel) {
-        guard !saving else { return }
-        saving = true
-        Task {
-            await store.setLevel(level, for: channel)
-            saving = false
-            if store.level(for: channel) == level { open = false }
-        }
-    }
-}
-
 struct InboxSettingsView: View {
     @Bindable var store: InboxStore
     @State private var keywordDraft = ""
@@ -89,9 +9,8 @@ struct InboxSettingsView: View {
         Form {
             Section("Inbox") {
                 LabeledContent("Direct and group messages", value: "Always in Inbox")
-                Picker("Channels I join", selection: $store.settings.newChannelLevel) {
-                    ForEach(FollowLevel.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
+                Text("Automatic includes all messages from favorites, plus mentions and followed threads from other channels. Use the tray in a channel to change its Inbox setting on this Mac.")
+                    .font(.callout).foregroundStyle(.secondary)
                 Picker("Order", selection: $store.settings.directFirst) {
                     Text("Direct first, then oldest unread").tag(true); Text("Oldest unread first").tag(false)
                 }
@@ -125,5 +44,86 @@ struct InboxSettingsView: View {
         guard !isSaving else { return }
         isSaving = true
         Task { await store.updateKeywords(keywordDraft); isSaving = false }
+    }
+}
+
+struct InboxRulePicker: View {
+    let store: InboxStore
+    let channel: MMChannel
+    var compact = false
+
+    var body: some View {
+        let rule = store.rule(for: channel)
+        let automatic = InboxRule.automatic.resolved(favorite: store.favorites.byTeam[channel.teamID]?.contains(channel.id) == true, direct: false)
+        Menu {
+            Picker("Include in Inbox on this Mac", selection: Binding(get: { rule }, set: { value in
+                Task { await store.setRule(value, for: channel) }
+            })) {
+                ForEach(InboxRule.allCases, id: \.self) { option in
+                    Text(option == .automatic ? "Automatic · \(automatic.title)" : option.title).tag(option)
+                }
+            }.pickerStyle(.inline)
+        } label: {
+            Label(compact ? "Inbox" : "Inbox · \(rule.title)", systemImage: rule == .off ? "tray" : "tray.fill")
+        }
+        .menuIndicator(compact ? .hidden : .visible)
+        .background {
+            if compact {
+                ForEach(Array(InboxRule.allCases.enumerated()), id: \.element) { index, option in
+                    Button(option.title) { Task { await store.setRule(option, for: channel) } }
+                        .keyboardShortcut(KeyEquivalent(Character(String(index))), modifiers: [.option, .command])
+                }.frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+            }
+        }
+        .help("Inbox on this Mac · \(rule == .automatic ? "Automatic · " + automatic.title : rule.title)")
+    }
+}
+
+struct DesktopAlertPicker: View {
+    let store: ChatStore
+    let channel: MMChannel
+
+    var body: some View {
+        let inbox = store.inbox
+        let properties = inbox.memberships[channel.id]?.notifyProps ?? [:]
+        let current = DesktopAlerts(props: properties)
+        let muted = current == .inherited && properties["mark_unread"] == "mention"
+        Menu {
+            if muted { Text("Muted in Mattermost") }
+            Picker("Mattermost desktop notifications", selection: Binding(get: { current }, set: { value in
+                Task { await inbox.setDesktopAlerts(value, for: channel) }
+            })) {
+                ForEach(DesktopAlerts.allCases, id: \.self) { alert in Text(alert.title).tag(alert) }
+            }.pickerStyle(.inline)
+        } label: {
+            Label("Desktop notifications", systemImage: muted || current == .none ? "bell.slash" : "bell")
+        }.menuIndicator(.hidden)
+        .disabled(store.isOffline || inbox.savingNotifications || inbox.memberships[channel.id] == nil)
+        .help("Mattermost desktop notifications · \(current.title)")
+    }
+}
+
+struct InboxExplanation: View {
+    let store: ChatStore
+    let item: InboxItem
+    @State private var open = false
+
+    var body: some View {
+        Button("Why is this in my Inbox?", systemImage: "info.circle") { open.toggle() }
+            .labelStyle(.iconOnly).buttonStyle(.borderless)
+            .help(item.explanations.map(\.explanation).joined(separator: "\n"))
+            .popover(isPresented: $open) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Why this is in your Inbox").font(.headline)
+                    ForEach(item.explanations, id: \.self) { reason in
+                        Text(reason.explanation).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !item.channel.isDM {
+                        Divider()
+                        InboxRulePicker(store: store.inbox, channel: item.channel)
+                        FavoriteControl(store: store, channel: item.channel)
+                    }
+                }.frame(width: 270, alignment: .leading).padding(16)
+            }
     }
 }

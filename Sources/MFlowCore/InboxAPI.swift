@@ -113,6 +113,10 @@ extension MattermostClient {
         }
     }
 
+    public func updateDesktopNotifications(_ value: String, in channelID: String, userID: String) async throws {
+        try await updateFollowLevel(["desktop": value], in: channelID, userID: userID)
+    }
+
     public func updateFollowLevel(_ props: [String: String], in channelID: String, userID: String) async throws {
         _ = try await request(["channels", channelID, "members", userID, "notify_props"], method: "PUT",
                               body: JSONEncoder().encode(props))

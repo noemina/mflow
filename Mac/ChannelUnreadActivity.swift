@@ -156,9 +156,8 @@ struct UnreadActivityRows {
         let cardIDs = Set(cardPosts.map(\.id))
         var mentionIDs = Set(cards.filter { $0.kind == .mentions }.flatMap(\.posts).map(\.id))
         if reportedMentions > 0, let membership, let user = request.user {
-            let level = FollowLevel(notifications: membership.notifyProps, globalDesktop: user.notifyProps?["desktop"])
             let match = InboxMentionMatcher(user: user, keywords: user.mentionKeys.joined(separator: ","),
-                                            directOnly: level == .quiet, broadcast: membership.notifyProps["ignore_channel_mentions"] != "on")
+                                            directOnly: false, broadcast: membership.notifyProps["ignore_channel_mentions"] != "on")
             for post in byID.values where post.userID != user.id && post.createdAt > membership.lastViewedAt && match.matches(post.message) {
                 mentionIDs.insert(post.id)
             }

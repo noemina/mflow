@@ -6,6 +6,21 @@ public struct MMLiveEvent: Decodable, Sendable {
     private let broadcast: Audience?
     public var channelID: String? { broadcast?.channelID?.isEmpty == false ? broadcast?.channelID : data?.channelID }
     public var userID: String? { data?.userID }
+    /// The server sends the changed categories as a JSON string, including
+    /// the complete Favorites category when a channel moves into or out of it.
+    public struct CategoryUpdate: Decodable, Sendable {
+        public let teamID: String
+        public let userID: String
+        public let type: String
+        public let channelIDs: [String]?
+        enum CodingKeys: String, CodingKey {
+            case teamID = "team_id", userID = "user_id", type, channelIDs = "channel_ids"
+        }
+    }
+    public var updatedCategories: [CategoryUpdate]? {
+        guard let text = data?.updatedCategories else { return nil }
+        return try? JSONDecoder().decode([CategoryUpdate].self, from: Data(text.utf8))
+    }
     public var post: MMPost? {
         guard let text = data?.post else { return nil }
         let decoder = JSONDecoder()
@@ -20,7 +35,8 @@ public struct MMLiveEvent: Decodable, Sendable {
         let channelID: String?
         let userID: String?
         let post: String?
-        enum CodingKeys: String, CodingKey { case channelID = "channel_id", userID = "user_id", post }
+        let updatedCategories: String?
+        enum CodingKeys: String, CodingKey { case channelID = "channel_id", userID = "user_id", post, updatedCategories }
     }
 }
 

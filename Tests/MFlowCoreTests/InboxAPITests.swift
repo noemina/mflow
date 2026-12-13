@@ -35,7 +35,7 @@ final class InboxAPITests: XCTestCase {
         XCTAssertEqual(thread.last?.id, "reply102")
         try await client.markThreadUnread("root", teamID: "team", userID: "user", from: "p4")
         try await client.markThreadRead("root", teamID: "team", userID: "user", through: Date(timeIntervalSince1970: 4))
-        try await client.updateFollowLevel(FollowLevel.quiet.applying(to: [:]), in: "channel", userID: "user")
+        try await client.updateDesktopNotifications("none", in: "channel", userID: "user")
     }
 
     func testChannelActivityFindsUnfollowedRepliesAcrossPagesUsingTheCapturedCursor() async throws {
@@ -139,8 +139,14 @@ private final class InboxAPIFixture: URLProtocol {
                 json = page([post("root", time: 1)] + (2...100).map { post("reply" + String($0), time: $0, root: "root") })
             }
         case "/api/v4/users/user/teams/team/threads/root/set_unread/p4": XCTAssertEqual(request.httpMethod, "POST")
-        case "/api/v4/users/user/teams/team/threads/root/read/4000",
-             "/api/v4/channels/channel/members/user/notify_props": XCTAssertEqual(request.httpMethod, "PUT")
+        case "/api/v4/users/user/teams/team/threads/root/read/4000": XCTAssertEqual(request.httpMethod, "PUT")
+        case "/api/v4/channels/channel/members/user/notify_props":
+            XCTAssertEqual(request.httpMethod, "PUT")
+            let stream = request.httpBody.map(InputStream.init(data:)) ?? request.httpBodyStream!
+            stream.open()
+            defer { stream.close() }
+            let changes = try? JSONSerialization.jsonObject(with: stream) as? [String: String]
+            XCTAssertEqual(changes, ["desktop": "none"])
         default: XCTFail("Unexpected request: " + url.path)
         }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!

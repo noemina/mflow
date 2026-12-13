@@ -255,6 +255,8 @@ private final class ReadReceiptTransport: URLProtocol {
                                 "mention_count": 0, "notify_props": ["desktop": "mention"]])
             }
             json = members
+        case "/api/v4/users/me/teams": json = [["id": "lab", "display_name": "Lab"]]
+        case "/api/v4/users/me/teams/lab/channels/categories": json = ["categories": [["type": "favorites", "channel_ids": ["science"]] as [String: Any]]]
         case "/api/v4/users/me/preferences": json = []
         case "/api/v4/users/me/teams/lab/threads": json = ["threads": []]
         case "/api/v4/channels/science/stats", "/api/v4/channels/review/stats": json = ["member_count": 2]

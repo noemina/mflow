@@ -12,7 +12,7 @@ extension ChatStore {
     var activityByTeam: [String: TeamActivity] {
         var result: [String: TeamActivity] = [:]
         for channel in sidebarChannels where !channel.teamID.isEmpty {
-            let level = inbox.level(for: channel)
+            let level = inbox.sidebarLevel(for: channel)
             guard level != .muted else { continue }
             result[channel.teamID, default: TeamActivity()].mentions += inbox.mentions(in: channel)
             if level != .quiet, inbox.unread(in: channel) > 0 || inbox.unreadThreadReplies(in: channel) > 0 {

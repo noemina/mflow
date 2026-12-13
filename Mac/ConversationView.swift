@@ -183,7 +183,7 @@ struct SidebarChannelActivity: Equatable {
     @MainActor init(channel: MMChannel, inbox: InboxStore) {
         self.init(unread: inbox.unread(in: channel), mentions: inbox.mentions(in: channel),
                   threadReplies: inbox.unreadThreadReplies(in: channel), markedUnread: inbox.snapshot.keptUnread?.contains(channel.id) == true,
-                  level: inbox.level(for: channel), isDM: channel.isDM)
+                  level: inbox.sidebarLevel(for: channel), isDM: channel.isDM)
     }
 
     var description: Text? {
@@ -262,6 +262,7 @@ struct ConversationView: View {
         .navigationSplitViewStyle(.balanced)
         .messageReferenceNavigation(store: store) { open($0, .current) }
         .modifier(ConversationToolbar(store: store, route: currentPlace.route, thread: $inspectedThread,
+                                      sidebarTeam: store.workspaceTeams.first { $0.id == teamID }?.id,
                                       offersNewWindow: true, showFiles: { id in scopedFiles = id; store.navigate(.files) },
                                       open: { open($0, .current) }))
         .navigationHistory(at: currentPlace) { place in
@@ -314,18 +315,9 @@ struct ConversationView: View {
     private var sidebar: some View {
         let teams = store.workspaceTeams
         let currentTeam = teams.first { $0.id == teamID }
-        let teamBadges = currentTeam == nil ? Dictionary(uniqueKeysWithValues: teams.map { ($0.id, $0) }) : [:]
-        let scoped = currentTeam.map { team in store.sidebarChannels.filter { $0.teamID == team.id } } ?? store.sidebarChannels
-        let direct = store.sidebarDirect
-        let sections = Dictionary(grouping: scoped) { channel -> FollowLevel in
-            switch store.inbox.level(for: channel) {
-            case .everything: FollowLevel.everything
-            case .muted: .muted
-            case .quiet, .mentions: .mentions
-            }
-        }
-        let followed = sections[.everything, default: []]
-        let remaining = sections[.mentions, default: []] + sections[.muted, default: []]
+        let rows = SidebarRows(channels: store.channels, favorites: store.visibleFavorites,
+                               team: currentTeam?.id, preferences: layout)
+        let groups = layout.groups.filter { !rows[$0].isEmpty }
         return List(selection: Binding<WorkspaceDestination?>(
             get: { selectedSidebarDestination },
             set: { value in
@@ -346,40 +338,17 @@ struct ConversationView: View {
                     shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)
                 }
             }
-            if !followed.isEmpty {
-                Section("Following") { ForEach(followed) { channelRow($0, teamBadge: teamBadges[$0.teamID]) } }
+            if store.inbox.favoritesIncomplete {
+                Button("Refresh Favorites", systemImage: "exclamationmark.triangle") {
+                    Task { await store.refresh() }
+                }.help("Some teams’ favorites couldn’t be refreshed. Retry now.")
             }
-            if !direct.isEmpty {
-                let shown = visibleDirect(direct)
-                Section("Direct messages") {
-                    ForEach(shown) { channelRow($0) }
-                    if shown.count < direct.count || showAllDirect {
-                        disclosure(showAllDirect ? "Show fewer" : "\(direct.count - shown.count) more", open: showAllDirect) { showAllDirect.toggle() }
-                    }
-                }
-            }
-            if !remaining.isEmpty {
-                let quiet = Set(remaining.filter(isQuiet).map(\.id))
-                Section {
-                    ForEach(remaining.filter { showQuiet || !quiet.contains($0.id) }) { channel in
-                        channelRow(channel, teamBadge: teamBadges[channel.teamID])
-                    }
-                    if !quiet.isEmpty {
-                        disclosure(showQuiet ? "Hide quiet channels" : "^[\(quiet.count) quiet channel](inflect: true)", open: showQuiet) { showQuiet.toggle() }
-                    }
-                } header: {
-                    HStack {
-                        Text("Channels")
-                        Spacer()
-                        Menu {
-                            Button("Mark All as Read…", systemImage: "envelope.open") {
-                                store.requestRead(WorkspaceReadScope(channels: remaining, team: currentTeam))
-                            }.disabled(store.isOffline || store.markingTeamRead)
-                        } label: { Label("Channel actions", systemImage: "ellipsis") }
-                        .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden)
-                        .fixedSize().help("Channel actions")
-                    }
-                }
+            ForEach(groups, id: \.self) { group in
+                sidebarGroup(group, channels: rows[group], team: currentTeam)
+            }.onMove { offsets, destination in
+                var updated = groups
+                updated.move(fromOffsets: offsets, toOffset: destination)
+                layout.groups = updated + layout.groups.filter { !groups.contains($0) }
             }
         }.listStyle(.sidebar)
         .contentMargins(.top, 8, for: .scrollContent)
@@ -461,6 +430,53 @@ struct ConversationView: View {
         return store.isConnected ? "Live" : (store.isOffline ? "Offline" : "Connecting…")
     }
     /// The most recent conversations, plus any that are unread or open.
+    private var layout: SidebarPreferences {
+        get { store.inbox.settings.sidebar ?? SidebarPreferences() }
+        nonmutating set { store.inbox.settings.sidebar = newValue }
+    }
+
+    private func sidebarGroup(_ group: SidebarGroup, channels: [MMChannel], team: WorkspaceTeam?) -> some View {
+        let teams = team == nil ? Dictionary(uniqueKeysWithValues: store.workspaceTeams.map { ($0.id, $0) }) : [:]
+        let quiet = group == .channels ? Set(channels.filter(isQuiet).map(\.id)) : []
+        let visible = group == .direct ? visibleDirect(channels) : channels.filter { showQuiet || !quiet.contains($0.id) }
+        return Section {
+            ForEach(visible) { channel in
+                channelRow(channel, teamBadge: teams[channel.teamID], team: team?.id)
+            }.onMove { offsets, destination in
+                let all = SidebarRows(channels: store.channels, favorites: store.visibleFavorites, team: nil, preferences: layout)
+                layout.move(group, visible: visible.map(\.id), all: all[group].map(\.id), from: offsets, to: destination)
+            }
+            if group == .direct && (visible.count < channels.count || showAllDirect) {
+                disclosure(showAllDirect ? "Show fewer" : "\(channels.count - visible.count) more", open: showAllDirect) { showAllDirect.toggle() }
+            }
+            if !quiet.isEmpty {
+                disclosure(showQuiet ? "Hide caught-up channels" : "^[\(quiet.count) caught-up channel](inflect: true)", open: showQuiet) { showQuiet.toggle() }
+            }
+        } header: {
+            HStack {
+                Text(group.rawValue)
+                Spacer()
+                Menu {
+                    Picker("Sort by", selection: Binding(get: { layout.sort(for: group) }, set: { layout.sorting[group] = $0 })) {
+                        ForEach(SidebarSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    if let index = layout.groups.firstIndex(of: group) {
+                        Button("Move Section Up") { layout.groups.swapAt(index, index - 1) }.disabled(index == 0)
+                        Button("Move Section Down") { layout.groups.swapAt(index, index + 1) }.disabled(index + 1 == layout.groups.count)
+                    }
+                    if group == .channels {
+                        Divider()
+                        Button("Mark All as Read…", systemImage: "envelope.open") {
+                            store.requestRead(WorkspaceReadScope(channels: channels, team: team))
+                        }.disabled(store.isOffline || store.markingTeamRead)
+                    }
+                } label: { Label("\(group.rawValue) actions", systemImage: "ellipsis") }
+                .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help("\(group.rawValue) actions")
+            }
+        }
+    }
+
     private func visibleDirect(_ direct: [MMChannel]) -> [MMChannel] {
         if showAllDirect { return direct }
         return direct.enumerated().filter { index, channel in
@@ -493,8 +509,8 @@ struct ConversationView: View {
             }
         }.sidebarRoute(route, current: selectedSidebarDestination)
     }
-    private func channelRow(_ channel: MMChannel, teamBadge: WorkspaceTeam? = nil) -> some View {
-        let muted = !channel.isDM && store.inbox.level(for: channel) == .muted
+    private func channelRow(_ channel: MMChannel, teamBadge: WorkspaceTeam?, team: String?) -> some View {
+        let muted = !channel.isDM && store.inbox.sidebarLevel(for: channel) == .muted
         let activity = SidebarChannelActivity(channel: channel, inbox: store.inbox)
         let reason = activity.description
         return HStack(spacing: 7) {
@@ -527,6 +543,9 @@ struct ConversationView: View {
             .sidebarRoute(.channel(channel.id), current: store.navigation)
             .accessibilityHint(Text(verbatim: teamBadge?.name ?? ""))
             .contextMenu {
+                FavoriteControl(store: store, channel: channel, team: team)
+                if !channel.isDM { InboxRulePicker(store: store.inbox, channel: channel) }
+                Divider()
                 MarkMessageUnreadButton(store: store, channel: channel)
                 if store.inbox.unread(in: channel) > 0 {
                     MarkConversationReadButton(store: store, channel: channel)
