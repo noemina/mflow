@@ -92,6 +92,19 @@ private struct SidebarSelectionAppearance: NSViewRepresentable {
     func updateNSView(_ nsView: Anchor, context: Context) {}
 }
 
+extension WorkspaceDestination {
+    var windowRoute: JumpRoute {
+        switch self {
+        case .inbox: .inbox
+        case .threads: .threads
+        case .files: .files
+        case .drafts: .drafts
+        case .saved: .saved
+        case .channel(let id): .channel(id)
+        }
+    }
+}
+
 private extension View {
     func sidebarRoute(_ route: WorkspaceDestination, current: WorkspaceDestination?) -> some View {
         padding(.horizontal, 7).padding(.vertical, 4)
@@ -351,6 +364,11 @@ struct ConversationView: View {
                 layout.groups = updated + layout.groups.filter { !groups.contains($0) }
             }
         }.listStyle(.sidebar)
+        .contextMenu(forSelectionType: WorkspaceDestination.self) { _ in
+            // Individual rows supply their own menus.
+        } primaryAction: { selection in
+            if let row = selection.first { open(row.windowRoute, .window) }
+        }
         .contentMargins(.top, 8, for: .scrollContent)
         .scrollEdgeEffectStyle(.hard, for: .top)
         .safeAreaBar(edge: .top, spacing: 4) {
@@ -516,7 +534,7 @@ struct ConversationView: View {
         return HStack(spacing: 7) {
             if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: store.user.flatMap { channel.directPartnerID(for: $0.id) }) }
             else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
-            Text(verbatim: channel.workspaceTitle).lineLimit(1).authorLink(store.user.flatMap { channel.directPartnerID(for: $0.id) } ?? "").fontWeight(activity.emphasized ? .semibold : .regular)
+            Text(verbatim: channel.workspaceTitle).lineLimit(1).authorHover(store.user.flatMap { channel.directPartnerID(for: $0.id) }).fontWeight(activity.emphasized ? .semibold : .regular)
             Spacer(minLength: 0)
             ChannelUnreadButton(store: store, channel: channel, reason: reason, open: { open($0, .current) }) {
                 HStack(spacing: 4) {
@@ -552,7 +570,6 @@ struct ConversationView: View {
                 }
                 Divider()
                 OpenConversationWindowButton(route: .channel(channel.id))
-                Button("Open Beside") { open(.channel(channel.id), .beside) }
             }
     }
 
@@ -597,10 +614,7 @@ struct ConversationView: View {
 
     private var currentPlace: WorkspacePlace {
         switch store.navigation {
-        case .inbox: WorkspacePlace(route: .inbox)
-        case .threads: WorkspacePlace(route: .threads)
-        case .drafts: WorkspacePlace(route: .drafts)
-        case .saved: WorkspacePlace(route: .saved)
+        case .inbox, .threads, .drafts, .saved: WorkspacePlace(route: store.navigation.windowRoute)
         case .files: WorkspacePlace(route: .files, filesChannelID: scopedFiles)
         case let .channel(id):
             WorkspacePlace(route: store.jumpPostID.map { .message(channelID: id, postID: $0) } ?? .channel(id),

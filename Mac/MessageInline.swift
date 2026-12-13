@@ -265,6 +265,18 @@ private struct LinkPointer: ViewModifier {
 }
 
 extension View {
+    func authorHover(_ id: String?) -> some View {
+        overlay {
+            if let id, !id.isEmpty {
+                GeometryReader { proxy in
+                    LinkTracking(regions: [.init(url: MessageReference.author(id).url,
+                                                 rect: CGRect(origin: .zero, size: proxy.size))], mode: .author)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+            }
+        }
+    }
+
     @ViewBuilder func authorLink(_ id: String) -> some View {
         if id.isEmpty { self }
         else { modifier(AuthorLink(id: id)) }
@@ -278,14 +290,14 @@ private struct AuthorLink: ViewModifier {
         let url = MessageReference.author(id).url
         Button { openURL(url) } label: { content }
         .buttonStyle(.plain)
-        .overlay {
-            GeometryReader { proxy in
-                LinkTracking(regions: [.init(url: url, rect: CGRect(origin: .zero, size: proxy.size))], mode: .author)
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-            }
-        }
+        .authorHover(id)
         .accessibilityAddTraits(.isLink)
         .accessibilityHint("Open direct message")
+        .contextMenu {
+            Button("Open in New Window", systemImage: "macwindow.badge.plus") {
+                openURL(MessageReference.author(id).newWindowURL)
+            }
+        }
     }
 }
 
@@ -368,6 +380,24 @@ final class MessageLinkTrackingView: NSView {
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        guard interactiveRect.contains(point),
+              let url = regions.first(where: { $0.rect.contains(point) })?.url,
+              let reference = MessageReference(url: url) else { return super.menu(for: event) }
+        profileHover?.dismiss()
+        let menu = NSMenu()
+        let item = menu.addItem(withTitle: String(localized: "Open in New Window"),
+                                action: #selector(openReferenceWindow(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = reference.newWindowURL
+        return menu
+    }
+
+    @objc private func openReferenceWindow(_ item: NSMenuItem) {
+        if let url = item.representedObject as? URL { activate?(url) }
+    }
 
     override func mouseDown(with event: NSEvent) {
         mouseDownEvent = event

@@ -53,6 +53,10 @@ extension MattermostClient {
         try await download(["files", id], to: destination, accept: "*/*", onTaskCreated: onTaskCreated)
     }
 
+    public func downloadPreview(_ id: String, to destination: URL) async throws {
+        try await download(["files", id, "preview"], to: destination, accept: "image/*", onTaskCreated: nil)
+    }
+
     public func downloadThumbnail(_ id: String, to destination: URL) async throws {
         try await download(["files", id, "thumbnail"], to: destination, accept: "image/*", onTaskCreated: nil)
     }

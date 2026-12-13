@@ -97,6 +97,36 @@ final class AttachmentTransferPolicyTests: XCTestCase {
         XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/image/thumbnail"])
     }
 
+    func testInlineImageRequestsOnlyPreview() async throws {
+        let fixture = try fixture()
+        await fixture.store.prepare(fixture.image, preferPreview: true)
+        XCTAssertNotNil(fixture.store.thumbnailURL(for: fixture.image))
+        XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/image/preview"])
+    }
+
+    func testInlineImageUpgradesCachedThumbnailAndReusesPreview() async throws {
+        let fixture = try fixture()
+        await fixture.store.prepare(fixture.image)
+        let icon = try XCTUnwrap(fixture.store.thumbnailURLs[fixture.image.id])
+        for _ in 0..<2 {
+            let lease = await fixture.store.acquireVisibleThumbnail(fixture.image, allowOriginal: true, preferPreview: true)
+            let preview = try XCTUnwrap(lease)
+            XCTAssertNotEqual(preview.url, icon)
+            XCTAssertNotNil(NSImage(contentsOf: preview.url))
+            preview.release()
+        }
+        XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/image/thumbnail", "/api/v4/files/image/preview"])
+    }
+
+    func testMissingPreviewFallsBackToThumbnailWithoutOriginal() async throws {
+        let fixture = try fixture()
+        let image = MMFile(id: "small", name: "small.png", size: 120, mimeType: "image/png", fileExtension: "png")
+        await fixture.store.prepare(image, preferPreview: true)
+        await fixture.store.prepare(image, preferPreview: true)
+        XCTAssertNotNil(fixture.store.thumbnailURLs[image.id])
+        XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/small/preview", "/api/v4/files/small/thumbnail"])
+    }
+
     func testNotificationsAndFilteredResultsNeverTriggerFullPDFDownload() async throws {
         let fixture = try fixture()
         let found = try await fixture.store.search("detector")
@@ -160,10 +190,10 @@ private final class PreviewProtocol: URLProtocol {
                 return
             }
             (data, status, type) = (server.pdf, 200, "application/pdf")
-        case "/api/v4/files/image/thumbnail":
+        case "/api/v4/files/image/thumbnail", "/api/v4/files/image/preview", "/api/v4/files/small/thumbnail":
             let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
             (data, status, type) = (Data(base64Encoded: png)!, 200, "image/png")
-        case "/api/v4/files/figure/thumbnail":
+        case "/api/v4/files/figure/thumbnail", "/api/v4/files/small/preview":
             (data, status, type) = (Data(), 404, "application/json")
         case "/api/v4/files/search":
             let files = #"{"order":["figure"],"file_infos":{"figure":{"id":"figure","name":"Detector.pdf","size":2048,"mime_type":"application/pdf","extension":"pdf"}}}"#

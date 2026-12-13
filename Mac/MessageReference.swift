@@ -28,6 +28,8 @@ enum MessageReference: Equatable, Sendable {
         }
     }
 
+    var newWindowURL: URL { url.appending(queryItems: [.init(name: "window", value: "new")]) }
+
     init?(url: URL) {
         guard url.scheme == "mflow-reference", url.pathComponents.count == 2 else { return nil }
         let name = url.lastPathComponent
@@ -46,15 +48,18 @@ extension EnvironmentValues {
 }
 
 extension View {
-    func messageReferenceNavigation(store: ChatStore, open: @escaping (JumpRoute) -> Void) -> some View {
-        modifier(MessageReferenceNavigation(store: store, open: open))
+    func messageReferenceNavigation(store: ChatStore, openInWindow: ((JumpRoute) -> Void)? = nil, open: @escaping (JumpRoute) -> Void) -> some View {
+        modifier(MessageReferenceNavigation(store: store, openInWindow: openInWindow, open: open))
     }
 }
 
 private struct MessageReferenceNavigation: ViewModifier {
     let store: ChatStore
+    let openInWindow: ((JumpRoute) -> Void)?
     let open: (JumpRoute) -> Void
     @Environment(\.openURL) private var openURL
+    @Environment(\.openWindow) private var openWindow
+    @State private var choosingForWindow = false
     @State private var channelChoices: [MMChannel] = []
     @State private var choosingTeam = false
     @State private var openingPerson: Task<Void, Never>?
@@ -65,17 +70,20 @@ private struct MessageReferenceNavigation: ViewModifier {
                 openURL(url)
                 return .handled
             }
-            let teamID = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "team" }?.value ?? ""
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let teamID = items.first { $0.name == "team" }?.value ?? ""
+            let newWindow = items.contains { $0.name == "window" && $0.value == "new" }
             openingPerson?.cancel()
             switch reference {
             case .person, .author:
-                openingPerson = Task { await openPerson(reference) }
+                openingPerson = Task { await openPerson(reference, newWindow: newWindow) }
             case let .channel(name):
                 let matches = store.channels.filter {
                     !$0.isDM && (teamID.isEmpty || teamID == $0.teamID) && $0.name.caseInsensitiveCompare(name) == .orderedSame
                 }
-                if matches.count == 1, let channel = matches.first { open(.channel(channel.id)) }
+                if matches.count == 1, let channel = matches.first { show(channel, newWindow: newWindow) }
                 else if matches.count > 1 {
+                    choosingForWindow = newWindow
                     channelChoices = matches.sorted { ($0.teamDisplayName ?? $0.teamID) < ($1.teamDisplayName ?? $1.teamID) }
                     choosingTeam = true
                 } else if !teamID.isEmpty, let slug = store.channels.first(where: { $0.teamID == teamID && $0.teamSlug != nil })?.teamSlug {
@@ -86,14 +94,21 @@ private struct MessageReferenceNavigation: ViewModifier {
         })
         .confirmationDialog("Choose a team for this channel", isPresented: $choosingTeam, titleVisibility: .visible) {
             ForEach(channelChoices) { channel in
-                Button(channel.teamDisplayName ?? channel.teamSlug ?? channel.teamID) { open(.channel(channel.id)) }
+                Button(channel.teamDisplayName ?? channel.teamSlug ?? channel.teamID) { show(channel, newWindow: choosingForWindow) }
             }
             Button("Cancel", role: .cancel) {}
         }
         .onDisappear { openingPerson?.cancel() }
     }
 
-    private func openPerson(_ reference: MessageReference) async {
+    private func show(_ channel: MMChannel, newWindow: Bool) {
+        let route = JumpRoute.channel(channel.id)
+        if !newWindow { open(route) }
+        else if let openInWindow { openInWindow(route) }
+        else { openWindow(id: "conversation", value: route) }
+    }
+
+    private func openPerson(_ reference: MessageReference, newWindow: Bool) async {
         guard let me = store.user, let client = store.client else { return }
         do {
             let id: String
@@ -109,7 +124,7 @@ private struct MessageReferenceNavigation: ViewModifier {
             try Task.checkCancellation()
             guard store.client === client else { return }
             if let channel = store.sidebarDirect.first(where: { $0.directPartnerID(for: me.id) == id }) {
-                open(.channel(channel.id))
+                show(channel, newWindow: newWindow)
                 return
             }
             let channel = try await client.openDirectMessage(with: id, userID: me.id)
@@ -117,7 +132,7 @@ private struct MessageReferenceNavigation: ViewModifier {
             guard store.client === client else { return }
             await store.reloadChannels()
             try Task.checkCancellation()
-            if store.client === client, store.channel(withID: channel.id) != nil { open(.channel(channel.id)) }
+            if store.client === client, store.channel(withID: channel.id) != nil { show(channel, newWindow: newWindow) }
         } catch {
             if !Task.isCancelled, store.client === client { store.showError(error) }
         }

@@ -349,7 +349,7 @@ final class AttachmentPanelResponder: NSView, @preconcurrency QLPreviewPanelData
         }
         // Quick Look may query its entire index. Only an actual selection starts a download.
         let file = files[index]
-        return IndexPreview(name: file.name, thumbnail: store.thumbnailURLs[file.id])
+        return IndexPreview(name: file.name, thumbnail: store.thumbnailURL(for: file))
     }
 
     func windowWillClose(_ notification: Notification) {

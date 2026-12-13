@@ -4,7 +4,11 @@ import MFlowCore
 /// Per-account disk storage. All filesystem work is isolated from the UI actor.
 /// Thumbnail cost is the encoded file size. Neither budget includes the upload outbox.
 actor AttachmentCache {
-    enum Kind: Hashable, CaseIterable, Sendable { case thumbnail, original }
+    enum Kind: String, Sendable {
+        case thumbnail, preview, original
+
+        var budget: Kind { self == .preview ? .thumbnail : self }
+    }
 
     struct Policy: Sendable {
         let limit: Int64
@@ -92,8 +96,8 @@ actor AttachmentCache {
         let key = try checkedKey(kind, file)
         let destination: URL
         switch kind {
-        case .thumbnail:
-            destination = directory.appending(component: ".thumbnails").appending(component: file.id + ".thumbnail")
+        case .thumbnail, .preview:
+            destination = directory.appending(component: ".thumbnails").appending(component: file.id + "." + kind.rawValue)
         case .original:
             let name = (file.name as NSString).lastPathComponent
             guard !name.isEmpty, name != ".", name != "..", !name.contains("\0") else {
@@ -131,7 +135,7 @@ actor AttachmentCache {
         if entry.bytes > policy(kind).limit || now().timeIntervalSince(entry.accessed) >= policy(kind).maxIdle {
             try? erase(lease.key)
         }
-        if trimming.contains(kind) { try? trim(kind) }
+        if trimming.contains(kind.budget) { try? trim(kind) }
     }
 
     func remove(fileID: String) throws {
@@ -140,8 +144,10 @@ actor AttachmentCache {
         // Also works before the first access: revocation does not require scanning the whole cache.
         try removeIfPresent(directory.appending(component: fileID))
         entries[Key(kind: .original, id: fileID)] = nil
-        try removeIfPresent(directory.appending(component: ".thumbnails").appending(component: fileID + ".thumbnail"))
-        entries[Key(kind: .thumbnail, id: fileID)] = nil
+        for kind in [Kind.thumbnail, .preview] {
+            try removeIfPresent(directory.appending(component: ".thumbnails").appending(component: fileID + "." + kind.rawValue))
+            entries[Key(kind: kind, id: fileID)] = nil
+        }
     }
 
     func invalidate() {
@@ -164,16 +170,17 @@ actor AttachmentCache {
             let rule = policy(key.kind)
             if entry.bytes > rule.limit || date.timeIntervalSince(entry.accessed) >= rule.maxIdle { try erase(key) }
         }
-        for kind in Kind.allCases { try trim(kind) }
+        for kind in [Kind.thumbnail, .original] { try trim(kind) }
         lastSweep = date
     }
 
-    private func policy(_ kind: Kind) -> Policy { kind == .thumbnail ? thumbnails : originals }
+    private func policy(_ kind: Kind) -> Policy { kind.budget == .thumbnail ? thumbnails : originals }
 
-    private func trim(_ kind: Kind) throws {
+    private func trim(_ requested: Kind) throws {
+        let kind = requested.budget
         let rule = policy(kind)
         // Oversized files are temporary and cannot displace reusable entries in this budget.
-        let candidates = entries.filter { $0.key.kind == kind && $0.value.bytes <= rule.limit }
+        let candidates = entries.filter { $0.key.kind.budget == kind && $0.value.bytes <= rule.limit }
         var total = candidates.values.reduce(Int64(0)) { $0 + $1.bytes }
         if total > rule.limit { trimming.insert(kind) }
         guard trimming.contains(kind) else { return }
@@ -242,10 +249,17 @@ actor AttachmentCache {
                 guard isThumbnail || Self.safeID(folder.lastPathComponent) else { continue }
                 for url in try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys)) {
                     let id = isThumbnail ? url.deletingPathExtension().lastPathComponent : folder.lastPathComponent
-                    guard Self.safeID(id), !isThumbnail || url.pathExtension == "thumbnail" else { continue }
+                    guard Self.safeID(id) else { continue }
+                    let kind: Kind
+                    if isThumbnail {
+                        guard let derivative = Kind(rawValue: url.pathExtension), derivative != .original else { continue }
+                        kind = derivative
+                    } else {
+                        kind = .original
+                    }
                     let info = try url.resourceValues(forKeys: keys)
                     guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize else { continue }
-                    let key = Key(kind: isThumbnail ? .thumbnail : .original, id: id)
+                    let key = Key(kind: kind, id: id)
                     let entry = Entry(url: url, bytes: Int64(size), accessed: info.contentModificationDate ?? .distantPast)
                     // A file ID denotes one immutable original, even if a legacy entry had multiple names.
                     if let previous = found[key] {

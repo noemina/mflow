@@ -111,10 +111,11 @@ final class MessageLinkTests: XCTestCase {
         let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture")
         store.apply(WorkspaceSnapshot(user: me, channels: channels, users: [sam.id: sam]), client: client)
         var opened: [JumpRoute] = []
+        var windows: [JumpRoute] = []
         let view = MessageText(source: "See ~docs or @sam here")
             .textSelection(.enabled)
             .environment(\.messageTeamID, "physics")
-            .messageReferenceNavigation(store: store) { opened.append($0) }
+            .messageReferenceNavigation(store: store, openInWindow: { windows.append($0) }) { opened.append($0) }
         let controller = NSHostingController(rootView: view.padding(20))
         let window = NSWindow(contentViewController: controller)
         window.setContentSize(.init(width: 260, height: 100))
@@ -138,6 +139,13 @@ final class MessageLinkTests: XCTestCase {
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
                     eventNumber: 1, clickCount: 1, pressure: 1))
             }
+            let menu = try XCTUnwrap(surface.menu(for: event(.rightMouseDown)))
+            XCTAssertEqual(menu.items.first?.title, String(localized: "Open in New Window"))
+            menu.performActionForItem(at: 0)
+            let menuDeadline = ContinuousClock.now + .seconds(2)
+            while windows.last != expected, ContinuousClock.now < menuDeadline { try await Task.sleep(for: .milliseconds(15)) }
+            XCTAssertEqual(windows.last, expected)
+            XCTAssertNotEqual(opened.last, expected)
             surface.cursorUpdate(with: try event(.mouseMoved))
             XCTAssertEqual(surface.hoveredURL, region.url, "region \(region.rect), visible \(surface.visibleRect), bounds \(surface.bounds)")
             XCTAssertEqual(NSCursor.current, .pointingHand)

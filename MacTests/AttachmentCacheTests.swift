@@ -48,7 +48,7 @@ final class AttachmentCacheTests: XCTestCase {
         let fileA = file("a"), fileB = file("b"), fileC = file("c")
         let source = try payload(4, in: root)
         let cache = AttachmentCache(root: root, accountID: "one", thumbnails: policy, originals: policy, now: { date })
-        let a = try await cache.store(.thumbnail, file: fileA, copying: source)
+        let a = try await cache.store(.preview, file: fileA, copying: source)
         let b = try await cache.store(.thumbnail, file: fileB, copying: source)
         let original = try await cache.store(.original, file: fileB, copying: source)
         await cache.release(a)
@@ -59,7 +59,7 @@ final class AttachmentCacheTests: XCTestCase {
         // A new display of A updates its persisted last-use date; B is now the victim.
         let touched = AttachmentCache(root: root, accountID: "one", thumbnails: policy, originals: policy,
                                       now: { date.addingTimeInterval(1) })
-        let read = try await touched.acquire(.thumbnail, file: fileA)
+        let read = try await touched.acquire(.preview, file: fileA)
         let lease = try XCTUnwrap(read)
         await touched.release(lease)
         await touched.invalidate()

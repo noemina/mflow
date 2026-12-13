@@ -42,6 +42,7 @@ struct AttachmentThumbnail: View {
     let file: MMFile
     let store: AttachmentStore
     var allowOriginal = true
+    var preferPreview = false
     @Environment(\.attachmentWindow) private var state
     @State private var visible = false
     @State private var displayLease: AttachmentOriginalLease?
@@ -49,12 +50,13 @@ struct AttachmentThumbnail: View {
     private struct Request: Equatable {
         let file: MMFile
         let allowOriginal: Bool
+        let preferPreview: Bool
     }
 
     var body: some View {
         ZStack {
             Rectangle().fill(.background.secondary)
-            if let url = store.thumbnailURLs[file.id] {
+            if let url = store.thumbnailURL(for: file) {
                 AttachmentRaster(url: url, pdf: false)
             } else {
                 Image(systemName: file.isPDF ? "doc.richtext" : file.isImage ? "photo" : "doc")
@@ -65,10 +67,10 @@ struct AttachmentThumbnail: View {
             }
         }
         .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
-        .task(id: visible ? Request(file: file, allowOriginal: allowOriginal) : nil) {
+        .task(id: visible ? Request(file: file, allowOriginal: allowOriginal, preferPreview: preferPreview) : nil) {
             displayLease = nil
             guard visible else { return }
-            let lease = await store.acquireVisibleThumbnail(file, allowOriginal: allowOriginal)
+            let lease = await store.acquireVisibleThumbnail(file, allowOriginal: allowOriginal, preferPreview: preferPreview)
             if !Task.isCancelled { displayLease = lease }
         }
         .onDisappear { displayLease = nil }
@@ -157,7 +159,7 @@ struct AttachmentCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if picture {
-                AttachmentThumbnail(file: file, store: store)
+                AttachmentThumbnail(file: file, store: store, preferPreview: file.isImage)
                     .aspectRatio(info?.aspect ?? 4.0 / 3.0, contentMode: .fit)
                     .frame(maxHeight: 500, alignment: .leading)
             } else {

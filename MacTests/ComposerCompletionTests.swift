@@ -23,6 +23,16 @@ final class ComposerCompletionTests: XCTestCase {
         XCTAssertNil(ComposerToken(text, selection: fragment))
     }
 
+    func testStandardReactionNamesAndCustomEmojiShareTheIndex() {
+        let index = EmojiSearch(customNames: ["party-parrot"])
+        XCTAssertEqual(EmojiSearch.unicode(for: "crab"), "🦀")
+        XCTAssertEqual(index.matches("🦀", exact: true), ["crab"])
+        XCTAssertEqual(EmojiSearch.insertion(for: "thumbsup_medium_skin_tone"), "👍🏽")
+        XCTAssertEqual(index.matches("+1", exact: true), ["thumbsup"])
+        XCTAssertEqual(EmojiSearch.insertion(for: "party-parrot"), ":party-parrot:")
+        XCTAssertEqual(index.matches("party-parrot", exact: true), ["party-parrot"])
+    }
+
     func testShortcodeSearchAndReplacementRespectTheCaretAndAlias() throws {
         let index = EmojiSearch(customNames: ["damaged", "party-parrot", "smile-today"])
         XCTAssertEqual(index.matches(":ROFL:").first, "rolling_on_the_floor_laughing")

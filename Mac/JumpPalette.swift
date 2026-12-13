@@ -237,6 +237,11 @@ struct JumpPalette: View {
                 .contentShape(Rectangle()).foregroundStyle(active ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
                 .background(active ? Color.accentColor : .clear, in: .rect(cornerRadius: 7))
         }.buttonStyle(.plain).disabled(!item.enabled)
+            .contextMenu {
+                if case .open(.channel) = item.action {
+                    Button("Open in New Window", systemImage: "macwindow.badge.plus") { activate(item, at: .window) }
+                }
+            }
             .background {
                 if let file = item.file {
                     Color.clear.attachmentPreviewSource(file, preferred: active)

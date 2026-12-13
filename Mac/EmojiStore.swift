@@ -294,14 +294,31 @@ struct EmojiSearch {
         Entry("warning", "⚠️", keywords: ["caution", "alert"]),
         Entry("x", "❌", keywords: ["cross mark", "no", "cancel"])
     ]
-    private static let unicodeByName = Dictionary(uniqueKeysWithValues: common.flatMap { entry in
+    // Keep frequent reactions and their search keywords first. Each bundled row
+    // contains a Unicode glyph, the Mattermost name, then any aliases.
+    private static let builtins: [Entry] = {
+        guard let url = Bundle.main.url(forResource: "StandardEmoji", withExtension: "tsv"),
+              let data = try? String(contentsOf: url, encoding: .utf8) else { return common }
+        var entries = common
+        var seen = Set(common.flatMap { [$0.name] + $0.aliases })
+        for row in data.split(separator: "\n") {
+            let fields = row.split(separator: "\t")
+            guard let glyph = fields.first else { continue }
+            let names = fields.dropFirst().map(String.init).filter { seen.insert($0).inserted }
+            guard let name = names.first else { continue }
+            entries.append(Entry(name, String(glyph), aliases: Array(names.dropFirst())))
+        }
+        return entries
+    }()
+
+    private static let unicodeByName = Dictionary(uniqueKeysWithValues: builtins.flatMap { entry in
         ([entry.name] + entry.aliases).compactMap { name in entry.glyph.map { (name, $0) } }
     })
     static let standard = EmojiSearch(customNames: [])
     private let entries: [Entry]
 
     init(customNames: some Collection<String>) {
-        entries = Self.common + customNames.sorted().compactMap { Self.unicode(for: $0) == nil ? Entry($0) : nil }
+        entries = Self.builtins + customNames.sorted().compactMap { Self.unicode(for: $0) == nil ? Entry($0) : nil }
     }
 
     @concurrent static func loadCatalog(using client: MattermostClient) async throws -> ([String: String], EmojiSearch) {

@@ -73,6 +73,7 @@ final class AttachmentStore {
     private struct PreviewKey: Hashable {
         let id: String
         let allowOriginal: Bool
+        let preferPreview: Bool
     }
     private final class PreviewJob {
         let task: Task<Void, Never>
@@ -96,6 +97,7 @@ final class AttachmentStore {
     }
     private(set) var records: [String: AttachmentRecord] = [:]
     private(set) var details: [String: AttachmentInfo] = [:]
+    private var previewURLs: [String: URL] = [:]
     private(set) var thumbnailURLs: [String: URL] = [:]
     private(set) var localFiles: [String: URL] = [:]
     private(set) var failures: [String: String] = [:]
@@ -106,6 +108,7 @@ final class AttachmentStore {
     @ObservationIgnored private var jobs: [String: Download] = [:]
     @ObservationIgnored private var previews: [PreviewKey: PreviewJob] = [:]
     @ObservationIgnored private var indexing = Set<String>()
+    @ObservationIgnored private var unavailablePreviews = Set<String>()
     @ObservationIgnored private var unavailableThumbnails = Set<String>()
     @ObservationIgnored private var unrenderable = Set<String>()
     @ObservationIgnored private var cache: AttachmentCache?
@@ -146,8 +149,8 @@ final class AttachmentStore {
         guard self.accountID != accountID else { return }
         for job in jobs.values { job.task.cancel() }
         for job in previews.values { job.task.cancel() }
-        previews = [:]; indexing = []; unavailableThumbnails = []; unrenderable = []
-        thumbnailURLs = [:]; externalFiles = [:]
+        previews = [:]; indexing = []; unavailablePreviews = []; unavailableThumbnails = []; unrenderable = []
+        previewURLs = [:]; thumbnailURLs = [:]; externalFiles = [:]
         if let old = cache { scheduleMaintenance { await old.invalidate() } }
         cache = nil
         jobs = [:]; downloading = []; metadataJobs = []
@@ -177,6 +180,7 @@ final class AttachmentStore {
                 guard let self, self.generation == session else { return }
                 switch kind {
                 case .original: if self.localFiles[id] == url { self.localFiles[id] = nil }
+                case .preview: if self.previewURLs[id] == url { self.previewURLs[id] = nil }
                 case .thumbnail: if self.thumbnailURLs[id] == url { self.thumbnailURLs[id] = nil }
                 }
             }
@@ -249,6 +253,8 @@ final class AttachmentStore {
         for item in removed {
             jobs[item.id]?.task.cancel()
             for (key, job) in previews where key.id == item.id { job.task.cancel() }
+            previewURLs[item.id] = nil
+            unavailablePreviews.remove(item.id)
             thumbnailURLs[item.id] = nil
             unavailableThumbnails.remove(item.id); unrenderable.remove(item.id)
             metadataJobs.remove(item.id)
@@ -348,6 +354,8 @@ final class AttachmentStore {
         return found
     }
 
+    func thumbnailURL(for file: MMFile) -> URL? { previewURLs[file.id] ?? thumbnailURLs[file.id] }
+
     func info(for file: MMFile) -> AttachmentInfo? { details[file.id] }
 
     private func check(_ cache: AttachmentCache, file: MMFile) throws {
@@ -367,6 +375,7 @@ final class AttachmentStore {
         try check(cache, file: file)
         switch kind {
         case .original: localFiles[file.id] = entry.url
+        case .preview: previewURLs[file.id] = entry.url
         case .thumbnail: thumbnailURLs[file.id] = entry.url
         }
         return result
@@ -380,6 +389,7 @@ final class AttachmentStore {
         try check(cache, file: file)
         switch kind {
         case .original: localFiles[file.id] = entry.url
+        case .preview: previewURLs[file.id] = entry.url
         case .thumbnail: thumbnailURLs[file.id] = entry.url
         }
         return result
@@ -469,11 +479,12 @@ final class AttachmentStore {
         } else {
             info = await renderer.inspect(source, pdf: file.isPDF)
         }
-        if try await cached(.thumbnail, file: file, cache: cache) == nil {
+        let kind: AttachmentCache.Kind = file.isImage ? .preview : .thumbnail
+        if try await cached(kind, file: file, cache: cache) == nil {
             if let bytes = await renderer.thumbnail(source, pdf: file.isPDF) {
                 let temp = try await cache.transferFile()
                 try await Task.detached(priority: .utility) { try bytes.write(to: temp.url) }.value
-                _ = try await install(.thumbnail, file: file, source: temp.url, cache: cache)
+                _ = try await install(kind, file: file, source: temp.url, cache: cache)
             } else {
                 try check(cache, file: file)
                 unrenderable.insert(file.id)
@@ -503,9 +514,9 @@ final class AttachmentStore {
         if file.isImage || file.isPDF { try await inspectOriginal(original.url, file: file, cache: cache, indexText: true) }
     }
 
-    func prepare(_ file: MMFile, allowOriginal: Bool = true) async {
+    func prepare(_ file: MMFile, allowOriginal: Bool = true, preferPreview: Bool = false) async {
         guard (file.isPDF || file.isImage), let cache, !Task.isCancelled else { return }
-        let key = PreviewKey(id: file.id, allowOriginal: allowOriginal)
+        let key = PreviewKey(id: file.id, allowOriginal: allowOriginal, preferPreview: preferPreview && file.isImage)
         let job: PreviewJob
         if let running = previews[key] {
             job = running
@@ -515,7 +526,7 @@ final class AttachmentStore {
                 do {
                     try await previewQueue.enter()
                     defer { previewQueue.leave() }
-                    try await prepareThumbnail(file, allowOriginal: allowOriginal, cache: cache)
+                    try await prepareThumbnail(file, request: key, cache: cache)
                 } catch {
                     // An unavailable derivative still leaves the file's explicit open action available.
                 }
@@ -530,10 +541,15 @@ final class AttachmentStore {
         finishPreview(key, token: token)
     }
 
-    func acquireVisibleThumbnail(_ file: MMFile, allowOriginal: Bool) async -> AttachmentOriginalLease? {
+    func acquireVisibleThumbnail(_ file: MMFile, allowOriginal: Bool, preferPreview: Bool) async -> AttachmentOriginalLease? {
         guard let cache else { return nil }
-        await prepare(file, allowOriginal: allowOriginal)
-        return try? await cached(.thumbnail, file: file, cache: cache)
+        await prepare(file, allowOriginal: allowOriginal, preferPreview: preferPreview)
+        return try? await cachedPicture(file, cache: cache)
+    }
+
+    private func cachedPicture(_ file: MMFile, cache: AttachmentCache) async throws -> AttachmentOriginalLease? {
+        if file.isImage, let preview = try await cached(.preview, file: file, cache: cache) { return preview }
+        return try await cached(.thumbnail, file: file, cache: cache)
     }
 
     private func finishPreview(_ key: PreviewKey, token: UUID) {
@@ -542,39 +558,52 @@ final class AttachmentStore {
         job.task.cancel()
     }
 
-    private func prepareThumbnail(_ file: MMFile, allowOriginal: Bool, cache: AttachmentCache) async throws {
+    private func prepareThumbnail(_ file: MMFile, request: PreviewKey, cache: AttachmentCache) async throws {
+        let allowOriginal = request.allowOriginal
+        if file.isImage, try await cached(.preview, file: file, cache: cache) != nil { return }
         let thumbnail = try await cached(.thumbnail, file: file, cache: cache)
         defer { thumbnail?.release() }
         let needsPageInfo = file.isPDF && allowOriginal && details[file.id] == nil
-        if (thumbnail != nil && !needsPageInfo) || unrenderable.contains(file.id) { return }
+        if (thumbnail != nil && !needsPageInfo && !request.preferPreview) || unrenderable.contains(file.id) { return }
         if let original = try await cached(.original, file: file, cache: cache) {
             defer { original.release() }
             try await inspectOriginal(original.url, file: file, cache: cache, indexText: false)
             return
         }
-        if thumbnail == nil, !unavailableThumbnails.contains(file.id), let client {
-            let temp = try await cache.transferFile()
-            do {
-                try await client.downloadThumbnail(file.id, to: temp.url)
-                let info = await AttachmentRenderer.shared.inspect(temp.url, pdf: false)
-                try check(cache, file: file)
-                if info.isImage {
-                    if file.isImage { saveInfo(info, for: file) }
-                    _ = try await install(.thumbnail, file: file, source: temp.url, cache: cache)
-                    if !needsPageInfo { return }
-                } else {
-                    unavailableThumbnails.insert(file.id)
-                }
-            } catch let MattermostError.http(status, _) where [400, 404, 501].contains(status) {
-                try check(cache, file: file)
-                unavailableThumbnails.insert(file.id)
-            }
-        }
+        if request.preferPreview, !unavailablePreviews.contains(file.id),
+           try await fetchDerivative(.preview, file: file, cache: cache) { return }
+        if thumbnail != nil && !needsPageInfo { return }
+        if thumbnail == nil, !unavailableThumbnails.contains(file.id),
+           try await fetchDerivative(.thumbnail, file: file, cache: cache), !needsPageInfo { return }
         if allowOriginal {
             let source = try await download(file, cache: cache, explicit: false)
             defer { source.release() }
             try await inspectOriginal(source.url, file: file, cache: cache, indexText: false)
         }
+    }
+
+    private func fetchDerivative(_ kind: AttachmentCache.Kind, file: MMFile, cache: AttachmentCache) async throws -> Bool {
+        guard let client else { return false }
+        let temp = try await cache.transferFile()
+        do {
+            if kind == .preview {
+                try await client.downloadPreview(file.id, to: temp.url)
+            } else {
+                try await client.downloadThumbnail(file.id, to: temp.url)
+            }
+            let info = await AttachmentRenderer.shared.inspect(temp.url, pdf: false)
+            try check(cache, file: file)
+            if info.isImage {
+                if file.isImage { saveInfo(info, for: file) }
+                _ = try await install(kind, file: file, source: temp.url, cache: cache)
+                return true
+            }
+        } catch let MattermostError.http(status, _) where [400, 404, 501].contains(status) {
+            try check(cache, file: file)
+        }
+        if kind == .preview { unavailablePreviews.insert(file.id) }
+        else { unavailableThumbnails.insert(file.id) }
+        return false
     }
 
     private var windowStates: [AttachmentWindowState] {
@@ -657,7 +686,7 @@ final class AttachmentStore {
         guard let cache, file.isImage || (file.isPDF && info(for: file)?.isPlot == true) else { return nil }
         do {
             await maintenance?.value
-            guard let thumbnail = try await cached(.thumbnail, file: file, cache: cache) else { return nil }
+            guard let thumbnail = try await cachedPicture(file, cache: cache) else { return nil }
             defer { thumbnail.release() }
             guard let data = await AttachmentRenderer.shared.png(thumbnail.url, pdf: false, pixelWidth: 640) else { return nil }
             try check(cache, file: file)
