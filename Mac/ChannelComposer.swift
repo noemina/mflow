@@ -84,8 +84,7 @@ struct ChannelComposer: View {
                     .accessibilityLabel(editing ? "Save changes" : "Send").help(editing ? "Save changes (Return)" : "Send (Return)")
             }
         }.disabled(edit.saving).padding(.horizontal, 8).padding(.vertical, 7)
-            .background(.regularMaterial, in: .rect(cornerRadius: 21))
-            .overlay { RoundedRectangle(cornerRadius: 21).strokeBorder(.separator, lineWidth: 0.5).allowsHitTesting(false) }
+            .glassEffect(.regular, in: .rect(cornerRadius: 21))
             .onChange(of: text) { _, value in
                 if !value.isEmpty {
                     editRequest = nil
