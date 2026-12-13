@@ -5,6 +5,22 @@ import XCTest
 @testable import MFlowCore
 
 final class InboxStoreTests: XCTestCase {
+    func testNotificationPreferencePreservesOlderInboxSettings() throws {
+        var settings = InboxSettings()
+        settings.focusMode = .directOnly
+        settings.showBadge = false
+        func roundTrip(_ value: InboxSettings) throws -> InboxSettings {
+            try JSONDecoder().decode(InboxSettings.self, from: JSONEncoder().encode(value))
+        }
+        settings = try roundTrip(settings)
+        XCTAssertTrue(settings.notificationsEnabled)
+        settings.notificationsEnabled = false
+        settings = try roundTrip(settings)
+        XCTAssertFalse(settings.notificationsEnabled)
+        XCTAssertEqual(settings.focusMode, .directOnly)
+        XCTAssertFalse(settings.showBadge)
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ json: Any) throws -> T {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970

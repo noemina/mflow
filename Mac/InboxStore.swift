@@ -75,6 +75,12 @@ struct InboxSettings: Codable, Equatable {
     var collapseThreshold = 10
     var showBadge = true
     var focusMode = InboxFocusMode.all
+    // Accounts saved before the switch was introduced have no override.
+    private var notificationPreference: Bool?
+    var notificationsEnabled: Bool {
+        get { notificationPreference ?? true }
+        set { notificationPreference = newValue }
+    }
 }
 
 struct ChannelThreadActivity: Identifiable {

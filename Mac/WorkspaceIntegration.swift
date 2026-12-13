@@ -113,7 +113,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
         let count = store.inbox.conversationCount
         NSApp.dockTile.badgeLabel = store.inbox.settings.showBadge && count > 0 ? String(count) : nil
         statusItem?.button?.title = count == 0 ? "" : " " + String(count)
-        if authorizedAccount != user.id {
+        if store.inbox.settings.notificationsEnabled, authorizedAccount != user.id {
             authorizedAccount = user.id
             Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) }
         }
@@ -181,7 +181,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func notify(pending: [MMPost], store: ChatStore) async {
-        guard !pending.isEmpty, let me = store.user else { return }
+        guard store.inbox.settings.notificationsEnabled, !pending.isEmpty, let me = store.user else { return }
         let focus = await MFlowFocusFilter.activeMode(fallback: store.inbox.settings.focusMode)
         for post in pending {
             guard let item = store.inbox.items.first(where: { $0.posts.contains { $0.id == post.id } }),
@@ -202,7 +202,8 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
             if focus != .hideText, let file = post.files.first,
                let imageURL = await store.attachments.notificationImage(for: file),
                let attachment = try? UNNotificationAttachment(identifier: file.id, url: imageURL) { content.attachments = [attachment] }
-            guard store.user?.id == me.id, !offered.contains(post.id) else { continue }
+            guard store.inbox.settings.notificationsEnabled, store.user?.id == me.id else { return }
+            guard !offered.contains(post.id) else { continue }
             offered.insert(post.id)
             try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: post.id, content: content, trigger: nil))
         }

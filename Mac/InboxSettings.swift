@@ -109,9 +109,11 @@ struct InboxSettingsView: View {
                 if let issue = store.errorMessage { Text(verbatim: issue).font(.caption).foregroundStyle(.secondary) }
             }
             Section("Notifications") {
+                Toggle("Enable Notifications", isOn: $store.settings.notificationsEnabled)
                 Picker("Default notification behaviour", selection: $store.settings.focusMode) {
                     ForEach(InboxFocusMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
+                .disabled(!store.settings.notificationsEnabled)
                 Text("Choose an MFlow filter for each Focus in System Settings → Focus.").foregroundStyle(.secondary).font(.callout)
             }
         }.formStyle(.grouped)
