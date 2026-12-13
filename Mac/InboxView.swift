@@ -305,7 +305,7 @@ struct InboxView: View {
                             // The root message opens a thread card, so its title names the place instead of repeating it.
                             Text(verbatim: item.root == nil ? item.title : (InboxStore.isDirect(item.channel) ? "" : "# ") + item.channel.workspaceTitle)
                                 .authorLink(store.user.flatMap { item.channel.directPartnerID(for: $0.id) } ?? "")
-                                .font(.headline).underline(hoveredTitle == item.id).lineLimit(1)
+                                .font(.headline).underline(!item.channel.isDM && hoveredTitle == item.id).lineLimit(1)
                         }.contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).foregroundStyle(hoveredTitle == item.id ? Color.accentColor : .primary)

@@ -442,7 +442,7 @@ final class MessageLinkTrackingView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard mode != .avatar, let hoveredURL else { return }
+        guard mode == .inline, let hoveredURL else { return }
         NSColor.linkColor.setFill()
         for region in regions where region.url == hoveredURL && dirtyRect.intersects(region.rect) {
             let rect = region.rect
