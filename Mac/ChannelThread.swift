@@ -304,7 +304,8 @@ struct ChannelThread: View {
             showNewReplies = false
             scrollToReplyID = sent.id
             scrollPosition.scrollTo(edge: .bottom)
-        } catch { errorText = error.localizedDescription }
+        } catch is BroadcastCancelled { return }
+        catch { errorText = error.localizedDescription }
     }
     private func toggleFollow() async {
         guard !updatingFollow, let client = store.client, let me = store.user, let followTeam else { return }

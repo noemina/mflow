@@ -186,7 +186,6 @@ private struct MessageLink: TextAttribute { let url: URL }
 
 struct MessageText: View {
     let source: String
-    var prefix = ""
     var size = NSFont.systemFontSize
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
 
@@ -196,7 +195,7 @@ struct MessageText: View {
 
     var body: some View {
         let rendered = MessageInline.render(source, size: size, emoji: emoji, animate: !reduceMotion)
-        let text = Text("\(Text(verbatim: prefix))\(rendered.text)")
+        let text = rendered.text
         let linked = Group {
             if rendered.hasLinks {
                 text.modifier(LinkPointer())
@@ -265,16 +264,46 @@ private struct LinkPointer: ViewModifier {
     }
 }
 
-private struct LinkTracking: NSViewRepresentable {
+extension View {
+    @ViewBuilder func authorLink(_ id: String) -> some View {
+        if id.isEmpty { self }
+        else { modifier(AuthorLink(id: id)) }
+    }
+}
+
+private struct AuthorLink: ViewModifier {
+    let id: String
+    @Environment(\.openURL) private var openURL
+    func body(content: Content) -> some View {
+        let url = MessageReference.author(id).url
+        Button { openURL(url) } label: { content }
+        .buttonStyle(.plain)
+        .overlay {
+            GeometryReader { proxy in
+                LinkTracking(regions: [.init(url: url, rect: CGRect(origin: .zero, size: proxy.size))], mode: .author)
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+            }
+        }
+        .accessibilityAddTraits(.isLink)
+        .accessibilityHint("Open direct message")
+    }
+}
+
+struct LinkTracking: NSViewRepresentable {
+    enum Mode { case inline, author, avatar }
+    @Environment(\.profileStore) private var store
     let regions: [MessageLinkRegion]
+    var mode: Mode = .inline
     @Environment(\.openURL) private var openURL
     @Environment(\.transcriptHoverRegion) private var viewport
 
     func makeNSView(context: Context) -> MessageLinkTrackingView { MessageLinkTrackingView() }
     func updateNSView(_ view: MessageLinkTrackingView, context: Context) {
+        view.mode = mode
+        view.profileStore = store
         view.updateViewport(viewport, frame: viewport?.frameInWindow, containsPointer: viewport?.containsPointer ?? true)
         if view.regions != regions { view.regions = regions }
-        view.activate = { openURL($0) }
+        if mode == .inline { view.activate = { openURL($0) } } else { view.activate = nil }
     }
 }
 
@@ -304,7 +333,27 @@ final class MessageLinkTrackingView: NSView {
             updateHover()
         }
     }
-    private(set) var hoveredURL: URL? { didSet { if oldValue != hoveredURL { needsDisplay = true } } }
+    var mode: LinkTracking.Mode = .inline
+    weak var profileStore: ChatStore?
+    private var profileHover: ProfileHover?
+    private(set) var hoveredURL: URL? {
+        didSet {
+            guard oldValue != hoveredURL else { return }
+            needsDisplay = true
+            profileHover?.dismiss()
+            guard let profileStore, let hoveredURL, let reference = MessageReference(url: hoveredURL),
+                  let rect = regions.first(where: { $0.url == hoveredURL })?.rect else { return }
+            if case .channel = reference { return }
+            let hover = ProfileHover()
+            profileHover = hover
+            hover.show(reference, store: profileStore, anchor: self, rect: rect)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window { hoveredURL = nil }
+        super.viewWillMove(toWindow: newWindow)
+    }
     var activate: ((URL) -> Void)?
     private var mouseDownEvent: NSEvent?
     private weak var selectionView: NSView?
@@ -313,7 +362,7 @@ final class MessageLinkTrackingView: NSView {
     override var isFlipped: Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !findingSelectionView, !isHidden else { return nil }
+        guard activate != nil, !findingSelectionView, !isHidden else { return nil }
         let local = convert(point, from: superview)
         return interactiveRect.contains(local) && regions.contains { $0.rect.contains(local) } ? self : nil
     }
@@ -344,13 +393,14 @@ final class MessageLinkTrackingView: NSView {
         let end = convert(event.locationInWindow, from: nil)
         if interactiveRect.contains(start), interactiveRect.contains(end),
            let url = regions.first(where: { $0.rect.contains(start) })?.url,
-           regions.contains(where: { $0.url == url && $0.rect.contains(end) }) { activate?(url) }
+           regions.contains(where: { $0.url == url && $0.rect.contains(end) }) { profileHover?.dismiss(); activate?(url) }
     }
 
     override func isAccessibilityElement() -> Bool { false }
 
     override func resetCursorRects() {
         super.resetCursorRects()
+        guard mode != .avatar else { return }
         let visible = interactiveRect
         for region in regions {
             let rect = visible.intersection(region.rect)
@@ -376,7 +426,10 @@ final class MessageLinkTrackingView: NSView {
     private func updateHover(at location: NSPoint? = nil) {
         guard let window, !isHiddenOrHasHiddenAncestor else { hoveredURL = nil; return }
         let point = convert(location ?? window.mouseLocationOutsideOfEventStream, from: nil)
-        hoveredURL = interactiveRect.contains(point) ? regions.first { $0.rect.contains(point) }?.url : nil
+        guard interactiveRect.contains(point) else { hoveredURL = nil; return }
+        hoveredURL = regions.first { region in
+            mode == .avatar ? NSBezierPath(ovalIn: region.rect).contains(point) : region.rect.contains(point)
+        }?.url
     }
 
     override func mouseMoved(with event: NSEvent) { updateHover(at: event.locationInWindow) }
@@ -384,12 +437,12 @@ final class MessageLinkTrackingView: NSView {
     override func mouseExited(with event: NSEvent) { hoveredURL = nil }
     override func cursorUpdate(with event: NSEvent) {
         updateHover(at: event.locationInWindow)
-        if hoveredURL != nil { NSCursor.pointingHand.set() }
+        if mode != .avatar, hoveredURL != nil { NSCursor.pointingHand.set() }
         else { super.cursorUpdate(with: event) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let hoveredURL else { return }
+        guard mode != .avatar, let hoveredURL else { return }
         NSColor.linkColor.setFill()
         for region in regions where region.url == hoveredURL && dirtyRect.intersects(region.rect) {
             let rect = region.rect

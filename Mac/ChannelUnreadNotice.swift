@@ -27,7 +27,8 @@ struct ChannelUnreadNotice: View {
                 HStack(spacing: 7) {
                     Label(heading, systemImage: kind.symbol)
                         .font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor).fixedSize()
-                    MessageText(source: line, prefix: prefix)
+                    if let author { Text(verbatim: author).lineLimit(1).authorLink(post.userID) }
+                    MessageText(source: line)
                         .lineLimit(1).truncationMode(.tail).allowsHitTesting(false)
                     Spacer(minLength: 0)
                     Image(systemName: "arrow.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)

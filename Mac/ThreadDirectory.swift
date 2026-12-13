@@ -319,7 +319,7 @@ struct InboxThreadsView: View {
                 WorkspaceAvatar(name: name, id: post.userID, size: 36, user: post.userID)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(verbatim: name).fontWeight(.semibold).lineLimit(1)
+                        Text(verbatim: name).fontWeight(.semibold).authorLink(post.userID).lineLimit(1)
                         if let channel {
                             HStack(spacing: 3) {
                                 Image(systemName: channel.type == "D" ? "person" : channel.channelSymbol).imageScale(.small)

@@ -646,3 +646,32 @@ extension ChatStoreTests {
         return store
     }
 }
+
+extension ChatStoreTests {
+    @MainActor
+    func testCancellingOfflineBroadcastKeepsDraftOutOfQueue() async throws {
+        let connection = try client(steps: [])
+        let source = try draftStore(connection)
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = ChatStore(disk: WorkspaceDisk(root: directory))
+        store.apply(WorkspaceSnapshot(user: try XCTUnwrap(source.user), channels: source.channels), client: connection)
+        store.drafts["c1"] = MessageDraft(text: "@all hello")
+        var warned = false
+        store.presentBroadcastWarning = { warning, channel in
+            warned = true
+            XCTAssertEqual(warning.mention, "@all")
+            XCTAssertEqual(channel.id, "c1")
+            XCTAssertNil(warning.members)
+            return false
+        }
+        do {
+            _ = try await store.post(text: "@all hello", channelID: "c1", stagingKey: "c1")
+            XCTFail("A cancelled message must never be enqueued")
+        } catch is BroadcastCancelled {}
+        XCTAssertTrue(warned)
+        XCTAssertEqual(store.draftText(in: "c1"), "@all hello")
+        XCTAssertTrue(store.queuedMessages.isEmpty)
+        XCTAssertNil(store.errorMessage)
+    }
+}

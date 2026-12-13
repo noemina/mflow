@@ -108,6 +108,10 @@ extension MattermostClient {
         _ = try await request(route, method: saved ? "PUT" : "POST", body: JSONEncoder().encode([preference]))
     }
 
+    public func channelTimeZones(in channelID: String) async throws -> [String] {
+        try await get(["channels", channelID, "timezones"])
+    }
+
     public func memberCount(in channelID: String) async throws -> Int {
         struct Stats: Decodable { let member_count: Int }
         let stats: Stats = try await get(["channels", channelID, "stats"])

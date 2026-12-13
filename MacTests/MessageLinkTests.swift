@@ -164,3 +164,95 @@ private struct HoverBarProbe: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { native }
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
+
+extension MessageLinkTests {
+    func testBroadcastAudience() {
+        XCTAssertEqual(BroadcastWarning.mention(in: "Heads up, **@channel**!"), "@channel")
+        XCTAssertEqual(BroadcastWarning.mention(in: "@HERE."), "@here")
+        XCTAssertEqual(BroadcastWarning.mention(in: "@here and @all"), "@all")
+        XCTAssertNil(BroadcastWarning.mention(in: "me@here.org @all-staff @channel.name @here2"))
+        XCTAssertNil(BroadcastWarning.mention(in: "`@channel` and [@here](https://example.org)\n\n```\n@all\n```"))
+        XCTAssertNil(BroadcastWarning(mention: "@all", members: 5, timeZones: []))
+        let warning = BroadcastWarning(mention: "@here", members: 6, timeZones: ["UTC", "", "Europe/Zurich", "UTC"])
+        XCTAssertEqual(warning?.zones, 2)
+        XCTAssertTrue(warning?.message.contains("online members") == true)
+        XCTAssertNotNil(BroadcastWarning(mention: "@channel", members: nil, timeZones: nil))
+    }
+
+    func testProfileTimeZoneSelection() throws {
+        func user(_ automatic: Bool, manual: String) throws -> MMUser {
+            let json = #"""
+            {"id":"sam","username":"sam","position":"Developer","timezone":{
+              "useAutomaticTimezone":"\#(automatic)","automaticTimezone":"Europe/Zurich","manualTimezone":"\#(manual)"}}
+            """#
+            return try JSONDecoder().decode(MMUser.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try user(true, manual: "Asia/Tokyo").localTimeZone?.identifier, "Europe/Zurich")
+        XCTAssertEqual(try user(false, manual: "Asia/Tokyo").localTimeZone?.identifier, "Asia/Tokyo")
+        XCTAssertNil(try user(false, manual: "Unknown").localTimeZone)
+        XCTAssertEqual(MessageReference(url: MessageReference.author("sam").url), .author("sam"))
+    }
+}
+
+extension MessageLinkTests {
+    func testHoverAndClickAuthorInsideThreadButton() async throws {
+        try await checkThreadProfile(avatar: false)
+    }
+
+    func testAvatarHoverShowsProfileAndClickStillSelectsThread() async throws {
+        try await checkThreadProfile(avatar: true)
+    }
+
+    private func checkThreadProfile(avatar: Bool) async throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let me = try decoder.decode(MMUser.self, from: Data(#"{"id":"me","username":"me"}"#.utf8))
+        let sam = try decoder.decode(MMUser.self, from: Data(#"{"id":"other","username":"sam","timezone":{"automaticTimezone":"Asia/Tokyo"}}"#.utf8))
+        let direct = try decoder.decode(MMChannel.self, from: Data(#"""
+        {"id":"dm","team_id":"","name":"me__other","display_name":"Sam","type":"D","last_post_at":1000}
+        """#.utf8))
+        let store = ChatStore()
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture")
+        store.apply(WorkspaceSnapshot(user: me, channels: [direct], users: [sam.id: sam]), client: client)
+        var opened: [JumpRoute] = []
+        var selected = false
+        let row = Button { selected = true } label: {
+            HStack {
+                if avatar { WorkspaceAvatar(name: "Sam", id: "thread", size: 36, user: sam.id) }
+                else { Text("Sam").authorLink(sam.id) }
+                Text("Thread title")
+            }.padding()
+        }.buttonStyle(.plain).messageReferenceNavigation(store: store) { opened.append($0) }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: row))
+        window.setContentSize(.init(width: 360, height: 140))
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        func tracker(in view: NSView) -> MessageLinkTrackingView? {
+            if let tracker = view as? MessageLinkTrackingView { return tracker }
+            return view.subviews.lazy.compactMap { tracker(in: $0) }.first
+        }
+        let link = try XCTUnwrap(window.contentView.flatMap(tracker))
+        let point = link.convert(CGPoint(x: link.bounds.midX, y: link.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        link.mouseMoved(with: try event(.mouseMoved))
+        XCTAssertEqual(link.hoveredURL, MessageReference.author(sam.id).url, "bounds \(link.bounds), visible \(link.visibleRect), regions \(link.regions)")
+        XCTAssertTrue(link.profileStore === store)
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertTrue(window.childWindows?.contains { $0 is NSPanel && $0.ignoresMouseEvents } == true, "active \(NSApp.isActive) hovering \(String(describing: link.hoveredURL)) children \(String(describing: window.childWindows))")
+        XCTAssertTrue(opened.isEmpty)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            NSApp.postEvent(try event(type), atStart: false)
+        }
+        link.mouseExited(with: try event(.mouseMoved))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(opened, avatar ? [] : [.channel("dm")])
+        XCTAssertEqual(selected, avatar)
+        XCTAssertFalse(window.childWindows?.contains { $0 is NSPanel && $0.ignoresMouseEvents } == true)
+    }
+}

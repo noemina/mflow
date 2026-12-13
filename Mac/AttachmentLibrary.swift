@@ -241,8 +241,13 @@ struct AttachmentLibrary: View {
     private var matchesForSenderMenu: [AttachmentRecord] { Array(store.records.values) }
     private func channelName(_ id: String) -> String? { channels.first { $0.id == id }?.displayName }
     private func attribution(_ entry: AttachmentRecord) -> some View {
-        Text([users[entry.userID]?.displayName, channelName(entry.channelID)].compactMap { $0 }.joined(separator: " · "))
-            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        HStack(spacing: 4) {
+            if let user = users[entry.userID] {
+                Text(verbatim: user.displayName).authorLink(user.id)
+                if channelName(entry.channelID) != nil { Text("·") }
+            }
+            if let channel = channelName(entry.channelID) { Text(verbatim: channel) }
+        }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
     }
     private func thumbnail(_ entry: AttachmentRecord) -> some View {
         AttachmentThumbnail(file: entry.file, store: store, allowOriginal: allowThumbnailSourceDownload)

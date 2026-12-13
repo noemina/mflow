@@ -5,7 +5,18 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     public let username: String
     private let firstName: String?
     private let lastName: String?
-    private let nickname: String?
+    public let nickname: String?
+    public let email: String?
+    public let position: String?
+    public let isBot: Bool?
+    public let roles: String?
+    private let timezone: [String: String]?
+
+    public var localTimeZone: TimeZone? {
+        let key = timezone?["useAutomaticTimezone"] == "false" ? "manualTimezone" : "automaticTimezone"
+        guard let identifier = timezone?[key], !identifier.isEmpty else { return nil }
+        return TimeZone(identifier: identifier)
+    }
     public let notifyProps: [String: String]?
     private let pictureUpdatedAt: Double?
     /// Changes whenever the person uploads a new picture; zero when they never set one.
@@ -26,7 +37,8 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, username, nickname
+        case id, username, nickname, email, position, roles, timezone
+        case isBot = "is_bot"
         case firstName = "first_name"
         case lastName = "last_name"
         case notifyProps = "notify_props"

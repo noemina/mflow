@@ -46,7 +46,7 @@ struct CompactPost: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(verbatim: store.users[post.userID]?.displayName ?? "Member").fontWeight(.semibold)
+                Text(verbatim: store.users[post.userID]?.displayName ?? "Member").authorLink(post.userID).fontWeight(.semibold)
                 Text(post.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
             }
             Group {
@@ -67,7 +67,7 @@ struct QueuedTranscriptRow: View {
             WorkspaceAvatar(name: name, id: store.user?.id ?? "", size: 30, user: store.user?.id)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(verbatim: name).fontWeight(.semibold)
+                    Text(verbatim: name).fontWeight(.semibold).authorLink(store.user?.id ?? "")
                     Text(store.isDelivering(entry.id) ? "Sending…" : entry.failure ?? "Waiting to send")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -175,7 +175,7 @@ struct ChannelMessageRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 if !grouped {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(verbatim: author).fontWeight(.semibold)
+                        Text(verbatim: author).fontWeight(.semibold).authorLink(post.userID)
                         Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
                         if post.isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Pinned") }
                         if saved { Image(systemName: "bookmark.fill").font(.caption).foregroundStyle(Color.accentColor).accessibilityLabel("Saved") }
@@ -353,7 +353,8 @@ struct ThreadChip: View {
                 if let latest = summary.latest {
                     let name = store.users[latest.userID]?.displayName.split(separator: " ").first.map(String.init) ?? "Member"
                     let line = latest.message.split(whereSeparator: \.isNewline).first.map(String.init) ?? (latest.files.first?.name ?? "Attachment")
-                    MessageText(source: line, prefix: name + ": ")
+                    Text(verbatim: name + ":").font(.caption).foregroundStyle(.secondary).lineLimit(1).authorLink(latest.userID)
+                    MessageText(source: line)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).allowsHitTesting(false)
                     Text(latest.createdAt, style: .time).font(.caption2).foregroundStyle(.secondary).layoutPriority(1)
                 }

@@ -57,6 +57,7 @@ struct StatusInbox: View {
                 Button("Quit MFlow") { NSApp.terminate(nil) }
             }.buttonStyle(.borderless).font(.caption)
         }.padding(14).frame(width: 330)
+        .messageReferenceNavigation(store: store, open: integration.reveal)
     }
 }
 
@@ -114,6 +115,7 @@ struct DockShareSheet: View {
             }
             _ = try await store.post(text: text, channelID: channelID, rootID: thread, stagingKey: key)
             integration.showShare = false
-        } catch { self.error = error.localizedDescription }
+        } catch is BroadcastCancelled { return }
+        catch { self.error = error.localizedDescription }
     }
 }

@@ -304,6 +304,7 @@ struct InboxView: View {
                         HStack(spacing: 5) {
                             // The root message opens a thread card, so its title names the place instead of repeating it.
                             Text(verbatim: item.root == nil ? item.title : (InboxStore.isDirect(item.channel) ? "" : "# ") + item.channel.workspaceTitle)
+                                .authorLink(store.user.flatMap { item.channel.directPartnerID(for: $0.id) } ?? "")
                                 .font(.headline).underline(hoveredTitle == item.id).lineLimit(1)
                         }.contentShape(Rectangle())
                     }
@@ -418,7 +419,7 @@ struct InboxView: View {
             VStack(alignment: .leading, spacing: 4) {
                 if !grouped {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(verbatim: username).fontWeight(.semibold)
+                        Text(verbatim: username).fontWeight(.semibold).authorLink(post.userID)
                         Button { open(.message(channelID: post.channelID, postID: post.id)) } label: {
                             Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
                         }
@@ -454,7 +455,8 @@ struct InboxView: View {
         return VStack(alignment: .leading, spacing: 6) {
             if item.root == nil, let target {
                 HStack {
-                    Label("Thread · \(author(target))", systemImage: "bubble.left.and.bubble.right")
+                    Label("Thread", systemImage: "bubble.left.and.bubble.right")
+                    Text(verbatim: author(target)).authorLink(target.userID)
                     Text(verbatim: target.message).lineLimit(1).foregroundStyle(.secondary)
                     Spacer()
                     Button("Reply in conversation", systemImage: "xmark") {

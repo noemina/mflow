@@ -155,14 +155,20 @@ struct NewDirectMessage: View {
                         } catch { errorText = error.localizedDescription }
                     }
                 } label: {
-                    HStack { WorkspaceAvatar(name: user.displayName, id: user.id, size: 28, user: user.id)
-                        Text(verbatim: user.displayName).fontWeight(.medium)
-                        Text("@\(user.username)").foregroundStyle(.secondary)
+                    HStack {
+                        WorkspaceAvatar(name: user.displayName, id: user.id, size: 28, user: user.id)
+                        HStack {
+                            Text(verbatim: user.displayName).fontWeight(.medium)
+                            Text("@\(user.username)").foregroundStyle(.secondary)
+                        }.authorLink(user.id)
                     }
                 }.buttonStyle(.plain)
             }
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction) }
         }.padding(18).frame(minWidth: 380, minHeight: 310)
+            .messageReferenceNavigation(store: store) { route in
+                if case .channel(let id) = route { open(id); dismiss() }
+            }
             .task(id: query) {
                 let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
                 people = store.users.values.filter { term.isEmpty || $0.username.localizedCaseInsensitiveContains(term) || $0.displayName.localizedCaseInsensitiveContains(term) }
@@ -215,7 +221,8 @@ struct ForwardAttachment: View {
             if store.attachments.staged(for: stagingKey).isEmpty { try await store.attachments.stage(urls: [file], for: stagingKey) }
             _ = try await store.post(text: text, channelID: channelID, stagingKey: stagingKey)
             dismiss()
-        } catch { errorText = error.localizedDescription }
+        } catch is BroadcastCancelled { return }
+        catch { errorText = error.localizedDescription }
     }
 }
 

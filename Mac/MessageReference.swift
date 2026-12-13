@@ -3,6 +3,7 @@ import SwiftUI
 
 enum MessageReference: Equatable, Sendable {
     case person(String)
+    case author(String)
     case channel(String)
 
     init?(token: Substring) {
@@ -21,6 +22,7 @@ enum MessageReference: Equatable, Sendable {
 
     var url: URL {
         switch self {
+        case let .author(id): URL(string: "mflow-reference://author")!.appending(component: id)
         case let .person(name): URL(string: "mflow-reference://user")!.appending(component: name)
         case let .channel(name): URL(string: "mflow-reference://channel")!.appending(component: name)
         }
@@ -30,6 +32,7 @@ enum MessageReference: Equatable, Sendable {
         guard url.scheme == "mflow-reference", url.pathComponents.count == 2 else { return nil }
         let name = url.lastPathComponent
         switch url.host {
+        case "author": self = .author(name)
         case "user": self = .person(name)
         case "channel": self = .channel(name)
         default: return nil
@@ -38,6 +41,7 @@ enum MessageReference: Equatable, Sendable {
 }
 
 extension EnvironmentValues {
+    @Entry var profileStore: ChatStore? = nil
     @Entry var messageTeamID = ""
 }
 
@@ -56,7 +60,7 @@ private struct MessageReferenceNavigation: ViewModifier {
     @State private var openingPerson: Task<Void, Never>?
 
     func body(content: Content) -> some View {
-        content.environment(\.openURL, OpenURLAction { url in
+        content.environment(\.profileStore, store).environment(\.openURL, OpenURLAction { url in
             guard let reference = MessageReference(url: url) else {
                 openURL(url)
                 return .handled
@@ -64,8 +68,8 @@ private struct MessageReferenceNavigation: ViewModifier {
             let teamID = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "team" }?.value ?? ""
             openingPerson?.cancel()
             switch reference {
-            case let .person(name):
-                openingPerson = Task { await openPerson(name) }
+            case .person, .author:
+                openingPerson = Task { await openPerson(reference) }
             case let .channel(name):
                 let matches = store.channels.filter {
                     !$0.isDM && (teamID.isEmpty || teamID == $0.teamID) && $0.name.caseInsensitiveCompare(name) == .orderedSame
@@ -89,23 +93,26 @@ private struct MessageReferenceNavigation: ViewModifier {
         .onDisappear { openingPerson?.cancel() }
     }
 
-    private func openPerson(_ username: String) async {
+    private func openPerson(_ reference: MessageReference) async {
         guard let me = store.user, let client = store.client else { return }
         do {
-            let person: MMUser
-            if let known = store.users.values.first(where: { $0.username.caseInsensitiveCompare(username) == .orderedSame })
-                ?? store.inbox.authors.values.first(where: { $0.username.caseInsensitiveCompare(username) == .orderedSame }) {
-                person = known
-            } else if let found = try await client.user(named: username) {
-                person = found
-            } else { throw TransferFailure("Couldn’t find @\(username) in this workspace.") }
+            let id: String
+            switch reference {
+            case .author(let userID): id = userID
+            case .person(let username):
+                guard let person = try await store.profile(for: reference) else {
+                    throw TransferFailure("Couldn’t find @\(username) in this workspace.")
+                }
+                id = person.id
+            case .channel: return
+            }
             try Task.checkCancellation()
             guard store.client === client else { return }
-            if let channel = store.sidebarDirect.first(where: { $0.directPartnerID(for: me.id) == person.id }) {
+            if let channel = store.sidebarDirect.first(where: { $0.directPartnerID(for: me.id) == id }) {
                 open(.channel(channel.id))
                 return
             }
-            let channel = try await client.openDirectMessage(with: person.id, userID: me.id)
+            let channel = try await client.openDirectMessage(with: id, userID: me.id)
             try Task.checkCancellation()
             guard store.client === client else { return }
             await store.reloadChannels()

@@ -100,7 +100,19 @@ struct WorkspaceAvatar: View {
     var user: String? = nil
     @Environment(AvatarStore.self) private var avatars: AvatarStore?
 
+    @Environment(\.profileStore) private var profileStore
+
     var body: some View {
+        picture.overlay {
+            if let user, !user.isEmpty, profileStore != nil {
+                let rect = CGRect(x: 0, y: 0, width: size, height: size)
+                LinkTracking(regions: [.init(url: MessageReference.author(user).url, rect: rect)], mode: .avatar)
+                    .frame(width: size, height: size)
+            }
+        }
+    }
+
+    @ViewBuilder private var picture: some View {
         if let user, let image = avatars?.userImage(user) {
             Image(decorative: image, scale: 1).resizable().interpolation(.high).scaledToFill()
                 .frame(width: size, height: size).clipShape(Circle())

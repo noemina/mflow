@@ -244,7 +244,6 @@ struct ConversationView: View {
                 }
                 HSplitView {
                     destination
-                        .messageReferenceNavigation(store: store) { open($0, .current) }
                         .frame(minWidth: 310, maxWidth: .infinity, maxHeight: .infinity)
                     if let beside {
                         VStack(spacing: 0) {
@@ -261,6 +260,7 @@ struct ConversationView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .messageReferenceNavigation(store: store) { open($0, .current) }
         .modifier(ConversationToolbar(store: store, route: currentPlace.route, thread: $inspectedThread,
                                       offersNewWindow: true, showFiles: { id in scopedFiles = id; store.navigate(.files) },
                                       open: { open($0, .current) }))
@@ -404,7 +404,7 @@ struct ConversationView: View {
                 HStack(spacing: 9) {
                     WorkspaceAvatar(name: user.displayName, id: user.id, size: 26, user: user.id)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(verbatim: user.displayName).fontWeight(.medium).lineLimit(1)
+                        Text(verbatim: user.displayName).fontWeight(.medium).authorLink(user.id).lineLimit(1)
                         Text(store.teamReadStatus ?? connectionDescription).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             .task(id: store.teamReadStatus) {
                                 guard let status = store.teamReadStatus else { return }
@@ -500,7 +500,7 @@ struct ConversationView: View {
         return HStack(spacing: 7) {
             if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: store.user.flatMap { channel.directPartnerID(for: $0.id) }) }
             else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
-            Text(verbatim: channel.workspaceTitle).lineLimit(1).fontWeight(activity.emphasized ? .semibold : .regular)
+            Text(verbatim: channel.workspaceTitle).lineLimit(1).authorLink(store.user.flatMap { channel.directPartnerID(for: $0.id) } ?? "").fontWeight(activity.emphasized ? .semibold : .regular)
             Spacer(minLength: 0)
             ChannelUnreadButton(store: store, channel: channel, reason: reason, open: { open($0, .current) }) {
                 HStack(spacing: 4) {

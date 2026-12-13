@@ -238,6 +238,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
         case "reply":
             guard let text = request.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             do { _ = try await store.post(text: text, channelID: request.channel, rootID: root) }
+            catch is BroadcastCancelled { return }
             catch { store.showError(error) }
         case "read":
             if let item = store.inbox.items.first(where: { $0.id == request.item }) { await store.inbox.markRead(item) }

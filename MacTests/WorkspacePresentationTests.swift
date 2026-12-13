@@ -889,8 +889,9 @@ final class WorkspacePresentationTests: XCTestCase {
         let before = try await lines(containing: "Earlier reply 2")
         XCTAssertTrue(before.contains { $0.text.contains("Unread reply") }, "Missing unread reply heading: " + before.map(\.text).joined(separator: " / "))
         let preview = try XCTUnwrap(before.first { $0.text.contains("Earlier reply 2") }, "Missing the unread reply preview: " + before.map(\.text).joined(separator: " / "))
+        // OCR can group the clickable author and message together. Aim at the end of the message.
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: preview.frame.midX, y: preview.frame.midY),
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: preview.frame.maxX - 10, y: preview.frame.midY),
                 modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
             NSApp.postEvent(event, atStart: false)

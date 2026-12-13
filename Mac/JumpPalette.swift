@@ -56,6 +56,7 @@ private struct JumpHit: Identifiable {
     var detail = ""
     let icon: String
     let action: JumpAction
+    var authorID = ""
     var file: MMFile?
     var enabled = true
 }
@@ -69,6 +70,7 @@ struct JumpOverlay: View {
         ZStack(alignment: .top) {
             Color.black.opacity(0.12).ignoresSafeArea().onTapGesture(perform: close)
             JumpPalette(store: store, close: close, open: open)
+                .messageReferenceNavigation(store: store) { close(); open($0, .current) }
                 .frame(maxWidth: 720).padding(.horizontal, 28).padding(.top, 32)
         }
     }
@@ -128,7 +130,7 @@ struct JumpPalette: View {
                 if q.fileKind == "plot" && !post.files.contains(where: { $0.isImage || store.attachments.info(for: $0)?.isPlot == true }) { continue }
                 list.append(.init(id: "p" + post.id, section: .messages, title: post.message.isEmpty ? "Attachment" : post.message,
                                   detail: store.users[post.userID]?.displayName ?? "Member", icon: "bubble.left",
-                                  action: .open(.message(channelID: post.channelID, postID: post.id))))
+                                  action: .open(.message(channelID: post.channelID, postID: post.id)), authorID: post.userID))
             }
         }
         let destinations: [(String, String, JumpRoute)] = [("Inbox", "tray", .inbox), ("Files", "paperclip", .files), ("Threads", "bubble.left.and.bubble.right", .threads),
@@ -227,7 +229,7 @@ struct JumpPalette: View {
                 Image(systemName: item.icon).frame(width: 22)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: item.title).fontWeight(.medium).lineLimit(1)
-                    if !item.detail.isEmpty { Text(verbatim: item.detail).font(.caption).lineLimit(1).opacity(0.75) }
+                    if !item.detail.isEmpty { Text(verbatim: item.detail).authorLink(item.authorID).font(.caption).lineLimit(1).opacity(0.75) }
                 }
                 Spacer()
                 if active && item.file != nil { Text(chosen != nil || input.isEmpty ? "Space to preview" : "↓ to select").font(.caption) }

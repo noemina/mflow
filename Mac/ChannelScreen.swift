@@ -502,9 +502,15 @@ struct ChannelScreen: View {
             }
             timeline(unreadRows: activity, openingThreads: openingThreads).safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
-                    let typing = store.typingUsers(in: channel.id)
+                    let typing = store.typingPeople(in: channel.id)
                     if !typing.isEmpty {
-                        Text(typing.joined(separator: ", ") + " typing…")
+                        HStack(spacing: 3) {
+                            ForEach(typing) { person in
+                                Text(verbatim: person.displayName).lineLimit(1).authorLink(person.id)
+                                if person.id != typing.last?.id { Text(",") }
+                            }
+                            Text("typing…")
+                        }
                             .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 2)
                             .background(.regularMaterial, in: Capsule())
                     }
@@ -818,6 +824,7 @@ struct ChannelScreen: View {
         let sent: MMPost
         if independent {
             do { sent = try await store.post(text: store.draftText(in: draftKey), channelID: channel.id, stagingKey: draftKey) }
+            catch is BroadcastCancelled { return }
             catch { presentationError = error.localizedDescription; return }
         } else {
             let selection = store.selectionVersion

@@ -282,6 +282,7 @@ struct ChannelUnreadActivity: View {
             }
         }
         .padding(14).frame(width: 340, alignment: .leading)
+        .messageReferenceNavigation(store: store, open: open)
         .task(id: retry) { await load() }
     }
 
@@ -293,7 +294,7 @@ struct ChannelUnreadActivity: View {
                 if showsThreadTitle { Text("Thread title").font(.caption).foregroundStyle(.secondary) }
                 Text(verbatim: text).fontWeight(.medium).lineLimit(2)
                 HStack(spacing: 6) {
-                    if let author { Text(verbatim: author).lineLimit(1) }
+                    if let author { Text(verbatim: author).lineLimit(1).authorLink(post.userID) }
                     if let replies {
                         UnreadBadge(.reply, count: replies)
                     }

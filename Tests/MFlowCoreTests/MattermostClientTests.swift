@@ -29,6 +29,14 @@ final class MattermostClientTests: XCTestCase {
         XCTAssertNil(channels[0].teamDisplayName)
     }
 
+    func testChannelTimeZonesAndDirectMessageCreation() async throws {
+        let client = try client()
+        let zones = try await client.channelTimeZones(in: "open")
+        XCTAssertEqual(zones, ["Europe/Zurich", "Asia/Tokyo"])
+        let dm = try await client.openDirectMessage(with: "alex", userID: "sam")
+        XCTAssertEqual(dm.directPartnerID(for: "sam"), "alex")
+    }
+
     func testChannelDirectoryOutagesStillAllowBrowsing() async throws {
         let channels = try await client(token: "limited").channels(for: "sam")
         XCTAssertEqual(channels.count, 4)
@@ -126,6 +134,11 @@ private final class MattermostFixture: URLProtocol {
                 ["id": "other", "display_name": "CERN Operations", "name": "different-team"],
                 ["id": "team", "display_name": "CERN Operations", "name": "ops"]
             ])
+        case ("GET", "/chat/api/v4/channels/open/timezones"):
+            return (200, ["Europe/Zurich", "Asia/Tokyo"])
+        case ("POST", "/chat/api/v4/channels/direct"):
+            XCTAssertEqual(try JSONDecoder().decode([String].self, from: body()), ["sam", "alex"])
+            return (201, channel("direct", type: "D", name: "alex__sam", display: "", time: 0))
         case ("GET", "/chat/api/v4/channels/direct/posts"):
             let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
             XCTAssertTrue(query.contains(.init(name: "per_page", value: "60")))

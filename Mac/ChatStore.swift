@@ -135,6 +135,7 @@ final class ChatStore {
         draft.text = text
         editDraft(draft, in: key)
     }
+    @ObservationIgnored var presentBroadcastWarning = BroadcastWarning.present
     private var submittingKeys = Set<String>()
     func isSubmittingDraft(_ key: String) -> Bool { submittingKeys.contains(key) }
     func draftText(in channelID: String) -> String { drafts[channelID]?.text ?? "" }
@@ -164,11 +165,14 @@ final class ChatStore {
         selectedID.map { typingUsers(in: $0) } ?? []
     }
     func typingUsers(in channelID: String) -> [String] {
+        typingPeople(in: channelID).map(\.displayName)
+    }
+    func typingPeople(in channelID: String) -> [MMUser] {
         typingExpiry.compactMap { key, expires in
             guard key.hasPrefix(channelID + "/"), expires > .now,
                   let id = key.split(separator: "/").last else { return nil }
-            return users[String(id)]?.displayName
-        }.sorted()
+            return users[String(id)]
+        }.sorted { $0.displayName < $1.displayName }
     }
 
     init(disk: WorkspaceDisk? = nil, attachments: AttachmentStore = AttachmentStore(),
@@ -185,6 +189,22 @@ final class ChatStore {
     private(set) var selectedID: String?
     private(set) var posts: [MMPost] = []
     private(set) var users: [String: MMUser] = [:]
+    @ObservationIgnored private var profileChecks: [String: Date] = [:]
+
+    // Older workspace snapshots have names but no profile fields.
+    func refreshedProfile(_ person: MMUser) async -> MMUser {
+        guard let client, !isOffline else { return person }
+        let lastCheck = profileChecks[person.id] ?? (person.localTimeZone == nil ? .distantPast : .now)
+        profileChecks[person.id] = lastCheck
+        guard lastCheck.timeIntervalSinceNow < -300,
+              let fresh = try? await client.users(ids: [person.id])[person.id],
+              self.client === client, !Task.isCancelled else { return person }
+        profileChecks[person.id] = .now
+        users[person.id] = fresh
+        changes.users = true
+        scheduleSave()
+        return fresh
+    }
     private(set) var isSigningIn = false
     /// True from launch until the saved session has been looked up, so the sign-in prompt does not flash.
     private(set) var isRestoring = false
@@ -335,6 +355,7 @@ final class ChatStore {
         user = nil
         directory = ChannelDirectory([])
         users = [:]
+        profileChecks = [:]
         drafts = [:]
         sending = []
         submittingKeys = []
@@ -674,7 +695,8 @@ final class ChatStore {
         errorMessage = nil
         do {
             return try await submit(text: submitted.text, channelID: id, rootID: nil, key: id, id: submitted.pendingID)
-        } catch {
+        } catch is BroadcastCancelled { return nil }
+        catch {
             let name = channels.first(where: { $0.id == id })?.displayName ?? "the conversation"
             await report(error, from: client, context: "Send to \(name) was not confirmed. Check the conversation before retrying.")
             return nil
@@ -697,6 +719,12 @@ final class ChatStore {
         if let key, !submittingKeys.insert(key).inserted { throw TransferFailure("This draft is already being sent.") }
         defer { if let key, self.client === client { submittingKeys.remove(key) } }
 
+        if let channel = channel(withID: channelID), !channel.isDM, let mention = BroadcastWarning.mention(in: text) {
+            let pendingID = key.flatMap { drafts[$0]?.pendingID }
+            try await confirmBroadcast(mention, in: channel, client: client)
+            guard self.client === client, self.channel(withID: channelID) != nil,
+                  key.flatMap({ drafts[$0]?.pendingID }) == pendingID else { throw BroadcastCancelled() }
+        }
         let submitted = key.flatMap { drafts[$0] }
         if let submitted, submitted.text != text {
             throw TransferFailure("The draft changed before sending. Review it and send again.")

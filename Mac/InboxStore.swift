@@ -1169,7 +1169,8 @@ final class InboxStore {
             replyIDs[destination] = nil
             if markRead && post.id != post.pendingPostID { await self.markRead(item, allowUndo: false) }
             return true
-        } catch { if generation == account { errorMessage = error.localizedDescription }; return false }
+        } catch is BroadcastCancelled { return false }
+        catch { if generation == account { errorMessage = error.localizedDescription }; return false }
     }
 
     func markAllRead() async {
