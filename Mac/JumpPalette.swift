@@ -85,6 +85,7 @@ struct JumpPalette: View {
     @State private var section: JumpSection?
     @State private var localPosts: [MMPost] = []
     @State private var remotePosts: [MMPost] = []
+    @State private var localFiles: [AttachmentRecord] = []
     @State private var remoteFiles: Set<String> = []
     @State private var chosen: String?
     @State private var searching = false
@@ -104,13 +105,13 @@ struct JumpPalette: View {
                 list += channels.prefix(12).map { .init(id: "c" + $0.id, section: .conversations, title: $0.workspaceTitle,
                                                         detail: $0.teamDisplayName ?? "", icon: $0.channelSymbol, action: .open(.channel($0.id))) }
             }
-            let fileMatches = store.attachments.records.values.filter { entry in
+            let fileMatches = localFiles.filter { entry in
                 let f = entry.file
                 let info = store.attachments.info(for: f)
                 guard q.fileKind != "plot" || f.isImage || info?.isPlot == true else { return false }
                 guard q.fileKind != "pdf" || f.isPDF else { return false }
                 guard qualifies(q, channelID: entry.channelID, userID: entry.userID, date: entry.createdAt, remote: remoteFiles.contains(entry.id)) else { return false }
-                return remoteFiles.contains(entry.id) || matches(f.name) || (!terms.isEmpty && matches(info?.text ?? ""))
+                return true
             }.sorted { $0.createdAt > $1.createdAt }
             list += fileMatches.prefix(12).map { entry in
                 .init(id: "f" + entry.id, section: .files, title: entry.file.name,
@@ -206,6 +207,24 @@ struct JumpPalette: View {
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.94), in: .rect(cornerRadius: 18))
             .glassEffect(.regular, in: .rect(cornerRadius: 18)).shadow(color: .black.opacity(0.12), radius: 18, y: 8)
         .task(id: input) { await searchRemote() }
+        .task(id: FileSearch(input: input, remote: remoteFiles, revision: store.attachments.libraryRevision)) {
+            let q = query
+            guard !q.commandsOnly else { localFiles = []; return }
+            var filter = LibraryFilter(text: q.text, remote: remoteFiles)
+            if q.fileKind == "plot" { filter.kind = .pictures }
+            if let author = q.author, !author.isEmpty {
+                filter.sender = store.users.values.first { $0.username.caseInsensitiveCompare(author) == .orderedSame }?.id ?? ""
+            }
+            if let name = q.channel, !name.isEmpty {
+                filter.channels = store.channels.filter {
+                    $0.name.localizedCaseInsensitiveContains(name) || $0.workspaceTitle.localizedCaseInsensitiveContains(name)
+                }.map(\.id)
+            }
+            filter.before = q.dateLimit
+            filter.pdfOnly = q.fileKind == "pdf"
+            let result = try? await store.attachments.libraryPage(filter, limit: 12)
+            if !Task.isCancelled { localFiles = result?.entries ?? [] }
+        }
         .task(id: LocalSearch(input: input, account: store.user?.id, revision: store.contentRevision)) {
             localPosts = []
             let q = query
@@ -213,6 +232,11 @@ struct JumpPalette: View {
             let posts = await store.cachedPosts(matching: q)
             if !Task.isCancelled { localPosts = posts }
         }
+    }
+    private struct FileSearch: Equatable {
+        let input: String
+        let remote: Set<String>
+        let revision: Int
     }
     private struct LocalSearch: Equatable {
         let input: String

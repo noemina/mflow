@@ -11,6 +11,14 @@ struct AttachmentInfo: Codable, Hashable, Sendable {
     var isImage = false
     var isLocked = false
     var textPages: [String] = []
+    var indexedPages: Int?
+    var summary: Self {
+        guard !textPages.isEmpty else { return self }
+        var copy = self
+        copy.indexedPages = textPages.count
+        copy.textPages = []
+        return copy
+    }
     var isPlot: Bool {
         if isImage { return true }
         guard pageCount == 1, let width, let height, width > 0, height > 0 else { return false }

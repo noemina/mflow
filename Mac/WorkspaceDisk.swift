@@ -155,6 +155,14 @@ final class WorkspaceDisk: @unchecked Sendable {
         try queue.sync { try body(database(account)) }
     }
 
+    @MainActor func libraryOperation<T: Sendable>(_ account: String, _ body: @escaping @Sendable (WorkspaceDatabase) throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result { try body(self.database(account)) })
+            }
+        }
+    }
+
     /// Submit in caller order. Subsequent synchronous reads and account cleanup share the same queue.
     func enqueueWrite(_ account: String, _ body: @escaping @Sendable (WorkspaceDatabase) throws -> Void,
                       onError: @escaping @MainActor @Sendable (Error) -> Void) {

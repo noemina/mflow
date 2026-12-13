@@ -382,10 +382,8 @@ struct ForwardAttachment: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Forward attachment").font(.title2.bold())
             Label(file.lastPathComponent, systemImage: "paperclip").lineLimit(2)
-            Picker("Conversation", selection: $channelID) {
-                Text("Choose a conversation…").tag("")
-                ForEach(store.channels) { channel in Text(channel.workspaceTitle).tag(channel.id) }
-            }
+            ConversationPicker(channels: store.channels, selection: channelID) { channelID = $0 }
+                .disabled(busy)
             TextField("Add a message (optional)", text: $text)
             if let errorText { Text(errorText).font(.callout).foregroundStyle(.secondary) }
             HStack { Spacer()
@@ -500,7 +498,8 @@ struct WorkspaceSecondaryView: View {
             case .inbox: InboxView(store: store, open: navigate, receivesExternalFocus: false)
             case .threads: InboxThreadsView(store: store, embedded: embedded, openThread: { navigate(.thread(containing: $0)) })
             case .files:
-                AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles,
+                AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, resolveUsers: store.resolveUsers,
+                                  channelID: scopedFiles,
                                   backToChannel: scopedFiles.map { id in { navigate(.channel(id)) } },
                                   jump: { navigate(.message(channelID: $0, postID: $1)) }, forward: { forwarding = ForwardFile(lease: $0) })
                     .id(scopedFiles)

@@ -76,7 +76,8 @@ targets:
     sources:
       - path: CLI
         excludes: [CLI.entitlements]
-      - Shared
+      - path: Shared
+        excludes: [SearchPicker.swift]
     settings:
       base:
         PRODUCT_NAME: mflow

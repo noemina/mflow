@@ -38,8 +38,10 @@ extension MattermostClient {
         try await get(["files", id, "info"])
     }
 
+    public static let fileSearchPageSize = 60
+
     public func searchFiles(_ terms: String, page: Int = 0) async throws -> [MMFile] {
-        struct Search: Encodable { let terms: String; let page: Int; let per_page = 60 }
+        struct Search: Encodable { let terms: String; let page: Int; let per_page = MattermostClient.fileSearchPageSize }
         struct Result: Decodable { let order: [String]; let file_infos: [String: MMFile] }
         let bytes = try await request(["files", "search"], method: "POST",
                                       body: JSONEncoder().encode(Search(terms: terms, page: page)))

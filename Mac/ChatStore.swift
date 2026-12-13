@@ -548,6 +548,7 @@ final class ChatStore {
                 changes.inbox = true
             }
             attachments.prune(keepingChannels: allowed)
+            if started { attachments.syncLibrary() }
             confirmedMemberships = true
             if directory !== refreshed {
                 directory = refreshed
@@ -948,6 +949,12 @@ final class ChatStore {
         for post in page {
             participants.formUnion(post.reactions.map(\.userID))
         }
+        guard self.client === client else { return }
+        await resolveUsers(participants)
+    }
+
+    func resolveUsers(_ participants: Set<String>) async {
+        guard let client else { return }
         let missing = participants.subtracting(users.keys).filter { !$0.isEmpty }
         guard !missing.isEmpty else { return }
         do {

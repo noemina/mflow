@@ -4,6 +4,86 @@ import XCTest
 @testable import MFlow
 
 final class WorkspaceDiskTests: XCTestCase {
+    func testMigratesLegacyFileIndexAndKeepsExtractedText() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        try disk.withDatabase("me") { db in
+            try db.execute("DROP TABLE file_text")
+            try db.execute("DROP TABLE attachment_files")
+            try db.execute("DROP TABLE file_sync")
+            try db.execute("CREATE TABLE attachment_files(id TEXT PRIMARY KEY NOT NULL,record BLOB,details BLOB)")
+            let file = MMFile(id: "doc", name: "report.pdf", size: 1, mimeType: "application/pdf", fileExtension: "pdf")
+            let record = AttachmentRecord(file: file, postID: "post", channelID: "a", userID: "u", createdAt: .now, message: "old")
+            try db.execute("INSERT INTO attachment_files VALUES (?,?,?)", [.text(file.id), try .encoded(record),
+                           try .encoded(AttachmentInfo(textPages: ["Telescope"]))])
+            try db.execute("PRAGMA user_version = 1")
+        }
+        try WorkspaceDisk(root: root).withDatabase("me") { db in
+            let filter = LibraryFilter(text: "tele", pdfOnly: true)
+            XCTAssertEqual(try db.loadAttachments().details["doc"]?.textPages, [])
+            XCTAssertEqual(try db.attachmentInfo("doc")?.textPages, ["Telescope"])
+            XCTAssertEqual(try db.libraryPage(filter, limit: 1).entries.first?.message, "old")
+            try db.storeAttachmentDetails(AttachmentInfo(textPages: ["Revised"]), for: "doc")
+            XCTAssertTrue(try db.libraryPage(filter, limit: 1).entries.isEmpty)
+            XCTAssertEqual(try db.libraryPage(LibraryFilter(text: "revis"), limit: 1).entries.first?.id, "doc")
+        }
+    }
+
+    func testEarlyFileIndexRestoresSummariesAndSenderFilters() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try WorkspaceDisk(root: root).withDatabase("me") { db in
+            let file = MMFile(id: "doc", name: "report.pdf", size: 1, mimeType: "application/pdf", fileExtension: "pdf")
+            try db.storeAttachmentRecords([AttachmentRecord(file: file, postID: "post", channelID: "a",
+                                                          userID: "sender", createdAt: .now, message: "")])
+            try db.storeAttachmentDetails(AttachmentInfo(textPages: ["Telescope"]), for: file.id)
+            try db.execute("DROP INDEX file_summary")
+            try db.execute("ALTER TABLE attachment_files DROP COLUMN summary")
+            try db.execute("ALTER TABLE attachment_files DROP COLUMN pdf")
+            try db.execute("PRAGMA user_version = 2")
+        }
+        try WorkspaceDisk(root: root).withDatabase("me") { db in
+            XCTAssertEqual(try db.loadAttachments().details["doc"]?.indexedPages, 1)
+            let page = try db.libraryPage(LibraryFilter(text: "tele", sender: "sender", pdfOnly: true), limit: 10)
+            XCTAssertEqual(page.senders, ["sender"])
+            XCTAssertEqual(page.entries.map(\.id), ["doc"])
+        }
+    }
+
+    func testLargeAttachmentLibrary() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        try disk.withDatabase("me") { db in
+            let records = (0..<10000).map { i in
+                AttachmentRecord(file: MMFile(id: "file\(i)", name: "Résumé_\(i).pdf", size: 1234,
+                                              mimeType: "application/pdf", fileExtension: "pdf"),
+                                 postID: "p\(i)", channelID: i.isMultiple(of: 2) ? "a" : "b", userID: "sender",
+                                 createdAt: Date(timeIntervalSince1970: Double(i)), message: "conference")
+            }
+            try db.storeAttachmentRecords(records)
+            let start = ContinuousClock.now
+            let page = try db.libraryPage(LibraryFilter(), limit: 100)
+            let browse = start.duration(to: .now)
+            let searchStart = ContinuousClock.now
+            let filtered = try db.libraryPage(LibraryFilter(text: "resum 9876 conf", channel: "a", sender: "sender"), limit: 100)
+            print("Library 10k browse \(browse), prefix search \(searchStart.duration(to: .now))")
+            XCTAssertEqual(page.counts[.documents], 10000)
+            XCTAssertEqual(page.entries.first?.id, "file9999")
+            XCTAssertEqual(filtered.entries.map(\.id), ["file9876"])
+            XCTAssertEqual(try db.libraryPage(LibraryFilter(), limit: 5, offset: 100).entries.first?.id, "file9899")
+            XCTAssertEqual(try db.loadAttachments().records.count, 120)
+            let info = AttachmentInfo(pageCount: 1, width: 100, height: 100, textPages: ["Muon spectrometer"])
+            try db.storeAttachmentDetails(info, for: "file1")
+            let search = LibraryFilter(text: "muon spec", kind: .pictures)
+            XCTAssertEqual(try db.libraryPage(search, limit: 1).entries.first?.id, "file1")
+            try db.deleteAttachmentRecords(["file1"])
+            XCTAssertTrue(try db.libraryPage(search, limit: 1).entries.isEmpty)
+            XCTAssertTrue(try db.query("SELECT rowid FROM file_text WHERE file_text MATCH 'muon'") { $0.integer(0) }.isEmpty)
+        }
+    }
+
     private func user(_ id: String) throws -> MMUser {
         try JSONDecoder().decode(MMUser.self, from: JSONSerialization.data(withJSONObject: ["id": id, "username": id]))
     }

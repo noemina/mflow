@@ -95,6 +95,11 @@ final class AttachmentStore {
             }
         }
     }
+    private(set) var libraryRevision = 0
+    private(set) var scannedFiles: Int?
+    private(set) var syncFailure: String?
+    @ObservationIgnored private var librarySync: Task<Void, Never>?
+    @ObservationIgnored private var nextSync = Date.distantPast
     private(set) var records: [String: AttachmentRecord] = [:]
     private(set) var details: [String: AttachmentInfo] = [:]
     private var previewURLs: [String: URL] = [:]
@@ -147,6 +152,9 @@ final class AttachmentStore {
     func configure(client: MattermostClient?, accountID: String?) {
         self.client = client
         guard self.accountID != accountID else { return }
+        librarySync?.cancel()
+        librarySync = nil; scannedFiles = nil; syncFailure = nil; nextSync = .distantPast
+        libraryRevision += 1
         for job in jobs.values { job.task.cancel() }
         for job in previews.values { job.task.cancel() }
         previews = [:]; indexing = []; unavailablePreviews = []; unavailableThumbnails = []; unrenderable = []
@@ -218,6 +226,7 @@ final class AttachmentStore {
             try disk.withDatabase(accountID) { db in
                 try db.transaction {
                     try db.execute("DELETE FROM attachment_files")
+                    try db.execute("DELETE FROM file_sync")
                     if !keepingStagedFiles {
                         try db.execute("DELETE FROM staged_attachments")
                         try db.execute("DELETE FROM attachment_uploads")
@@ -233,13 +242,29 @@ final class AttachmentStore {
     }
 
     func prune(keepingChannels ids: Set<String>) {
+        guard permittedChannels != ids else { return }
+        librarySync?.cancel()
+        librarySync = nil; nextSync = .distantPast; scannedFiles = nil
         permittedChannels = ids
-        removeRecords(records.values.filter { !$0.channelID.isEmpty && !ids.contains($0.channelID) })
+        removeMatching("channel <> '' AND channel NOT IN (SELECT value FROM json_each(?))",
+                       .text(String(decoding: (try? JSONEncoder().encode(ids)) ?? Data(), as: UTF8.self)))
     }
 
     func removeAttachments(forPostID id: String) {
         removedPosts.insert(id)
-        removeRecords(records.values.filter { $0.postID == id })
+        removeMatching("post=?", .text(id))
+    }
+
+    private func removeMatching(_ predicate: String, _ value: SQLValue) {
+        guard let accountID else { return }
+        do {
+            let removed = try disk.withDatabase(accountID) { db in
+                try db.query("SELECT record FROM attachment_files WHERE " + predicate, [value]) {
+                    try $0.decode(AttachmentRecord.self, 0)
+                }
+            }
+            removeRecords(removed)
+        } catch { message = "Could not prune the local file index. \(error.localizedDescription)" }
     }
 
     private func canRead(post: String, channel: String) -> Bool {
@@ -285,9 +310,10 @@ final class AttachmentStore {
     // The legacy JSON index used Staging/. Only the SQLite-owned directory is swept on open.
     private var stagingDirectory: URL? { support?.appending(path: "StagedFiles") }
 
-    private func updateIndex(_ body: @escaping @Sendable (WorkspaceDatabase) throws -> Void) {
+    private func updateIndex(refresh: Bool = true, _ body: @escaping @Sendable (WorkspaceDatabase) throws -> Void) {
         guard let accountID else { return }
         let session = generation
+        if refresh { libraryRevision += 1 }
         disk.enqueueWrite(accountID, body) { [weak self] error in
             guard let self, generation == session else { return }
             message = "Could not update the local file index. \(error.localizedDescription)"
@@ -349,9 +375,93 @@ final class AttachmentStore {
                                                   userID: file.userID ?? "", createdAt: file.createdAt ?? .distantPast, message: "")
         }
         let added = found.filter { records[$0.id] != $0 }
-        for entry in added { revokedFiles.remove(entry.id); records[entry.id] = entry }
-        if !added.isEmpty { updateIndex { try $0.storeAttachmentRecords(added) } }
+        for entry in added { revokedFiles.remove(entry.id) }
+        if !added.isEmpty { updateIndex { try $0.storeAttachmentRecords(added, onlyMissing: true) } }
         return found
+    }
+
+    func libraryRecord(_ id: String) async throws -> AttachmentRecord? {
+        guard !revokedFiles.contains(id) else { return nil }
+        if let record = records[id] { return record }
+        guard let accountID else { return nil }
+        let session = generation
+        let result = try await disk.libraryOperation(accountID) { try $0.attachment(id) }
+        guard generation == session, !revokedFiles.contains(id) else { throw CancellationError() }
+        return result
+    }
+
+    func indexedPages(_ id: String) async throws -> [String] {
+        guard let accountID, details[id]?.indexedPages != nil else { return [] }
+        let session = generation
+        let pages = try await disk.libraryOperation(accountID) { try $0.attachmentInfo(id)?.textPages ?? [] }
+        guard session == generation, !revokedFiles.contains(id) else { throw CancellationError() }
+        return pages
+    }
+
+    func libraryPage(_ filter: LibraryFilter, limit: Int, offset: Int = 0) async throws -> LibraryPage {
+        guard let accountID else { return LibraryPage() }
+        let session = generation
+        let result = try await disk.libraryOperation(accountID) { try $0.libraryPage(filter, limit: limit, offset: offset) }
+        guard generation == session else { throw CancellationError() }
+        return result
+    }
+
+    func syncLibrary(force: Bool = false) {
+        guard librarySync == nil, let accountID, let client, let permittedChannels,
+              force || Date() >= nextSync else { return }
+        let membership = permittedChannels.sorted().joined(separator: ",")
+        let start = Date()
+        scannedFiles = 0; syncFailure = nil
+        librarySync = Task(priority: .utility) {
+            defer {
+                if !Task.isCancelled { librarySync = nil; scannedFiles = nil; libraryRevision += 1 }
+            }
+            do {
+                // The first sync implementation mistook an empty second page for complete history.
+                // Version the membership key so existing accounts get one new full scan.
+                let syncKey = "v2:" + membership
+                let since = try await disk.libraryOperation(accountID) { db in
+                    try db.query("SELECT since FROM file_sync WHERE channels=?", [.text(syncKey)]) { $0.text(0) }.first
+                }
+                var cursor = FileHistoryCursor(since: since ?? "1970-01-01")
+                var batches = 0
+                while true {
+                    try Task.checkCancellation()
+                    let files = try await client.searchFiles(cursor.terms, page: cursor.page)
+                    try Task.checkCancellation()
+                    if files.isEmpty { break }
+                    let more = try cursor.advance(files)
+                    let batch = files.filter { canRead(post: $0.postID ?? "", channel: $0.channelID ?? "") }.map {
+                        AttachmentRecord(file: $0, postID: $0.postID ?? "", channelID: $0.channelID ?? "",
+                                         userID: $0.userID ?? "", createdAt: $0.createdAt ?? .distantPast, message: "")
+                    }
+                    try await disk.libraryOperation(accountID) { try $0.storeAttachmentRecords(batch, onlyMissing: true) }
+                    try Task.checkCancellation()
+                    scannedFiles? += files.count
+                    if batches % 5 == 0 { libraryRevision += 1 }
+                    batches += 1
+                    if !more { break }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+                if let day = cursor.saturatedDay {
+                    // A rapid retry cannot get past a full day on a date-only backend.
+                    syncFailure = "Mattermost returned 100 files for \(day). Some files from that day may be missing."
+                    nextSync = Date().addingTimeInterval(86400)
+                    return
+                }
+                // Overlap the date boundary for uploads arriving during pagination.
+                let date = start.addingTimeInterval(-86400).ISO8601Format(.iso8601.year().month().day().dateSeparator(.dash))
+                try await disk.libraryOperation(accountID) { db in
+                    try db.execute("INSERT OR REPLACE INTO file_sync VALUES (1,?,?)", [.text(syncKey), .text(date)])
+                }
+                try Task.checkCancellation()
+                nextSync = start.addingTimeInterval(900)
+            } catch {
+                guard !Task.isCancelled else { return }
+                syncFailure = "File sync paused. " + error.localizedDescription
+                nextSync = Date().addingTimeInterval(120)
+            }
+        }
     }
 
     func thumbnailURL(for file: MMFile) -> URL? { previewURLs[file.id] ?? thumbnailURLs[file.id] }
@@ -467,8 +577,8 @@ final class AttachmentStore {
 
     private func saveInfo(_ info: AttachmentInfo, for file: MMFile) {
         guard details[file.id] != info else { return }
-        details[file.id] = info
-        updateIndex { try $0.storeAttachmentDetails(info, for: file.id) }
+        details[file.id] = info.summary
+        updateIndex(refresh: !file.isImage) { try $0.storeAttachmentDetails(info, for: file.id) }
     }
 
     private func inspectOriginal(_ source: URL, file: MMFile, cache: AttachmentCache, indexText: Bool) async throws {
@@ -492,14 +602,14 @@ final class AttachmentStore {
         }
         try check(cache, file: file)
         // Publishing the classification can replace the visible card. Its successor must find the thumbnail on disk.
-        if details[file.id]?.textPages.isEmpty != false { saveInfo(info, for: file) }
-        if indexText, file.isPDF, let count = details[file.id]?.pageCount, details[file.id]?.textPages.count != count {
+        if details[file.id]?.indexedPages == nil { saveInfo(info, for: file) }
+        if indexText, file.isPDF, let count = details[file.id]?.pageCount, details[file.id]?.indexedPages != count {
             let pages = await AttachmentRenderer.extractText(source)
             try check(cache, file: file)
             guard var info = details[file.id] else { return }
             info.textPages = pages
             saveInfo(info, for: file)
-            if let accountID, let record = records[file.id] {
+            if let accountID, let record = try await libraryRecord(file.id) {
                 WorkspaceIntegration.shared.indexAttachment(id: file.id, name: file.name, text: pages.joined(separator: "\n"),
                                                            channel: record.channelID, post: record.postID, account: accountID)
             }
@@ -738,7 +848,7 @@ final class AttachmentStore {
     }
 
     func originalMessage(for file: MMFile) async throws -> JumpRoute {
-        let record = records[file.id]
+        let record = try await libraryRecord(file.id)
         let postID = record?.postID ?? file.postID ?? ""
         guard !postID.isEmpty else {
             throw TransferFailure("The original message is unavailable.")
@@ -880,5 +990,50 @@ final class AttachmentStore {
 
     func removeStaged(_ items: [StagedAttachment], for key: String) {
         if discardSubmitted(items) { didEnqueue(items, for: key) }
+    }
+}
+
+// Mattermost's SQL search ignores per_page, returns up to 100 newest files,
+// and always returns an empty page 1. Other backends honor our 60-file pages.
+// https://github.com/mattermost/mattermost/blob/v11.7.16/server/channels/store/sqlstore/file_info_store.go#L537-L557
+struct FileHistoryCursor {
+    let since: String
+    private(set) var page = 0
+    private(set) var saturatedDay: String?
+    private var before: String?
+    private var previous: [String] = []
+
+    init(since: String) { self.since = since }
+
+    var terms: String { "after:" + since + (before.map { " before:" + $0 } ?? "") }
+
+    mutating func advance(_ files: [MMFile]) throws -> Bool {
+        let ids = files.map(\.id)
+        guard ids != previous else { throw TransferFailure("Server repeated a page of files.") }
+        previous = ids
+        if before == nil && files.count <= MattermostClient.fileSearchPageSize {
+            page += 1
+            return true
+        }
+        guard files.count >= 100 else { return false }
+        let dates = files.compactMap(\.createdAt)
+        guard dates.count == files.count, let oldest = dates.min(), let newest = dates.max() else {
+            throw TransferFailure("Missing dates in Mattermost file search.")
+        }
+        let format = Date.ISO8601FormatStyle().year().month().day().dateSeparator(.dash)
+        let day = oldest.formatted(format)
+        // before: is exclusive in UTC. Include the oldest day again so a batch
+        // ending partway through that day cannot drop the rest of its files.
+        let next: String
+        if newest.formatted(format) == day {
+            saturatedDay = day
+            next = day
+        } else {
+            next = oldest.addingTimeInterval(86400).formatted(format)
+        }
+        guard before.map({ next < $0 }) ?? true else { throw TransferFailure("Server ignored the file date filter.") }
+        before = next
+        page = 0
+        return true
     }
 }

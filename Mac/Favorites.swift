@@ -114,6 +114,7 @@ struct FavoriteControl: View {
     let channel: MMChannel
     var team: String?
     var compact = false
+    @State private var choosingTeams = false
 
     var body: some View {
         let selected = store.visibleFavorites.teams(for: channel.id)
@@ -125,6 +126,26 @@ struct FavoriteControl: View {
             if let scope {
                 Button(action, systemImage: icon) { change([scope], adding: !starred) }
                     .help(action)
+            } else if compact {
+                Button("Favorites by Team", systemImage: icon) { choosingTeams = true }
+                    .help("Choose the teams where this conversation is a favorite")
+                    .popover(isPresented: $choosingTeams) {
+                        VStack(spacing: 0) {
+                            SearchChoiceList(prompt: "Find a team", choices: store.favoriteTeams.map {
+                                PickerChoice(id: $0.id, title: $0.name, enabled: store.inbox.favorites.byTeam[$0.id] != nil)
+                            }, selected: Set(selected)) { id in
+                                change([id], adding: !selected.contains(id))
+                            }
+                            if !selected.isEmpty {
+                                Divider()
+                                Button("Remove from All Favorites", role: .destructive) {
+                                    change(selected, adding: false)
+                                    choosingTeams = false
+                                }
+                                .disabled(store.inbox.favoritesIncomplete).padding(10)
+                            }
+                        }
+                    }
             } else {
                 Menu {
                     Section("Favorite in Teams") {

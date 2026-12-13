@@ -431,6 +431,9 @@ final class WorkspacePresentationTests: XCTestCase {
         window.contentViewController = NSHostingController(rootView: ConversationView(store: store, fileID: "plot").id("library"))
         window.setContentSize(NSSize(width: 1330, height: 830))
         try await capture("files", window: window)
+        let info = try XCTUnwrap(window.childWindows?.first { $0.isVisible && (310...365).contains($0.frame.width) },
+                                 "A file opened directly should display its details in a popover")
+        try await capture("file-info", window: info)
         store.navigate(.inbox)
         NotificationCenter.default.post(name: .mflowShowJumpPalette, object: nil)
         try await capture("jump", window: window)

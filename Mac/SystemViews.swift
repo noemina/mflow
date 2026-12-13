@@ -78,14 +78,13 @@ struct DockShareSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Send to Mattermost").font(.title2.weight(.semibold))
             Text(integration.shareFiles.map(\.lastPathComponent).joined(separator: ", ")).lineLimit(3)
-            Picker("Conversation", selection: $channelID) {
-                ForEach(store.channels) { channel in Text(channel.displayName).tag(Optional(channel.id)) }
-            }
+            ConversationPicker(channels: store.channels, selection: channelID) { channelID = $0 }
+                .disabled(sending)
             if !threads.isEmpty {
-                Picker("Thread", selection: $thread) {
-                    Text("New message").tag(String?.none)
-                    ForEach(threads) { Text(String($0.message.prefix(70))).tag(Optional($0.id)) }
-                }
+                ThreadPicker(threads: threads.map { post in
+                    TransferThread(id: post.id, title: post.message.isEmpty ? post.files.first?.name ?? "Attachment" : post.message)
+                }, selection: $thread)
+                .disabled(sending)
             }
             TextField("Add a message", text: $text, axis: .vertical).lineLimit(2...6)
             if let error { Text(error).foregroundStyle(.red) }
@@ -117,5 +116,26 @@ struct DockShareSheet: View {
             integration.showShare = false
         } catch is BroadcastCancelled { return }
         catch { self.error = error.localizedDescription }
+    }
+}
+
+extension MMChannel {
+    var pickerChoice: PickerChoice {
+        PickerChoice(id: id, title: workspaceTitle, detail: teamDisplayName ?? "",
+                     aliases: [name, "#" + name, teamSlug ?? ""].joined(separator: " "), symbol: channelSymbol)
+    }
+}
+
+struct ConversationPicker: View {
+    let channels: [MMChannel]
+    let selection: String?
+    let pick: (String) -> Void
+
+    var body: some View {
+        let channel = channels.first { $0.id == selection }
+        SearchPicker(label: "Conversation", prompt: "Find a conversation",
+                     value: channel.map { [$0.teamDisplayName, $0.workspaceTitle].compactMap { $0 }.joined(separator: " / ") } ?? "Choose…",
+                     selection: selection, choices: { channels.map(\.pickerChoice) }, pick: pick)
+            .disabled(channels.isEmpty)
     }
 }

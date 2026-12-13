@@ -582,7 +582,8 @@ struct ConversationView: View {
         case .threads:
             InboxThreadsView(store: store, openThread: openThread)
         case .files:
-            AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles, initialFileID: initialFileID,
+            AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, resolveUsers: store.resolveUsers,
+                              channelID: scopedFiles, initialFileID: initialFileID,
                               backToChannel: scopedFiles.map { id in { open(.channel(id), .current) } },
                               jump: { open(.message(channelID: $0, postID: $1), .current) },
                               forward: { forwarding = ForwardFile(lease: $0) })
@@ -717,7 +718,7 @@ private struct ReadConfirmation: View {
             guard let client else { return }
             do {
                 let file: MMFile
-                if let record = attachments.records[fileID] { file = record.file }
+                if let record = try await attachments.libraryRecord(fileID) { file = record.file }
                 else { file = try await client.fileInfo(fileID) }
                 guard self.client === client else { return }
                 var context = cachedPosts(in: channelID).flatMap(\.files)

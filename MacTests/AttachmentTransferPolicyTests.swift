@@ -38,6 +38,67 @@ final class AttachmentTransferPolicyTests: XCTestCase {
         return Fixture(store: store, directory: root, network: server)
     }
 
+    func testSQLSearchBackfillsBeyondFirstHundredAndReplacesOldCheckpoint() async throws {
+        let fixture = try fixture()
+        let disk = WorkspaceDisk(root: fixture.directory.appending(path: "support/.workspaces"))
+        try disk.withDatabase("me") { db in
+            try db.execute("INSERT INTO file_sync VALUES (1,'allowed','2026-12-01')")
+        }
+        fixture.network.sqlSearch.withLock { $0 = true }
+        fixture.store.prune(keepingChannels: ["allowed"])
+        fixture.store.syncLibrary()
+        for _ in 0..<500 where fixture.store.scannedFiles != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(fixture.store.scannedFiles)
+        XCTAssertNil(fixture.store.syncFailure)
+        let result = try await fixture.store.libraryPage(LibraryFilter(), limit: 300)
+        XCTAssertEqual(result.counts[.all], 237)
+        XCTAssertEqual(Set(result.entries.map(\.id)).count, 237)
+        XCTAssertEqual(fixture.network.terms.withLock { $0 }, [
+            "after:1970-01-01", "after:1970-01-01 before:2021-01-05", "after:1970-01-01 before:2021-01-03"
+        ])
+        fixture.store.syncLibrary(force: true)
+        for _ in 0..<300 where fixture.store.scannedFiles != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(fixture.store.syncFailure)
+        XCTAssertEqual(fixture.network.terms.withLock { $0.count }, 4)
+        XCTAssertNotEqual(fixture.network.terms.withLock { $0.last }, "after:1970-01-01")
+    }
+
+    func testSaturatedDayStillAdvancesToEarlierHistory() throws {
+        var cursor = FileHistoryCursor(since: "1970-01-01")
+        let files = (0..<100).map { index in
+            MMFile(id: "f\(index)", name: "a.png", size: 1, mimeType: "image/png", fileExtension: "png",
+                   createdAt: Date(timeIntervalSince1970: 1609459200))
+        }
+        XCTAssertTrue(try cursor.advance(files))
+        XCTAssertEqual(cursor.saturatedDay, "2021-01-01")
+        XCTAssertEqual(cursor.terms, "after:1970-01-01 before:2021-01-01")
+        XCTAssertThrowsError(try cursor.advance(files))
+    }
+
+    func testMetadataSyncContinuesPastFilteredPageAndPrunesColdRecords() async throws {
+        let fixture = try fixture()
+        let store = fixture.store
+        store.prune(keepingChannels: ["allowed"])
+        fixture.network.pages.withLock { $0 = ["lost", "allowed", ""] }
+        store.syncLibrary()
+        for _ in 0..<300 where store.scannedFiles != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(store.syncFailure)
+        XCTAssertNil(store.scannedFiles)
+        XCTAssertEqual(fixture.network.requests.withLock { $0 }, Array(repeating: "/api/v4/files/search", count: 3))
+        XCTAssertTrue(store.records.isEmpty)
+        let result = try await store.libraryPage(LibraryFilter(text: "det"), limit: 10)
+        XCTAssertEqual(result.entries.map(\.channelID), ["allowed"])
+        let record = try await store.libraryRecord("figure")
+        XCTAssertEqual(record?.channelID, "allowed")
+        let checkpoint = try WorkspaceDisk(root: fixture.directory.appending(path: "support/.workspaces")).withDatabase("me") { db in
+            try db.query("SELECT since FROM file_sync WHERE channels='v2:allowed'") { $0.text(0) }.first
+        }
+        XCTAssertNotNil(checkpoint)
+        store.prune(keepingChannels: [])
+        let pruned = try await store.libraryPage(LibraryFilter(), limit: 10)
+        XCTAssertTrue(pruned.entries.isEmpty)
+    }
+
     func testVisiblePDFProducesReusableCompressedThumbnailWithoutRetainingOriginal() async throws {
         let fixture = try fixture()
         await fixture.store.prepare(fixture.pdf)
@@ -165,6 +226,9 @@ private final class PreviewProtocol: URLProtocol {
         let pdf: Data
         let holdOriginal: Bool
         let releaseOriginal = DispatchSemaphore(value: 0)
+        let sqlSearch = OSAllocatedUnfairLock(initialState: false)
+        let terms = OSAllocatedUnfairLock(initialState: [String]())
+        let pages = OSAllocatedUnfairLock(initialState: [String]())
         let requests = OSAllocatedUnfairLock(initialState: [String]())
         init(pdf: Data, holdOriginal: Bool) { self.pdf = pdf; self.holdOriginal = holdOriginal }
     }
@@ -195,9 +259,42 @@ private final class PreviewProtocol: URLProtocol {
             (data, status, type) = (Data(base64Encoded: png)!, 200, "image/png")
         case "/api/v4/files/figure/thumbnail", "/api/v4/files/small/preview":
             (data, status, type) = (Data(), 404, "application/json")
+        case "/api/v4/files/search" where server.sqlSearch.withLock({ $0 }):
+            do {
+                let stream = request.httpBodyStream ?? InputStream(data: request.httpBody ?? Data())
+                stream.open()
+                defer { stream.close() }
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: stream) as? [String: Any])
+                let terms = try XCTUnwrap(body["terms"] as? String)
+                server.terms.withLock { $0.append(terms) }
+                let before = terms.components(separatedBy: " before:").dropFirst().first ?? "9999-12-31"
+                let after = String(terms.dropFirst(6).prefix(10))
+                var files: [String: Any] = [:]
+                var order: [String] = []
+                // 45 per day, with a partial newest day. Each cutoff splits a day.
+                if body["page"] as? Int == 0 {
+                    for index in (0..<237).reversed() {
+                        let day = "2021-01-0" + String(1 + index / 45)
+                        guard day > after && day < before else { continue }
+                        let id = "f\(index)"
+                        order.append(id)
+                        files[id] = ["id": id, "name": "photo.png", "size": 1, "mime_type": "image/png",
+                                     "extension": "png", "channel_id": "allowed",
+                                     "create_at": (1609459200 + index / 45 * 86400 + index) * 1000]
+                        if order.count == 100 { break }
+                    }
+                }
+                data = try JSONSerialization.data(withJSONObject: ["order": order, "file_infos": files])
+                status = 200
+                type = "application/json"
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
         case "/api/v4/files/search":
-            let files = #"{"order":["figure"],"file_infos":{"figure":{"id":"figure","name":"Detector.pdf","size":2048,"mime_type":"application/pdf","extension":"pdf"}}}"#
-            (data, status, type) = (Data(files.utf8), 200, "application/json")
+            let channel = server.pages.withLock { $0.isEmpty ? "channel" : $0.removeFirst() }
+            let files = channel.isEmpty ? #"{"order":[],"file_infos":{}}"# : #"{"order":["figure"],"file_infos":{"figure":{"id":"figure","name":"Detector.pdf","channel_id":"\#(channel)","size":2048,"mime_type":"application/pdf","extension":"pdf"}}}"#
+            (data, status, type) = (Data(files.replacingOccurrences(of: "figure", with: channel == "lost" ? "hidden" : "figure").utf8), 200, "application/json")
         default:
             XCTFail("Unexpected attachment request " + url.path)
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))

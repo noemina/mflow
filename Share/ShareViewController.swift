@@ -27,16 +27,16 @@ private struct ShareForm: View {
             if !urls.isEmpty {
                 Text(urls.map(\.lastPathComponent).joined(separator: ", ")).lineLimit(2).foregroundStyle(.secondary)
             }
-            Picker("Conversation", selection: $selected) {
-                ForEach(directory?.destinations ?? []) { c in
-                    Text([c.team, c.name].compactMap { $0 }.joined(separator: " / ")).tag(Optional(c.id))
+            SearchPicker(label: "Conversation", prompt: "Find a conversation",
+                         value: destination.map { [$0.team, $0.name].compactMap { $0 }.joined(separator: " / ") } ?? "Choose…",
+                         selection: selected, choices: {
+                (directory?.destinations ?? []).map {
+                    PickerChoice(id: $0.id, title: $0.name, detail: $0.team ?? "", aliases: $0.slug ?? "")
                 }
-            }
+            }) { selected = $0 }
+            .disabled(directory?.destinations.isEmpty != false)
             if let threads = destination?.threads, !threads.isEmpty {
-                Picker("Thread", selection: $thread) {
-                    Text("New message").tag(String?.none)
-                    ForEach(threads) { Text($0.title).tag(Optional($0.id)) }
-                }
+                ThreadPicker(threads: threads, selection: $thread)
             }
             TextField("Add a message", text: $message, axis: .vertical).lineLimit(2...5)
             if let error { Text(error).foregroundStyle(.red).font(.callout) }

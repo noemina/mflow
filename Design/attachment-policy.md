@@ -7,7 +7,8 @@ Images and single-page PDFs with a non-A4 page appear inline at their natural as
 ## When bytes move
 
 - Visible inline images request a server preview, falling back to a thumbnail when unavailable. Small icons can request a thumbnail. Both sizes share the thumbnail storage budget. Reuse cached images across channels, threads, Inbox, and Files. Use a previously generated thumbnail offline.
-- A visible PDF can require its original to determine the page dimensions or produce a first-page thumbnail. For an image without a usable server thumbnail, apply the same temporary-download rule. Limit concurrent preview work, share transfers for the same file, rasterize on a worker, then release the temporary original. Keep the PNG so revisiting the row is cheap.
+- In Files, sync only metadata and request thumbnails for visible items. Never fetch an original just to fill a gallery or list preview. Search the SQLite FTS5 index locally while waiting for server search results.
+- In a conversation, a visible PDF can require its original to determine the page dimensions or produce a first-page thumbnail. For an image without a usable server thumbnail, apply the same temporary-download rule. Limit concurrent preview work, share transfers for the same file, rasterize on a worker, then release the temporary original. Keep the PNG so revisiting the row is cheap.
 - Opening, Quick Look, saving, copying, pinning, dragging, and forwarding can request the original. An explicit action joins an in-progress transfer for that PDF and can open it as soon as the file is ready.
 - Searching and filtering can use records, previously indexed text, and thumbnail data. Notifications use cached pictures. These operations should not initiate original downloads.
 

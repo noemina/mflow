@@ -79,9 +79,31 @@ final class WorkspaceDatabase {
                 try script(Self.attachmentSchema)
                 try script("PRAGMA user_version = 1")
             }
-        case 1: break
+        case 1, 2, 3: break
         default:
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The workspace was saved by a newer version of MFlow."])
+        }
+        if version != 3 {
+            try transaction {
+                switch try query("PRAGMA user_version", [], { $0.integer(0) }).first {
+                case 1:
+                    try script(Self.librarySchema)
+                    try migrateLibrary()
+                case 2:
+                    // Earlier builds of the file index shipped different columns under version 2.
+                    let columns = try query("PRAGMA table_info(attachment_files)") { $0.text(1) }
+                    if !columns.contains("summary") {
+                        try execute("ALTER TABLE attachment_files ADD COLUMN summary BLOB")
+                        try execute("CREATE INDEX file_summary ON attachment_files(id,summary) WHERE summary IS NOT NULL")
+                    }
+                    if !columns.contains("pdf") {
+                        try execute("ALTER TABLE attachment_files ADD COLUMN pdf INTEGER")
+                    }
+                    if !columns.contains("summary") || !columns.contains("pdf") { try migrateLibrary() }
+                default: return
+                }
+                try script("PRAGMA user_version = 3")
+            }
         }
     }
 
