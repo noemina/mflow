@@ -70,7 +70,9 @@ struct ChannelScreen: View {
         self.independent = independent
         self.targetPostID = targetPostID
         self.inspectedThread = inspectedThread
-        _opening = State(initialValue: independent ? ConversationOpening() : store.opening)
+        let trace = independent ? ConversationOpening() : store.opening
+        if !independent { trace.record("screen initialized") }
+        _opening = State(initialValue: trace)
         if independent {
             let cached = store.openingTimeline(in: channel.id)
             let hasOlder = store.cachedHasOlder(in: channel.id)
@@ -271,6 +273,7 @@ struct ChannelScreen: View {
     @ViewBuilder private func timeline(unreadRows: UnreadActivityRows?, openingThreads: [ChannelThreadActivity]) -> some View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
         let allPosts = posts
+        let _ = opening.record("timeline preparation started")
         let timelinePosts = timelineCache.roots(in: allPosts)
         let queued = viewingHistory ? [] : store.queuedPosts(in: channel.id, rootID: nil, excluding: allPosts)
         let markedIDs = unreadRows.map { Set($0.messages.map(\.id)) }
@@ -288,6 +291,8 @@ struct ChannelScreen: View {
         let threads = timelineCache.threads(in: allPosts, unread: unreadByRoot)
         let rows = showFullTimeline || viewingHistory || targetRoot != nil ? allRows[...]
             : ChannelTimelineRow.openingRows(allRows, unread: firstUnreadID, threads: unreadByRoot, keeping: firstPresentedID)
+        let cachedTarget = OpeningTarget(unread: firstUnreadID, threads: openingThreads, roots: timelinePosts)
+        let _ = opening.record("timeline rows prepared")
         if timelinePosts.isEmpty && queued.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
             TranscriptLoadingView()
         } else if timelinePosts.isEmpty && queued.isEmpty {
@@ -376,12 +381,12 @@ struct ChannelScreen: View {
                 // Start layout at the nearer end before aligning the unread row precisely.
                 .defaultScrollAnchor(rows.startIndex == 0 && firstUnread.map { $0.createdAt <= timelinePosts[timelinePosts.count / 2].createdAt } == true
                                      ? .top : .bottom, for: .initialOffset)
-                .onChange(of: firstUnreadID, initial: true) { _, id in
-                    // A cached transcript can open at the marker while its latest page is in flight.
+                .onChange(of: cachedTarget, initial: true) { previous, target in
                     guard !readyToPosition, !positioned, targetPostID == nil else { return }
-                    openingMarkerID = id
-                    if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
-                    else { scrollPosition.scrollTo(edge: .bottom) }
+                    // The initial bottom anchor already handles a read channel. A cached thread
+                    // or divider can be targeted immediately, before the latest page arrives.
+                    if target != .bottom || previous != .bottom { applyOpeningTarget(target) }
+                    opening.record("cached position applied")
                 }
                 .onScrollPhaseChange { _, phase in
                     if phase == .interacting {
@@ -391,6 +396,7 @@ struct ChannelScreen: View {
                 }
                 .task(id: readyToPosition && targetPostID == nil) {
                     guard readyToPosition, !positioned, targetPostID == nil else { return }
+                    opening.record("final positioning started")
                     await positionOnOpen()
                 }
                 .onChange(of: posts.last?.id, initial: true) { old, new in
@@ -464,6 +470,7 @@ struct ChannelScreen: View {
     }
 
     private var channelBody: some View {
+        opening.record("channel body started")
         let activity = unreadRows
         let openingThreads = remainingOpeningThreads(in: activity)
         return VStack(spacing: 0) {
@@ -678,6 +685,31 @@ struct ChannelScreen: View {
         return roots[index]
     }
 
+    private enum OpeningTarget: Equatable {
+        case divider(String), thread(String), bottom
+
+        init(unread: String?, threads: [ChannelThreadActivity], roots: [MMPost]) {
+            if let unread { self = .divider(unread) }
+            else if let thread = threads.first(where: { activity in roots.contains { $0.id == activity.id } }) {
+                self = .thread(thread.id)
+            } else { self = .bottom }
+        }
+    }
+
+    private func applyOpeningTarget(_ target: OpeningTarget) {
+        switch target {
+        case .divider(let id):
+            openingMarkerID = id
+            scrollPosition.scrollTo(id: id, anchor: .top)
+        case .thread(let id):
+            openingMarkerID = nil
+            scrollPosition.scrollTo(id: id, anchor: .center)
+        case .bottom:
+            openingMarkerID = nil
+            scrollPosition.scrollTo(edge: .bottom)
+        }
+    }
+
     private func positionOnOpen() async {
         let rows = timelineCache.roots(in: posts)
         var anchor = firstUnreadRoot(in: rows, identified: unreadRows.map { Set($0.messages.map(\.id)) })
@@ -687,9 +719,11 @@ struct ChannelScreen: View {
             if hasOlder, let first = rows.first, first.createdAt > boundary,
                !store.isOffline, let client = store.client, let userID = store.user?.id {
                 do {
+                    opening.record("unread context requested")
                     let context = try await client.unreadTimeline(userID: userID, channelID: channel.id)
                     try Task.checkCancellation()
                     guard !positioned, targetPostID == nil, selectedAnchor == nil, store.client === client else { return }
+                    opening.record("unread context ready")
                     let contextIDs = unreadRequest.map { Set(UnreadActivityRows(request: $0, posts: context).messages.map(\.id)) }
                     if let firstUnread = firstUnreadRoot(in: ThreadSummary.roots(in: context), identified: contextIDs) {
                         if !rows.contains(where: { $0.id == firstUnread.id }) {
@@ -710,14 +744,8 @@ struct ChannelScreen: View {
         guard !Task.isCancelled, !positioned, targetPostID == nil else { return }
         latestAtOpening = rows.last?.createdAt ?? .distantPast
         positioned = true
-        // Top alignment naturally stops at the bottom edge for a short unread tail.
-        openingMarkerID = anchor?.id
-        if let anchor { scrollPosition.scrollTo(id: anchor.id, anchor: .top) }
-        else if let unreadThread = remainingOpeningThreads(in: unreadRows).first(where: { activity in
-            rows.contains { $0.id == activity.id }
-        }) { scrollPosition.scrollTo(id: unreadThread.id, anchor: .center) }
-        else { scrollPosition.scrollTo(edge: .bottom) }
-        opening.record("scroll target set")
+        applyOpeningTarget(OpeningTarget(unread: anchor?.id, threads: remainingOpeningThreads(in: unreadRows), roots: rows))
+        opening.record("final position applied")
         if !fetchedContext.isEmpty { await store.resolveAuthors(fetchedContext) }
     }
 

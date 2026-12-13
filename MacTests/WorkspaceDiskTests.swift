@@ -100,6 +100,26 @@ final class WorkspaceDiskTests: XCTestCase {
                rootID: root, createdAt: Date(timeIntervalSince1970: Double(id)))
     }
 
+    func testDecodedTimelinesRefreshRecencyAndSurvivePressureOnDisk() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = WorkspaceDisk(root: root)
+        let ids = (0...WorkspaceDisk.timelineCapacity).map { "c" + String($0) }
+        let channels = try ids.map(channel)
+        let history = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, [post($0, in: $1)]) })
+        try disk.save(WorkspaceSnapshot(user: user("me"), channels: channels, history: history))
+        disk.discardDecodedTimelines()
+        for id in ids.dropLast() { XCTAssertEqual(try disk.history("me", channelID: id), history[id]) }
+        XCTAssertNil(disk.warmHistory("other", channelID: "c0"))
+        XCTAssertEqual(disk.warmHistory("me", channelID: "c0"), history["c0"])
+        _ = try disk.history("me", channelID: try XCTUnwrap(ids.last))
+        XCTAssertNil(disk.warmHistory("me", channelID: "c1"))
+        XCTAssertEqual(disk.warmHistory("me", channelID: "c0"), history["c0"])
+        disk.discardDecodedTimelines()
+        XCTAssertTrue(ids.allSatisfy { disk.warmHistory("me", channelID: $0) == nil })
+        XCTAssertEqual(try disk.history("me", channelID: "c0"), history["c0"])
+    }
+
     func testFreshDatabaseSkipsJSONAndLoadsOnlyRequestedTimeline() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

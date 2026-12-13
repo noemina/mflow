@@ -616,7 +616,14 @@ final class WorkspacePresentationTests: XCTestCase {
             if (value as? String) == text || (value as? NSAttributedString)?.string == text || view.accessibilityLabel() == text { return view }
             return view.subviews.lazy.compactMap { messageView(text, in: $0) }.first
         }
-        for (minute, target) in [(32, nil), (77, nil), (0, nil), (59, nil), (32, 63)] as [(Int, Int?)] {
+        for (minute, target) in [(32, nil), (77, nil), (0, nil), (59, nil), (32, 63), (80, nil)] as [(Int, Int?)] {
+            if minute == 80 {
+                // The channel is caught up, but a followed thread has an older cached root.
+                var followed = PresentationFixture.followed("message-20", in: channel.id)
+                followed["unread_replies"] = 1
+                followed["last_reply_at"] = PresentationFixture.base + 81 * 60_000
+                snapshot.inbox?.threads["message-20"] = try PresentationFixture.decode(followed)
+            }
             let timestamp = minute == 0 ? 0 : PresentationFixture.base + minute * 60_000
             snapshot.inbox?.memberships[channel.id]?.lastViewedAt = Date(timeIntervalSince1970: Double(timestamp) / 1000)
             store.apply(snapshot, client: client)
@@ -657,8 +664,8 @@ final class WorkspacePresentationTests: XCTestCase {
                 }
             } else if target != nil { XCTAssertGreaterThan(fraction, 0.65, "Expected the linked membership notice") }
             else if minute == 32 { XCTAssertTrue((0.3...0.6).contains(fraction), "Expected the unread boundary, got \(fraction)") }
-            else { XCTAssertGreaterThan(fraction, 0.95) }
-            let index = target ?? (minute == 0 ? 79 : minute + 1)
+            else if minute != 80 { XCTAssertGreaterThan(fraction, 0.95) }
+            let index = target ?? (minute == 80 ? 20 : minute == 0 ? 79 : minute + 1)
             let row = try XCTUnwrap(messageView("Message \(index)", in: document), "Missing message \(index) after opening at \(minute)")
             let frame = document.convert(row.bounds, from: row)
             XCTAssertTrue(visible.intersects(frame), "Expected message \(index) on screen")

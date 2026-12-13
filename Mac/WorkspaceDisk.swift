@@ -132,7 +132,26 @@ final class WorkspaceDisk: @unchecked Sendable {
     }
     private let recentTimelines = OSAllocatedUnfairLock(initialState: [DecodedTimeline]())
 
-    init(root: URL = URL.applicationSupportDirectory.appending(path: "MFlow/Workspaces")) { self.root = root }
+    static let timelineCapacity = 40
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+
+    init(root: URL = URL.applicationSupportDirectory.appending(path: "MFlow/Workspaces")) {
+        self.root = root
+        pressure.setEventHandler { [weak self] in self?.discardDecodedTimelines() }
+        pressure.activate()
+    }
+
+    deinit { pressure.cancel() }
+
+    func discardDecodedTimelines() {
+        // Release the arrays outside the lock so a sidebar click never waits on deallocation.
+        let discarded = recentTimelines.withLock { pages in
+            let previous = pages
+            pages = []
+            return previous
+        }
+        withExtendedLifetime(discarded) {}
+    }
 
     private func file(_ account: String) throws -> URL {
         guard !account.isEmpty, account.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }) else {
@@ -211,14 +230,19 @@ final class WorkspaceDisk: @unchecked Sendable {
     /// Navigation can reuse a recently decoded transcript even while another channel is saving.
     func warmHistory(_ account: String, channelID: String) -> [MMPost]? {
         recentTimelines.withLock { pages in
-            pages.last { $0.account == account && $0.channel == channelID }?.posts
+            guard let index = pages.lastIndex(where: { $0.account == account && $0.channel == channelID }) else { return nil }
+            if index != pages.count - 1 {
+                let page = pages.remove(at: index)
+                pages.append(page)
+            }
+            return pages.last?.posts
         }
     }
 
     private func remember(_ posts: [MMPost], account: String, channel: String) {
         recentTimelines.withLock { pages in
             pages.removeAll { $0.account == account && $0.channel == channel }
-            if pages.count == 6 { pages.removeFirst() }
+            if pages.count >= Self.timelineCapacity { pages.removeFirst() }
             pages.append(DecodedTimeline(account: account, channel: channel, posts: posts))
         }
     }
