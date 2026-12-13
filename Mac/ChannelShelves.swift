@@ -75,56 +75,236 @@ struct DraftsShelf: View {
 
 struct SavedShelf: View {
     let store: ChatStore
+    var embedded = false
     let open: (MMPost) -> Void
     @State private var posts: [MMPost] = []
-    @State private var page = 0
-    @State private var more = false
-    @State private var loading = false
+    @State private var reload = 0
+    @State private var loading = true
     @State private var errorText: String?
+    @State private var scope = Scope.all
+    @State private var query = ""
+
+    private enum Scope { case all, direct, channels }
+
+    private func matches(_ post: MMPost, text: String) -> Bool {
+        let channel = store.channel(withID: post.channelID)
+        if scope == .direct && channel?.isDM != true { return false }
+        if scope == .channels && channel?.isDM != false { return false }
+        if text.isEmpty { return true }
+        let author = store.users[post.userID] ?? store.inbox.authors[post.userID]
+        return post.message.localizedCaseInsensitiveContains(text)
+            || author?.displayName.localizedCaseInsensitiveContains(text) == true
+            || author?.username.localizedCaseInsensitiveContains(text) == true
+            || channel?.workspaceTitle.localizedCaseInsensitiveContains(text) == true
+            || channel?.teamDisplayName?.localizedCaseInsensitiveContains(text) == true
+            || post.files.contains { $0.name.localizedCaseInsensitiveContains(text) }
+    }
 
     var body: some View {
-        Group {
-            if posts.isEmpty && loading { ProgressView("Loading saved messages…") }
-            else if let errorText, posts.isEmpty {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = posts.filter { matches($0, text: text) }
+        VStack(spacing: 0) {
+            if posts.isEmpty && loading {
+                ProgressView("Loading saved messages…")
+            } else if let errorText, posts.isEmpty {
                 ContentUnavailableView {
                     Label("Couldn’t load saved messages", systemImage: "bookmark")
-                } description: { Text(errorText) } actions: { Button("Retry") { Task { await load(reset: true) } } }
-            } else if posts.isEmpty { ContentUnavailableView("No saved messages", systemImage: "bookmark", description: Text("Choose Save Message from a message’s menu.")) }
-            else {
-                List {
-                    ForEach(posts) { post in
-                        Button { open(post) } label: {
-                            VStack(alignment: .leading) {
-                                Text(store.channels.first { $0.id == post.channelID }?.workspaceTitle ?? "Conversation")
-                                    .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
-                                CompactPost(post: post, store: store)
-                            }
-                        }.buttonStyle(.plain).contextMenu {
-                            Button("Remove from Saved") { Task {
-                                guard let me = store.user, let client = store.client else { return }
-                                do { try await client.setSaved(false, postID: post.id, userID: me.id); posts.removeAll { $0.id == post.id } }
-                                catch { store.showError(error) }
-                            } }
+                } description: { Text(errorText) } actions: { Button("Retry") { reload += 1 } }
+            } else if posts.isEmpty {
+                ContentUnavailableView("No saved messages", systemImage: "bookmark",
+                                       description: Text("Choose Save Message from a message’s menu."))
+            } else {
+                if let errorText {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Text(errorText).lineLimit(2)
+                        Spacer()
+                        Button("Retry") { reload += 1 }
+                    }.font(.callout).padding(.horizontal, 16).padding(.vertical, 6)
+                }
+                messages(visible)
+            }
+        }
+        .navigationTitle("Saved")
+        .navigationSubtitle(posts.isEmpty ? Text("All Teams") : Text("^[\(posts.count) message](inflect: true) · All Teams"))
+        .workspaceFilter("Filter saved messages", id: "saved.filter", text: $query, embedded: embedded)
+        .task(id: reload) { await load() }
+    }
+
+    private var filters: some View {
+        let direct = posts.count { store.channel(withID: $0.channelID)?.isDM == true }
+        let channels = posts.count { store.channel(withID: $0.channelID)?.isDM == false }
+        let pills = HStack(spacing: 6) {
+            WorkspaceFilterPill(title: String(localized: "All"), count: posts.count, selected: scope == .all) { scope = .all }
+            WorkspaceFilterPill(title: String(localized: "Direct"), count: direct, selected: scope == .direct) { scope = .direct }
+            WorkspaceFilterPill(title: String(localized: "Channels"), count: channels, selected: scope == .channels) { scope = .channels }
+        }
+        return HStack {
+            ScrollView(.horizontal) { pills }.scrollIndicators(.hidden)
+            if loading { ProgressView("Loading more saved messages…").labelsHidden().controlSize(.small) }
+        }.padding(.horizontal, 16).padding(.vertical, 8)
+    }
+
+    private func messages(_ visible: [MMPost]) -> some View {
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: .now)
+        let week = calendar.date(byAdding: .day, value: -7, to: start) ?? .distantPast
+        let groups = Dictionary(grouping: visible) { post in
+            post.createdAt >= start ? 0 : post.createdAt >= week ? 1 : 2
+        }
+        let headings: [LocalizedStringKey] = ["Today", "This week", "Earlier"]
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(headings.indices, id: \.self) { index in
+                    if let group = groups[index] {
+                        Text(headings[index]).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 10).padding(.top, 10).accessibilityAddTraits(.isHeader)
+                        ForEach(group) { post in
+                            SavedMessageRow(store: store, post: post, open: { open(post) },
+                                            remove: { Task { await remove(post) } })
                         }
                     }
-                    if more { Button("Load more") { Task { await load(reset: false) } }.disabled(loading) }
+                }
+            }.padding(.horizontal, 14).padding(.bottom, 12)
+        }
+        .overlay {
+            if visible.isEmpty && !loading {
+                ContentUnavailableView("No matching messages", systemImage: "line.3.horizontal.decrease")
+            }
+        }
+        .safeAreaBar(edge: .top, spacing: 0) { filters }
+        .transcriptHoverViewport()
+    }
+
+    private func load() async {
+        guard let client = store.client, let me = store.user else { return }
+        loading = true
+        errorText = nil
+        defer { if !Task.isCancelled { loading = false } }
+        do {
+            // Mattermost can filter inaccessible posts after paging. The preference
+            // count tells us when a short page may still have older saves behind it.
+            async let savedCount = try? client.savedPostIDs(userID: me.id).count
+            var seen = Set<String>()
+            var page = 0
+            while true {
+                try Task.checkCancellation()
+                let received = try await client.savedMessages(userID: me.id, page: page)
+                guard !Task.isCancelled, store.client === client else { return }
+                let fresh = received.filter { seen.insert($0.id).inserted }
+                if page == 0 { posts = fresh } else { posts.append(contentsOf: fresh) }
+                await store.resolveAuthors(fresh)
+                page += 1
+                if received.count < MattermostClient.pageSize || fresh.isEmpty {
+                    guard page * MattermostClient.pageSize < (await savedCount ?? 0) else { break }
                 }
             }
-        }.navigationTitle("Saved").task { await load(reset: true) }
+        } catch {
+            if !Task.isCancelled, store.client === client { errorText = error.localizedDescription }
+        }
     }
-    private func load(reset: Bool) async {
-        guard let client = store.client, let me = store.user, !loading else { return }
-        loading = true; defer { loading = false }
+
+    private func remove(_ post: MMPost) async {
+        guard let me = store.user, let client = store.client else { return }
         do {
-            let next = reset ? 0 : page + 1
-            let received = try await client.savedMessages(userID: me.id, page: next)
-            try Task.checkCancellation()
-            page = next; more = received.count == 60
-            let existing = reset ? Set<String>() : Set(posts.map(\.id))
-            posts = (reset ? [] : posts) + received.filter { !existing.contains($0.id) }
-            errorText = nil
-            await store.resolveAuthors(received)
-        } catch { if !Task.isCancelled { errorText = error.localizedDescription } }
+            try await client.setSaved(false, postID: post.id, userID: me.id)
+            guard store.client === client else { return }
+            posts.removeAll { $0.id == post.id }
+            // Removing a row shifts the server offsets for any outstanding pages.
+            if loading { reload += 1 }
+        } catch {
+            if store.client === client { store.showError(error) }
+        }
+    }
+}
+
+private struct SavedMessageRow: View {
+    let store: ChatStore
+    let post: MMPost
+    let open: () -> Void
+    let remove: () -> Void
+    @State private var hovered = false
+
+    private var name: String {
+        store.users[post.userID]?.displayName ?? store.inbox.authors[post.userID]?.displayName ?? String(localized: "Member")
+    }
+
+    var body: some View {
+        let channel = store.channel(withID: post.channelID)
+        let shape = RoundedRectangle(cornerRadius: 12)
+        HStack(alignment: .top, spacing: 0) {
+            Button(action: open) {
+                HStack(alignment: .top, spacing: 10) {
+                    WorkspaceAvatar(name: name, id: post.userID, size: 36, user: post.userID)
+                    VStack(alignment: .leading, spacing: 5) {
+                        header(channel)
+                        if !post.message.isEmpty {
+                            MessageText(source: post.message).lineLimit(3).multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if !post.rootID.isEmpty || !post.files.isEmpty || !post.fileIDs.isEmpty {
+                            details
+                        }
+                    }
+                }
+                .padding(.leading, 14).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityHint("Opens this message in context")
+            Button("Remove from Saved", systemImage: "bookmark.fill", action: remove)
+                .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(Color.accentColor)
+                .help("Remove from Saved").padding(.horizontal, 12).padding(.top, 12)
+        }
+        .background(.quaternary.opacity(hovered ? 0.6 : 0.35), in: shape)
+        .overlay { shape.strokeBorder(.quaternary) }
+        .contentShape(shape)
+        .onTranscriptHover { hovered = $0 }
+        .environment(\.messageTeamID, channel?.teamID ?? "")
+        .contextMenu {
+            Button("Open Message in Context", action: open)
+            OpenConversationWindowButton(route: .message(channelID: post.channelID, postID: post.id))
+            Divider()
+            Button("Remove from Saved", systemImage: "bookmark.slash", action: remove)
+        }
+    }
+
+    private func header(_ channel: MMChannel?) -> some View {
+        let fromMe = post.userID == store.user?.id
+        let author = Text(verbatim: fromMe ? String(localized: "You") : name)
+            .fontWeight(.semibold).authorLink(post.userID).lineLimit(1)
+        let source = HStack(spacing: 6) {
+            if let channel {
+                MessageChannelTag(channel: channel, fromMe: fromMe)
+                ChannelTeamTag(store: store, channel: channel, alwaysShowTeam: true).layoutPriority(-1)
+            }
+        }
+        let time = Text(post.createdAt, format: .relative(presentation: .named))
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            .help(post.createdAt.formatted(date: .abbreviated, time: .shortened))
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) { author; source; Spacer(minLength: 6); time }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) { author; Spacer(minLength: 4); time }
+                source
+            }
+        }
+    }
+
+    private var details: some View {
+        HStack(spacing: 10) {
+            if !post.rootID.isEmpty {
+                Label("Thread reply", systemImage: UnreadBadge.Kind.reply.symbol)
+            }
+            if !post.files.isEmpty {
+                Label(post.files.map(\.name).joined(separator: ", "), systemImage: "paperclip")
+                    .truncationMode(.middle)
+            } else if !post.fileIDs.isEmpty {
+                Label("^[\(post.fileIDs.count) attachment](inflect: true)", systemImage: "paperclip")
+            }
+        }
+        .labelStyle(.titleAndIcon).lineLimit(1)
+        .font(post.message.isEmpty ? .body : .caption)
+        .foregroundStyle(post.message.isEmpty ? .primary : .secondary)
     }
 }
 
@@ -318,14 +498,14 @@ struct WorkspaceSecondaryView: View {
         Group {
             switch currentRoute {
             case .inbox: InboxView(store: store, open: navigate, receivesExternalFocus: false)
-            case .threads: InboxThreadsView(store: store, openThread: { navigate(.thread(containing: $0)) })
+            case .threads: InboxThreadsView(store: store, embedded: embedded, openThread: { navigate(.thread(containing: $0)) })
             case .files:
                 AttachmentLibrary(store: store.attachments, channels: store.channels, users: store.users, channelID: scopedFiles,
                                   backToChannel: scopedFiles.map { id in { navigate(.channel(id)) } },
                                   jump: { navigate(.message(channelID: $0, postID: $1)) }, forward: { forwarding = ForwardFile(lease: $0) })
                     .id(scopedFiles)
             case .drafts: DraftsShelf(store: store, open: navigate)
-            case .saved: SavedShelf(store: store) { navigate(.message(channelID: $0.channelID, postID: $0.id)) }
+            case .saved: SavedShelf(store: store, embedded: embedded) { navigate(.message(channelID: $0.channelID, postID: $0.id)) }
             case let .channel(id): channelScreen(id, post: nil)
             case let .message(id, post): channelScreen(id, post: post)
             case let .thread(id, root, reply):

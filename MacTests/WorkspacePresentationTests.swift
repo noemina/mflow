@@ -157,6 +157,75 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(store.navigation, .channel("dm"))
     }
 
+    private func trailingToolbarFilter(in window: NSWindow) -> NSTextField? {
+        func field(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap(field).first
+        }
+        guard let trailing = window.toolbar?.visibleItems?.last?.view else { return nil }
+        return field(trailing)
+    }
+
+    func testSavedSidebarShowsChannelAndDirectMessagesAcrossPages() async throws {
+        let store = ChatStore()
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: session)
+        var snapshot = try PresentationFixture.snapshot()
+        snapshot.user = try PresentationFixture.decode(PresentationFixture.person("reader", "Reader"))
+        snapshot.inbox = nil
+        snapshot.history = [:]
+        store.apply(snapshot, client: client)
+        store.navigate(.saved)
+
+        let controller = NSHostingController(rootView: ConversationView(store: store))
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 950, height: 650))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func sidebar(_ view: NSView) -> NSTableView? {
+            (view as? NSTableView) ?? view.subviews.lazy.compactMap(sidebar).first
+        }
+        // Locate the visible message rows by their author links, independent of the
+        // filter bar and date headings above them.
+        func authors(in view: NSView) -> [MessageLinkTrackingView] {
+            if let link = view as? MessageLinkTrackingView, link.mode == .author,
+               !link.visibleRect.isEmpty, link.regions.first?.url != MessageReference.author("reader").url { return [link] }
+            return view.subviews.flatMap { authors(in: $0) }
+        }
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        try await wait { authors(in: controller.view).count == 2 }
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(sidebar(controller.view)).selectedRow, 0)
+        let links = authors(in: controller.view)
+        XCTAssertEqual(Set(links.compactMap { $0.regions.first?.url }), [MessageReference.author("alex").url, MessageReference.author("lina").url])
+
+        let field = try XCTUnwrap(trailingToolbarFilter(in: window))
+        XCTAssertEqual(field.placeholderString, String(localized: "Filter saved messages"))
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("saved dm", replacementRange: editor.selectedRange())
+        try await wait { authors(in: controller.view).count == 1 }
+        let filtered = authors(in: controller.view)
+        XCTAssertEqual(filtered.compactMap { $0.regions.first?.url }, [MessageReference.author("lina").url])
+        let author = try XCTUnwrap(filtered.first)
+        let point = NSPoint(x: window.contentLayoutRect.midX, y: author.convert(author.bounds, to: nil).midY)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            NSApp.postEvent(event, atStart: false)
+        }
+        try await wait { store.posts.contains { $0.id == "directone" } }
+        XCTAssertEqual(store.navigation, .channel("direct"))
+        XCTAssertEqual(store.jumpPostID, "directone")
+        XCTAssertTrue(store.posts.contains { $0.id == "directone" })
+    }
+
     func testThreadDirectoryPreservesFailedTeamsAndVerifiesAnOpenedThread() async throws {
         let temporary = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -344,6 +413,12 @@ final class WorkspacePresentationTests: XCTestCase {
         defer { window.close() }
 
         try await capture("inbox", window: window)
+        store.navigate(.saved)
+        try await capture("saved", window: window)
+        store.navigate(.threads)
+        window.setContentSize(.init(width: 720, height: 520))
+        try await capture("threads", window: window)
+        XCTAssertEqual(trailingToolbarFilter(in: window)?.placeholderString, String(localized: "Filter threads"))
         store.select("tracking")
         // A new view hierarchy models restoring a window at a specific thread.
         window.contentViewController = NSHostingController(rootView: ConversationView(store: store, threadID: "handbook").id("thread"))
@@ -1722,6 +1797,29 @@ final class PresentationProtocol: URLProtocol {
         case "/api/v4/files/search": payload = ["order": [], "file_infos": [:]] as [String: Any]
         case "/api/v4/channels/tracking/stats": payload = ["member_count": 86]
         case "/api/v4/users/sam/preferences": payload = []
+        case "/api/v4/users/sam/posts/flagged":
+            payload = PresentationFixture.page([
+                PresentationFixture.post("dmhello", "alex", "The new plots are ready for Friday’s review.", 18, in: "dm"),
+                PresentationFixture.replies[1], PresentationFixture.history[1],
+                PresentationFixture.post("report", "lina", "", -15000, in: "alignment", files: [PresentationFixture.file("review", "alignment-review.pdf")])
+            ])
+        case "/api/v4/users/reader/preferences":
+            let ids = (0..<MattermostClient.pageSize).map { "save\($0)" } + ["directone"]
+            payload = ids.map { ["name": $0, "category": "flagged_post", "value": "true"] }
+        case "/api/v4/users/reader/posts/flagged":
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertEqual(Set(query.map(\.name)), ["page", "per_page"])
+            XCTAssertTrue(query.contains(.init(name: "per_page", value: String(MattermostClient.pageSize))))
+            let first = PresentationFixture.post("save0", "alex", "Saved channel message", 2)
+            if query.contains(.init(name: "page", value: "0")) {
+                // A short page can precede older saves when channel permissions change.
+                payload = PresentationFixture.page([first])
+            } else {
+                XCTAssertTrue(query.contains(.init(name: "page", value: "1")))
+                payload = PresentationFixture.page([first, PresentationFixture.post("directone", "lina", "Saved DM", 1, in: "direct")])
+            }
+        case "/api/v4/posts/directone":
+            payload = PresentationFixture.post("directone", "lina", "Saved DM", 1, in: "direct")
         case let path where path.hasPrefix("/api/v4/files/") && path.hasSuffix("/thumbnail"):
             status = 404
             payload = ["message": "No server thumbnail"]

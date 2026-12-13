@@ -346,6 +346,8 @@ struct ConversationView: View {
                 shortcut("Threads", "bubble.left.and.bubble.right", .threads,
                          store.inbox.count(for: .thread))
                 shortcut("Files", "doc.on.doc", .files)
+                shortcut("Saved", "bookmark", .saved)
+                    .help("Show saved messages from all teams (⌘4)")
                 // Drafts earn a row only while there is something in them.
                 if !store.draftChannelIDs.isEmpty || store.navigation == .drafts {
                     shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)

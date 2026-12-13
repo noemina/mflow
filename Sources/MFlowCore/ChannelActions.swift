@@ -91,7 +91,7 @@ extension MattermostClient {
 
     public func savedMessages(userID: String, page: Int = 0) async throws -> [MMPost] {
         let list: ChannelPostList = try await get(["users", userID, "posts", "flagged"], query: [
-            .init(name: "page", value: String(page)), .init(name: "per_page", value: "60")
+            .init(name: "page", value: String(page)), .init(name: "per_page", value: String(Self.pageSize))
         ])
         return list.ordered
     }

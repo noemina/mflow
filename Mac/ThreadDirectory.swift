@@ -68,16 +68,17 @@ extension ChatStore {
 }
 
 /// Names the team a channel belongs to, with its icon. Direct messages have no team.
-/// Like the sidebar, it only appears while All Teams is selected.
+/// Account-wide lists can keep this visible even when the sidebar is scoped.
 struct ChannelTeamTag: View {
     let store: ChatStore
     let channel: MMChannel
     /// A separator after the tag, for a line that continues with other text.
     var separator = false
+    var alwaysShowTeam = false
     @AppStorage("sidebarTeam") private var selectedTeam = ""
 
     var body: some View {
-        if !store.workspaceTeams.contains(where: { $0.id == selectedTeam }) {
+        if alwaysShowTeam || !store.workspaceTeams.contains(where: { $0.id == selectedTeam }) {
             tag
             if separator, !channel.isDM, channel.teamDisplayName != nil || store.workspaceTeams.contains(where: { $0.id == channel.teamID }) {
                 Text(verbatim: "·").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
@@ -99,8 +100,54 @@ struct ChannelTeamTag: View {
     }
 }
 
+/// The conversation a message came from, alongside its author in Threads and Saved.
+struct MessageChannelTag: View {
+    let channel: MMChannel
+    let fromMe: Bool
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: channel.type == "D" ? "person" : channel.channelSymbol).imageScale(.small)
+            // The author's name already identifies the sender of an incoming DM.
+            if channel.type == "D", !fromMe { Text("Direct message") }
+            else { Text(verbatim: channel.workspaceTitle) }
+        }
+        .lineLimit(1).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(.quaternary.opacity(0.7), in: Capsule())
+    }
+}
+
+extension View {
+    @ViewBuilder func workspaceFilter(_ prompt: LocalizedStringKey, id: String, text: Binding<String>, embedded: Bool) -> some View {
+        let field = HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField(prompt, text: text).textFieldStyle(.plain)
+            if !text.wrappedValue.isEmpty {
+                Button("Clear filter", systemImage: "xmark.circle.fill") { text.wrappedValue = "" }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .frame(minWidth: 170, idealWidth: 230, maxWidth: 260)
+        if embedded {
+            // A beside pane shares the window with another destination that may have its own search.
+            safeAreaInset(edge: .top, spacing: 0) {
+                field.background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 16).padding(.vertical, 6)
+            }
+        } else {
+            toolbar {
+                ToolbarItem(id: id, placement: .primaryAction) { field }
+            }
+        }
+    }
+}
+
 struct InboxThreadsView: View {
     let store: ChatStore
+    var embedded = false
     var openThread: (MMPost) -> Void
     @State private var loading = false
     @State private var loadError: String?
@@ -216,6 +263,7 @@ struct InboxThreadsView: View {
         }
         .navigationTitle("Threads")
         .navigationSubtitle(all.isEmpty ? Text("") : Text("\(unreadCount) unread · \(all.count) followed"))
+        .workspaceFilter("Filter threads", id: "threads.filter", text: $query, embedded: embedded)
     }
 
     private var filters: some View {
@@ -226,17 +274,6 @@ struct InboxThreadsView: View {
                 WorkspaceFilterPill(title: String(localized: "Mine"), selected: scope == .mine) { scope = .mine }
                     .help("Mine shows threads you started")
             }
-            HStack(spacing: 6) {
-                Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("Filter threads", text: $query).textFieldStyle(.plain)
-                if !query.isEmpty {
-                    Button("Clear filter", systemImage: "xmark.circle.fill") { query = "" }
-                        .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-            .frame(maxWidth: 260)
             Spacer(minLength: 0)
             if loading && !store.inbox.snapshot.threads.isEmpty {
                 HStack(spacing: 5) {
@@ -321,15 +358,7 @@ struct InboxThreadsView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(verbatim: name).fontWeight(.semibold).authorLink(post.userID).lineLimit(1)
                         if let channel {
-                            HStack(spacing: 3) {
-                                Image(systemName: channel.type == "D" ? "person" : channel.channelSymbol).imageScale(.small)
-                                // A direct thread started by the other person would only repeat their name.
-                                if channel.type == "D", post.userID != store.user?.id { Text("Direct message").lineLimit(1) }
-                                else { Text(verbatim: channel.workspaceTitle).lineLimit(1) }
-                            }
-                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(.quaternary.opacity(0.7), in: Capsule())
+                            MessageChannelTag(channel: channel, fromMe: post.userID == store.user?.id)
                             ChannelTeamTag(store: store, channel: channel).layoutPriority(-1)
                         }
                         Spacer(minLength: 4)
