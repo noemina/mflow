@@ -84,6 +84,7 @@ struct WorkspaceReadScope: Identifiable {
 @MainActor
 @Observable
 final class ChatStore {
+    let presence = PresenceDirectory()
     let inbox = InboxStore()
     var pendingFavorites: [String: [String: PendingFavorite]] = [:]
     @ObservationIgnored var favoriteWrites: [String: Task<Void, Never>] = [:]
@@ -320,6 +321,7 @@ final class ChatStore {
         let keepWork = preserveUnsent && (unsentSummary != nil || drafts.values.contains(where: \.needsSync))
         let oldAccount = user?.id
         var eraseError: Error?
+        presence.reset()
         client = nil
         resetFavoriteWrites()
         avatars.configure(client: nil)
@@ -1038,6 +1040,7 @@ extension ChatStore {
             teamReadTask?.cancel()
             teamReadTask = nil; teamReadRequest = nil; teamReadStatus = nil; retryTeamRead = nil
         }
+        if self.client !== client || user?.id != me.id { presence.reset() }
         self.client = client
         users[me.id] = me
         user = me
@@ -1160,7 +1163,10 @@ extension ChatStore {
         reconcileTask = Task {
             while self.client === client && !Task.isCancelled {
                 await self.refresh()
-                if !self.isOffline { await self.drainQueue() }
+                if !self.isOffline {
+                    self.presence.refresh(using: client)
+                    await self.drainQueue()
+                }
                 do { try await Task.sleep(for: .seconds(self.isConnected ? 120 : 45)) } catch { break }
             }
         }
@@ -1258,6 +1264,8 @@ extension ChatStore {
             scheduleReconcile()
         case "emoji_added", "emoji_deleted":
             emoji.reset()
+        case "status_change":
+            if let id = event.userID, let status = event.presence { presence.update(id, status) }
         case "typing":
             guard let channel = event.channelID, let author = event.userID, author != user?.id else { return }
             let key = channel + "/" + author
@@ -1413,6 +1421,63 @@ extension ChatStore {
                 else if queued.failure == nil || !(error is URLError) { queued.failure = error.localizedDescription }
             }
             throw error
+        }
+    }
+}
+
+/// One observable per person so a status change only invalidates their indicators.
+@MainActor
+final class PresenceDirectory {
+    @Observable final class Entry {
+        var status: MMPresence?
+        @ObservationIgnored var revision = 0
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var pending = Set<String>()
+    private var worker: Task<Void, Never>?
+
+    func entry(for id: String, using client: MattermostClient) -> Entry {
+        if let existing = entries[id] { return existing }
+        let entry = Entry()
+        entries[id] = entry
+        pending.insert(id)
+        schedule(client)
+        return entry
+    }
+
+    func update(_ id: String, _ status: MMPresence?) {
+        guard let entry = entries[id] else { return }
+        entry.revision += 1
+        if entry.status != status { entry.status = status }
+    }
+
+    func refresh(using client: MattermostClient) {
+        pending.formUnion(entries.keys)
+        schedule(client)
+    }
+
+    func reset() {
+        worker?.cancel()
+        worker = nil
+        entries.removeAll()
+        pending.removeAll()
+    }
+
+    private func schedule(_ client: MattermostClient) {
+        guard worker == nil, !pending.isEmpty else { return }
+        worker = Task {
+            while !pending.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                let ids = pending.sorted()
+                pending.removeAll()
+                let revisions = entries.mapValues(\.revision)
+                let result = try? await client.statuses(for: ids)
+                guard !Task.isCancelled else { return }
+                // A websocket event during the request is newer than the snapshot.
+                for id in ids where entries[id]?.revision == revisions[id] { update(id, result?[id]) }
+            }
+            worker = nil
         }
     }
 }

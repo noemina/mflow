@@ -5,6 +5,7 @@ public struct MMLiveEvent: Decodable, Sendable {
     private let data: Payload?
     private let broadcast: Audience?
     public var channelID: String? { broadcast?.channelID?.isEmpty == false ? broadcast?.channelID : data?.channelID }
+    public var presence: MMPresence? { data?.status.flatMap(MMPresence.init(rawValue:)) }
     public var userID: String? { data?.userID }
     /// The server sends the changed categories as a JSON string, including
     /// the complete Favorites category when a channel moves into or out of it.
@@ -34,9 +35,10 @@ public struct MMLiveEvent: Decodable, Sendable {
     private struct Payload: Decodable {
         let channelID: String?
         let userID: String?
+        let status: String?
         let post: String?
         let updatedCategories: String?
-        enum CodingKeys: String, CodingKey { case channelID = "channel_id", userID = "user_id", post, updatedCategories }
+        enum CodingKeys: String, CodingKey { case channelID = "channel_id", userID = "user_id", status, post, updatedCategories }
     }
 }
 
@@ -88,5 +90,27 @@ extension MattermostClient {
         task.maximumMessageSize = 4 * 1024 * 1024
         task.resume()
         return MMLiveConnection(task: task)
+    }
+}
+
+public enum MMPresence: String, Decodable, Sendable {
+    case online, away, dnd, offline
+}
+
+extension MattermostClient {
+    public func statuses(for ids: [String]) async throws -> [String: MMPresence] {
+        struct Status: Decodable {
+            let user_id: String
+            let status: String
+        }
+        var result: [String: MMPresence] = [:]
+        for start in stride(from: 0, to: ids.count, by: 100) {
+            let batch = ids[start..<min(start + 100, ids.count)]
+            let data = try await request(["users", "status", "ids"], method: "POST", body: JSONEncoder().encode(Array(batch)))
+            for row in try decode([Status].self, from: data) {
+                result[row.user_id] = MMPresence(rawValue: row.status)
+            }
+        }
+        return result
     }
 }

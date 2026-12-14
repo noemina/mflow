@@ -7,6 +7,7 @@ struct ConversationPanels {
 }
 
 extension EnvironmentValues {
+    @Entry var embeddedConversation = false
     @Entry var conversationPanels: Binding<ConversationPanels> = .constant(ConversationPanels())
 }
 
@@ -90,7 +91,7 @@ struct ConversationToolbar: ViewModifier {
         let body = content.environment(\.conversationPanels, $panels)
         Group {
             if embedded {
-                body.safeAreaInset(edge: .top, spacing: 0) {
+                body.environment(\.embeddedConversation, true).safeAreaInset(edge: .top, spacing: 0) {
                     if let channel {
                         HStack(spacing: 12) {
                             Spacer()

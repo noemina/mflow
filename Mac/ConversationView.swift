@@ -845,3 +845,23 @@ extension MMChannel {
     var workspaceTitle: String { displayName.isEmpty ? name : displayName }
     var channelSymbol: String { isDM ? "person.2" : (type == "P" ? "lock" : "number") }
 }
+
+extension MMPresence {
+    var label: String {
+        switch self {
+        case .online: "Online"
+        case .away: "Away"
+        case .dnd: "Do not disturb"
+        case .offline: "Offline"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .online: Color(red: 0.10, green: 0.70, blue: 0.34)
+        case .away: Color(red: 0.98, green: 0.65, blue: 0.06)
+        case .dnd: Color(red: 0.95, green: 0.23, blue: 0.22)
+        case .offline: Color(white: 0.56)
+        }
+    }
+}

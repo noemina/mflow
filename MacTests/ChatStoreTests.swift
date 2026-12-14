@@ -6,6 +6,24 @@ import XCTest
 @testable import MFlowCore
 
 final class ChatStoreTests: XCTestCase {
+    @MainActor
+    func testPresenceBatchAndLiveChange() async throws {
+        let client = try client(steps: [
+            Step("POST", "users/status/ids", [["user_id": "a", "status": "online"], ["user_id": "b", "status": "away"]])
+        ])
+        let store = ChatStore()
+        let first = store.presence.entry(for: "a", using: client)
+        let second = store.presence.entry(for: "b", using: client)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while first.status == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(first.status, .online)
+        XCTAssertEqual(second.status, .away)
+        let packet = #"{"event":"status_change","data":{"user_id":"a","status":"dnd"}}"#
+        await store.receive(try JSONDecoder().decode(MMLiveEvent.self, from: Data(packet.utf8)))
+        XCTAssertEqual(first.status, .dnd)
+        XCTAssertEqual(second.status, .away)
+    }
+
     private func client(steps: [Step]) throws -> MattermostClient {
         let host = UUID().uuidString.lowercased() + ".invalid"
         ChatFixture.scenarios.withLock { $0[host] = steps }

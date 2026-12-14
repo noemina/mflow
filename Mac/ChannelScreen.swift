@@ -329,7 +329,7 @@ struct ChannelScreen: View {
             }
         }
         .background {
-            if active { Color.clear.navigationTitle(title).navigationSubtitle(Text(verbatim: subtitle)) }
+            if active { ConversationHeading(store: store, channel: channel, title: title, subtitle: subtitle) }
         }
         .environment(\.messageTeamID, channel.teamID)
         .task(id: reloadID) {
@@ -1071,5 +1071,47 @@ private struct TranscriptLoadingView: View {
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             showProgress = true
         }
+    }
+}
+
+private struct ConversationHeading: View {
+    @Environment(\.embeddedConversation) private var embedded
+    let store: ChatStore
+    let channel: MMChannel
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        if !embedded {
+            let status = presence
+            Color.clear.navigationTitle(title)
+                .navigationSubtitle(status == nil ? subtitle : "")
+                // The native window subtitle discards foreground styles.
+                .toolbar(removing: status == nil ? nil : .title)
+                .toolbar {
+                    if let status {
+                        ToolbarItem(placement: .navigation) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(verbatim: title).font(.headline)
+                                HStack(spacing: 4) {
+                                    Circle().fill(status.color).frame(width: 9, height: 9)
+                                        .accessibilityHidden(true)
+                                    Text(verbatim: "\(status.label) · \(subtitle)")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }
+                            .lineLimit(1)
+                            .help(title)
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    }
+                }
+        }
+    }
+
+    private var presence: MMPresence? {
+        guard let me = store.user, let partner = channel.directPartnerID(for: me.id),
+              let client = store.client, !store.isOffline else { return nil }
+        return store.presence.entry(for: partner, using: client).status
     }
 }
