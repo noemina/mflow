@@ -71,6 +71,20 @@ enum InboxFocusMode: String, Codable, CaseIterable, Sendable {
 }
 struct InboxSettings: Codable, Equatable {
     var rules: [String: InboxRule]?
+    private var expandedThreadChannels: Set<String>?
+
+    subscript(expandThreads channelID: String) -> Bool {
+        get { expandedThreadChannels?.contains(channelID) == true }
+        set {
+            if newValue {
+                if expandedThreadChannels == nil { expandedThreadChannels = [] }
+                expandedThreadChannels?.insert(channelID)
+            } else {
+                expandedThreadChannels?.remove(channelID)
+            }
+        }
+    }
+
     var sidebar: SidebarPreferences?
     var directFirst = true
     var markOnScroll = true

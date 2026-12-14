@@ -191,6 +191,7 @@ struct ChannelScreen: View {
         else { return nil }
         return .init(posts: posts, boundary: boundary, canLoadOlder: canLoadOlder)
     }
+    private var expandThreads: Bool { store.inbox.settings[expandThreads: channel.id] }
     private var loadedRootIDs: Set<String> { Set(posts.lazy.filter { $0.rootID.isEmpty }.map(\.id)) }
     private var draftKey: String { channel.id }
     private var title: String { (channel.isDM ? "" : "# ") + channel.workspaceTitle }
@@ -410,22 +411,25 @@ struct ChannelScreen: View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
         let allPosts = posts
         let _ = opening.record("timeline preparation started")
-        let timelinePosts = timelineCache.roots(in: allPosts)
+        let roots = timelineCache.roots(in: allPosts)
+        let timelinePosts = expandThreads ? allPosts : roots
         let queued = !active || viewingHistory ? [] : store.queuedPosts(in: channel.id, rootID: nil, excluding: allPosts)
         let markedIDs = unreadRows.map { Set($0.messages.map(\.id)) }
-        let firstUnread = firstUnreadRoot(in: timelinePosts, identified: markedIDs)
+        let firstUnread = firstUnreadRoot(in: roots, identified: markedIDs)
         let firstUnreadID = firstUnread?.id
         let target = selectedAnchor.flatMap { id in allPosts.first { $0.id == id } }
-        let targetRoot = target.flatMap { post in post.rootID.isEmpty ? post : timelinePosts.first { $0.id == post.rootID } }
+        let targetRow = target.flatMap { post in
+            expandThreads || post.rootID.isEmpty ? post : roots.first { $0.id == post.rootID }
+        }
         let allRows = timelineCache.rows(in: allPosts, firstUnreadID: firstUnreadID,
-                                         expandedIDs: expandedMembershipIDs, revealing: targetRoot?.id)
+                                         expandedIDs: expandedMembershipIDs, revealing: targetRow?.id, expandThreads: expandThreads)
         let hasUnread = store.inbox.unread(in: channel) > 0 || store.inbox.unreadThreadReplies(in: channel) > 0 ||
             store.inbox.mentions(in: channel) > 0
         let unreadThreads = hasUnread ? store.inbox.snapshot.channelThreadActivity(in: channel, posts: allPosts) : []
         let unreadByRoot = Dictionary((openingThreads + unreadThreads).map { ($0.id, $0.unreadCount) },
                                       uniquingKeysWith: { _, current in current })
         let threads = timelineCache.threads(in: allPosts, unread: unreadByRoot)
-        let rows = showFullTimeline || viewingHistory || targetRoot != nil ? allRows[...]
+        let rows = showFullTimeline || viewingHistory || targetRow != nil ? allRows[...]
             : ChannelTimelineRow.openingRows(allRows, unread: firstUnreadID, threads: unreadByRoot, keeping: firstPresentedID)
         let cachedTarget = OpeningTarget(unread: firstUnreadID, threads: openingThreads, roots: timelinePosts)
         let _ = opening.record("timeline rows prepared")
@@ -476,7 +480,7 @@ struct ChannelScreen: View {
                                 if day { dayPill(post.createdAt) }
                                 TimelinePostContent(row: row, expandedIDs: $expandedMembershipIDs) {
                                     let grouped = !unread && post.groups(with: prior)
-                                    messageRow(post, context: allPosts, summary: threads[post.id], grouped: grouped)
+                                    messageRow(post, context: allPosts, threads: threads, grouped: grouped)
                                 }
                             }
                             .id(post.id)
@@ -502,6 +506,11 @@ struct ChannelScreen: View {
                 }
                 .transcriptHoverViewport(active: active)
                 .scrollPosition($scrollPosition)
+                .onChange(of: expandThreads) {
+                    if positioned, nearBottom, !viewingHistory {
+                        reader.scrollTo("timeline-bottom", anchor: .bottom)
+                    }
+                }
                 .onChange(of: rows.first?.id, initial: true) { _, id in
                     if !showFullTimeline { firstPresentedID = id }
                 }
@@ -553,15 +562,15 @@ struct ChannelScreen: View {
                     if id != nil { reader.scrollTo("timeline-bottom", anchor: .bottom) }
                 }
                 .onChange(of: target?.rootID, initial: true) { _, root in
-                    guard let root, !root.isEmpty else { return }
+                    guard !expandThreads, let root, !root.isEmpty else { return }
                     panels.wrappedValue.pinnedChannel = nil
                     thread.wrappedValue = root
                 }
-                .onChange(of: targetRoot?.id, initial: true) { _, id in
+                .onChange(of: targetRow?.id, initial: true) { _, id in
                     guard let id else { return }
                     openingMarkerID = nil
                     showFullTimeline = true
-                    if targetRoot?.isMembershipNotice == true { expandedMembershipIDs.insert(id) }
+                    if targetRow?.isMembershipNotice == true { expandedMembershipIDs.insert(id) }
                     scrollPosition.scrollTo(id: id, anchor: .center)
                     selectedAnchor = nil
                 }
@@ -576,15 +585,22 @@ struct ChannelScreen: View {
             }
         }
     }
-    private func messageRow(_ post: MMPost, context: [MMPost], summary: ThreadSummary?, grouped: Bool) -> some View {
-        ChannelMessageRow(post: post, channel: channel, context: context, store: store, grouped: grouped,
-                          thread: summary, threadOpen: thread.wrappedValue == post.id,
-                          openThread: { panels.wrappedValue.pinnedChannel = nil; unreadThreadTarget = nil; thread.wrappedValue = post.id })
+    private func messageRow(_ post: MMPost, context: [MMPost], threads: [String: ThreadSummary], grouped: Bool) -> some View {
+        let rootID = post.rootID.isEmpty ? post.id : post.rootID
+        return ChannelMessageRow(post: post, channel: channel, context: context, store: store, grouped: grouped,
+                                 thread: threads[post.id], replyParent: threads[post.rootID]?.root,
+                                 threadOpen: thread.wrappedValue == rootID,
+                                 openThread: {
+                                     panels.wrappedValue.pinnedChannel = nil
+                                     unreadThreadTarget = nil
+                                     thread.wrappedValue = rootID
+                                 })
+            .padding(.leading, post.rootID.isEmpty ? 0 : 24)
     }
 
     private func pagingAnchor(for post: MMPost) -> String {
         guard post.isMembershipNotice else { return post.id }
-        let roots = ThreadSummary.roots(in: posts)
+        let roots = expandThreads ? posts : ThreadSummary.roots(in: posts)
         guard let index = roots.firstIndex(where: { $0.id == post.id }) else { return post.id }
         let firstUnreadID = firstUnreadRoot(in: roots, identified: unreadRows.map { Set($0.messages.map(\.id)) })?.id
         let rows = ChannelTimelineRow.rows(in: roots, firstUnreadID: firstUnreadID, expandedIDs: expandedMembershipIDs)
@@ -645,7 +661,7 @@ struct ChannelScreen: View {
                             reachedHistoryEnd = false
                             if independent { independentAnchor = nil; await refreshIndependent() }
                             else { await store.returnToLatest() }
-                            selectedAnchor = ThreadSummary.roots(in: posts).last?.id
+                            selectedAnchor = expandThreads ? posts.last?.id : posts.last { $0.rootID.isEmpty }?.id
                         }
                     }
                 }.padding(.horizontal).padding(.vertical, 5).background(.bar)
@@ -720,7 +736,7 @@ struct ChannelScreen: View {
     private var visibleLatestPost: MMPost? {
         guard independent || store.navigation == .channel(channel.id),
               positioned, readingInForeground, hasLatestPosts, !store.isOffline,
-              bottomVisible || !posts.contains(where: { $0.rootID.isEmpty }) else { return nil }
+              bottomVisible || (!expandThreads && !posts.contains(where: { $0.rootID.isEmpty })) else { return nil }
         return store.inbox.latestReadPost(in: channel, posts: posts, hasOlder: independent ? localCanPage : store.canLoadOlder,
                                           fetchedLatestID: store.latestFetchedIDs[channel.id], visit: readVisit)
     }
@@ -870,7 +886,7 @@ struct ChannelScreen: View {
                !store.isOffline, let client = store.client, let userID = store.user?.id {
                 do {
                     opening.record("unread context requested")
-                    let context = try await client.unreadTimeline(userID: userID, channelID: channel.id)
+                    let context = try await client.unreadTimeline(userID: userID, channelID: channel.id, collapsed: !expandThreads)
                     try Task.checkCancellation()
                     guard !positioned, targetPostID == nil, selectedAnchor == nil, store.client === client else { return }
                     opening.record("unread context ready")
@@ -904,7 +920,7 @@ struct ChannelScreen: View {
         loadingNewer = true
         defer { loadingNewer = false }
         do {
-            let page = try await client.timeline(after: last.id, in: channel.id)
+            let page = try await client.timeline(after: last.id, in: channel.id, collapsed: !expandThreads)
             guard !Task.isCancelled, store.client === client, viewingHistory, posts.last?.id == last.id else { return }
             if independent {
                 let known = Set(localPosts.map(\.id))

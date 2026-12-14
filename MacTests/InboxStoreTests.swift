@@ -47,6 +47,31 @@ final class InboxStoreTests: XCTestCase {
                                  "notify_props": ["first_name": "true", "channel": "true"]])
     }
 
+    func testThreadExpansionPersistsPerConversation() throws {
+        var settings = InboxSettings()
+        XCTAssertFalse(settings[expandThreads: "channel"])
+        settings[expandThreads: "channel"] = true
+        settings[expandThreads: "dm"] = true
+        settings[expandThreads: "channel"] = false
+        let restored = try JSONDecoder().decode(InboxSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertFalse(restored[expandThreads: "channel"])
+        XCTAssertTrue(restored[expandThreads: "dm"])
+        XCTAssertFalse(restored[expandThreads: "other"])
+    }
+
+    func testExpandedTimelineKeepsRepliesInOrderEvenWithoutLoadedParent() {
+        let cache = ChannelTimelineCache()
+        let posts = [post("root", text: "Root", time: 1), post("reply", text: "Reply", time: 2, root: "root"),
+                     post("plain", text: "Plain", time: 3), post("orphan", text: "Older thread", time: 4, root: "older")]
+        func rows(_ expanded: Bool) -> [ChannelTimelineRow] {
+            cache.rows(in: posts, firstUnreadID: nil, expandedIDs: [], revealing: nil, expandThreads: expanded)
+        }
+        XCTAssertEqual(rows(false).map(\.id), ["root", "plain"])
+        XCTAssertEqual(rows(true).map(\.id), posts.map(\.id))
+        XCTAssertEqual(rows(true).map(\.index), Array(posts.indices))
+        XCTAssertEqual(rows(false).map(\.index), [0, 1])
+    }
+
     func testTimelineShowsThreadsAsOneRowWithASummary() {
         let posts = [post("root", text: "Slides", time: 1), post("r1", text: "First", time: 2, root: "root", author: "lena"),
                      post("plain", text: "Hello", time: 3), post("r2", text: "Second", time: 4, root: "root", author: "tomas"),

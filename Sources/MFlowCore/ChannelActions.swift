@@ -69,10 +69,10 @@ extension MattermostClient {
         }
     }
 
-    public func timeline(after postID: String, in channelID: String) async throws -> [MMPost] {
+    public func timeline(after postID: String, in channelID: String, collapsed: Bool = true) async throws -> [MMPost] {
         let page: ChannelPostList = try await get(["channels", channelID, "posts"], query: [
             .init(name: "after", value: postID), .init(name: "per_page", value: String(Self.pageSize)),
-            .init(name: "collapsedThreads", value: "true"), .init(name: "skipFetchThreads", value: "true")
+            .init(name: "collapsedThreads", value: String(collapsed)), .init(name: "skipFetchThreads", value: "true")
         ])
         return page.ordered.filter { $0.channelID == channelID }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
     }

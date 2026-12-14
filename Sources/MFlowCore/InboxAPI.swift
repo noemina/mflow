@@ -141,10 +141,10 @@ extension MattermostClient {
     }
 
     /// A bounded window at the read marker, including top-level posts for the collapsed timeline.
-    public func unreadTimeline(userID: String, channelID: String) async throws -> [MMPost] {
+    public func unreadTimeline(userID: String, channelID: String, collapsed: Bool = true) async throws -> [MMPost] {
         let page: InboxPostPage = try await get(["users", userID, "channels", channelID, "posts", "unread"], query: [
             .init(name: "limit_before", value: "1"), .init(name: "limit_after", value: String(Self.pageSize)),
-            .init(name: "collapsedThreads", value: "true"), .init(name: "skipFetchThreads", value: "true")
+            .init(name: "collapsedThreads", value: String(collapsed)), .init(name: "skipFetchThreads", value: "true")
         ])
         return page.ordered.filter { $0.channelID == channelID }
     }

@@ -17,6 +17,16 @@ final class InboxAPITests: XCTestCase {
         }
     }
 
+    func testExpandedHistoryRequestsIncludeReplies() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxAPIFixture.self]
+        let client = try MattermostClient(server: URL(string: "https://example.invalid")!, token: "fixture", configuration: config)
+        let context = try await client.unreadTimeline(userID: "user", channelID: "expanded", collapsed: false)
+        let newer = try await client.timeline(after: "root", in: "expanded", collapsed: false)
+        XCTAssertEqual(context.map(\.id), ["reply"])
+        XCTAssertEqual(newer.map(\.id), ["reply"])
+    }
+
     func testPaginatedUnreadBoundaryAndThreadContents() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [InboxAPIFixture.self]
@@ -118,6 +128,11 @@ private final class InboxAPIFixture: URLProtocol {
             let numbers = query["page"] == "0" ? 1...200 : 201...201
             json = numbers.map { ["channel_id": "c" + String($0), "last_viewed_at": 1000, "msg_count": 0,
                                     "mention_count": 0, "notify_props": [:]] as [String: Any] }
+        case "/api/v4/users/user/channels/expanded/posts/unread", "/api/v4/channels/expanded/posts":
+            XCTAssertEqual(query["collapsedThreads"], "false")
+            var reply = post("reply", time: 2, root: "root")
+            reply["channel_id"] = "expanded"
+            json = page([reply])
         case "/api/v4/users/user/channels/channel/posts/unread":
             XCTAssertEqual(query["limit_after"], query["collapsedThreads"] == "true" ? String(MattermostClient.pageSize) : "100")
             json = page([post("p2", time: 2), post("p3", time: 3), post("p4", time: 4)], next: "p5")

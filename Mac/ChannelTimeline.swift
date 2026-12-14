@@ -119,6 +119,7 @@ final class ChannelTimelineCache {
     private var counts: [String: Int]?
     private var summaries: [String: ThreadSummary] = [:]
     private struct RowKey: Equatable {
+        let expandThreads: Bool
         let unread: String?
         let expanded: Set<String>
         let target: String?
@@ -155,12 +156,13 @@ final class ChannelTimelineCache {
         return summaries
     }
 
-    func rows(in posts: [MMPost], firstUnreadID: String?, expandedIDs: Set<String>, revealing target: String?) -> [ChannelTimelineRow] {
+    func rows(in posts: [MMPost], firstUnreadID: String?, expandedIDs: Set<String>, revealing target: String?,
+              expandThreads: Bool = false) -> [ChannelTimelineRow] {
         let roots = roots(in: posts)
-        let key = RowKey(unread: firstUnreadID, expanded: expandedIDs, target: target, calendar: .current)
+        let key = RowKey(expandThreads: expandThreads, unread: firstUnreadID, expanded: expandedIDs, target: target, calendar: .current)
         if rowKey != key {
             rowKey = key
-            rows = ChannelTimelineRow.rows(in: roots, firstUnreadID: firstUnreadID, expandedIDs: expandedIDs,
+            rows = ChannelTimelineRow.rows(in: expandThreads ? posts : roots, firstUnreadID: firstUnreadID, expandedIDs: expandedIDs,
                                            revealing: target, calendar: key.calendar)
         }
         return rows

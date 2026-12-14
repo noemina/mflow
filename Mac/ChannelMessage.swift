@@ -179,6 +179,7 @@ struct ChannelMessageRow: View {
     let store: ChatStore
     let grouped: Bool
     var thread: ThreadSummary? = nil
+    var replyParent: MMPost? = nil
     var threadOpen = false
     var openThread: (() -> Void)? = nil
     @Environment(\.postActions) private var actions
@@ -197,6 +198,16 @@ struct ChannelMessageRow: View {
                 WorkspaceAvatar(name: author, id: post.userID, size: 30, user: post.userID)
             }
             VStack(alignment: .leading, spacing: 4) {
+                if !grouped, !post.rootID.isEmpty, let openThread {
+                    Button(action: openThread) {
+                        Label {
+                            Text(verbatim: replyParent?.message.split(whereSeparator: \.isNewline).first.map(String.init)
+                                 ?? replyParent?.files.first?.name ?? "Open thread")
+                                .lineLimit(1)
+                        } icon: { Image(systemName: "arrowshape.turn.up.left") }
+                    }
+                    .font(.caption).foregroundStyle(.secondary).buttonStyle(.plain).help("Open thread")
+                }
                 if !grouped {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(verbatim: author).fontWeight(.semibold).authorLink(post.userID)
@@ -221,10 +232,12 @@ struct ChannelMessageRow: View {
                 if let thread, let openThread { ThreadChip(summary: thread, store: store, open: openThread) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, grouped ? 3 : 7).padding(.horizontal, 10)
+        .padding(.top, grouped ? 2 : 7)
+        .padding(.bottom, grouped ? 2 : 4)
+        .padding(.horizontal, 10)
         .background(threadOpen ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.primary.opacity(hovered ? 0.035 : 0)),
                     in: RoundedRectangle(cornerRadius: 12))
-        .frame(minHeight: 28)
+        .frame(minHeight: 23)
         .overlay(alignment: .topTrailing) {
             if hasHovered || emojiPicker { actionBar }
         }
@@ -253,7 +266,7 @@ struct ChannelMessageRow: View {
                 .help(saved ? "Remove from Saved" : "Save message")
             Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
                 .menuStyle(.borderlessButton).fixedSize().help("More actions")
-        }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, 5)
+        }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, grouped ? 3 : 5)
             .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
             .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
             .padding(.trailing, 8)
@@ -341,12 +354,13 @@ private struct ReactionPillAppearance: ViewModifier {
 
 /// What the channel timeline shows of a thread: who replied, how much, and the latest line.
 struct ThreadSummary: Equatable {
+    let root: MMPost
     let count: Int
     let unread: Int
     let participants: [String]
     let latest: MMPost?
 
-    /// Replies stay out of the timeline, so a row is drawn only for posts that start a conversation.
+    /// The collapsed timeline and channel read markers use only top-level posts.
     static func roots(in posts: [MMPost]) -> [MMPost] { posts.filter { $0.rootID.isEmpty } }
 
     static func summaries(in posts: [MMPost], unread: (String) -> Int) -> [String: ThreadSummary] {
@@ -359,7 +373,7 @@ struct ThreadSummary: Equatable {
             guard count > 0 else { continue }
             var people: [String] = []
             for reply in loaded.reversed() where !people.contains(reply.userID) { people.append(reply.userID) }
-            result[root.id] = ThreadSummary(count: count, unread: unreadCount, participants: Array(people.prefix(3).reversed()),
+            result[root.id] = ThreadSummary(root: root, count: count, unread: unreadCount, participants: Array(people.prefix(3).reversed()),
                                             latest: loaded.last)
         }
         return result
