@@ -43,8 +43,21 @@ benchmark-transcript: (_benchmark "TranscriptBenchmarkTests")
 # Measure scrolling on an unlocked Mac, optionally rerunning one round (1–4).
 benchmark-scroll round="": (_benchmark (if round == "" { "TranscriptScrollBenchmarkTests" } else { "TranscriptScrollBenchmarkTests/testRound" + round }))
 
-_benchmark suite: generate
+# Profile main-thread work without requiring screen capture.
+benchmark-scroll-layout: (_benchmark "TranscriptScrollBenchmarkTests/testLayoutProfile")
+
+# Scroll the native prototype manually with anonymized layouts. Close its window to finish.
+preview-native-scroll: (_benchmark "TranscriptScrollBenchmarkTests/testNativePreview" "MFLOW_CACHED_SCROLL_BENCHMARK MFLOW_NATIVE_SCROLL_PREVIEW")
+
+# Opt in to deriving anonymous message shapes from MFlow's local SQLite cache.
+benchmark-scroll-cached pass="app" order="forward": (_benchmark \
+    ("TranscriptScrollBenchmarkTests/testCached" \
+    + (if pass == "app" { "Renderers" } else if pass == "display" { "Display" } else { error("Choose app or display") }) \
+    + (if order == "forward" { "" } else if order == "reverse" { "Reverse" } else { error("Choose forward or reverse") })) \
+    "MFLOW_CACHED_SCROLL_BENCHMARK")
+
+_benchmark suite extra="": generate
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Release -destination 'platform=macOS' \
-        ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=YES \
-        SWIFT_COMPILATION_MODE=incremental 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) MFLOW_TRANSCRIPT_BENCHMARK' \
+        -parallel-testing-enabled NO ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=YES \
+        SWIFT_COMPILATION_MODE=incremental 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) MFLOW_TRANSCRIPT_BENCHMARK {{extra}}' \
         -only-testing:MFlowMacTests/{{quote(suite)}} test | grep -E 'Transcript (benchmark|scroll)|Test skipped|: error:|TEST (SUCCEEDED|FAILED)'

@@ -6,6 +6,7 @@ import SwiftUI
 typealias TranscriptReplacement = @MainActor (MMChannel, [MMPost]) -> AnyView
 extension EnvironmentValues {
     @Entry var transcriptReplacement: TranscriptReplacement? = nil
+    @Entry var eagerTranscript = false
 }
 #endif
 
@@ -88,6 +89,7 @@ struct RecentChannelScreens: View {
 struct ChannelScreen: View {
     #if MFLOW_TRANSCRIPT_BENCHMARK
     @Environment(\.transcriptReplacement) private var transcriptReplacement
+    @Environment(\.eagerTranscript) private var eagerTranscript
     #endif
     let store: ChatStore
     let channel: MMChannel
@@ -407,6 +409,15 @@ struct ChannelScreen: View {
     }
     #endif
 
+    @ViewBuilder private func timelineStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        #if MFLOW_TRANSCRIPT_BENCHMARK
+        if eagerTranscript { VStack(alignment: .leading, spacing: 0, content: content) }
+        else { LazyVStack(alignment: .leading, spacing: 0, content: content) }
+        #else
+        LazyVStack(alignment: .leading, spacing: 0, content: content)
+        #endif
+    }
+
     @ViewBuilder private func timeline(unreadRows: UnreadActivityRows?, openingThreads: [ChannelThreadActivity]) -> some View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
         let allPosts = posts
@@ -442,7 +453,7 @@ struct ChannelScreen: View {
         } else {
             ScrollViewReader { reader in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+                    timelineStack {
                         if rows.startIndex == 0 && canLoadOlder {
                             Button("Load older messages") {
                                 openingMarkerID = nil

@@ -192,49 +192,48 @@ struct ChannelMessageRow: View {
     @State private var emojiPicker = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 9) {
-            if grouped { Color.clear.frame(width: 30, height: 1) }
-            else {
-                WorkspaceAvatar(name: author, id: post.userID, size: 30, user: post.userID)
+        VStack(alignment: .leading, spacing: 4) {
+            if !grouped, !post.rootID.isEmpty, let openThread {
+                Button(action: openThread) {
+                    Label {
+                        Text(verbatim: replyParent?.message.split(whereSeparator: \.isNewline).first.map(String.init)
+                             ?? replyParent?.files.first?.name ?? "Open thread")
+                            .lineLimit(1)
+                    } icon: { Image(systemName: "arrowshape.turn.up.left") }
+                }
+                .font(.caption).foregroundStyle(.secondary).buttonStyle(.plain).help("Open thread")
             }
-            VStack(alignment: .leading, spacing: 4) {
-                if !grouped, !post.rootID.isEmpty, let openThread {
-                    Button(action: openThread) {
-                        Label {
-                            Text(verbatim: replyParent?.message.split(whereSeparator: \.isNewline).first.map(String.init)
-                                 ?? replyParent?.files.first?.name ?? "Open thread")
-                                .lineLimit(1)
-                        } icon: { Image(systemName: "arrowshape.turn.up.left") }
-                    }
-                    .font(.caption).foregroundStyle(.secondary).buttonStyle(.plain).help("Open thread")
+            if !grouped {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: author).fontWeight(.semibold).authorLink(post.userID)
+                    Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
+                    if post.isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Pinned") }
+                    if saved { Image(systemName: "bookmark.fill").font(.caption).foregroundStyle(Color.accentColor).accessibilityLabel("Saved") }
                 }
-                if !grouped {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(verbatim: author).fontWeight(.semibold).authorLink(post.userID)
-                        Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
-                        if post.isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Pinned") }
-                        if saved { Image(systemName: "bookmark.fill").font(.caption).foregroundStyle(Color.accentColor).accessibilityLabel("Saved") }
-                    }
+            }
+            if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
+            if post.editedAt != nil { Text("Edited").font(.caption2).foregroundStyle(.tertiary) }
+            if !post.files.isEmpty || !post.fileIDs.isEmpty {
+                TranscriptAccessory(active: actions?.active ?? true) {
+                    PostAttachments(post: post, context: context, store: store.attachments)
                 }
-                if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
-                if post.editedAt != nil { Text("Edited").font(.caption2).foregroundStyle(.tertiary) }
-                if !post.files.isEmpty || !post.fileIDs.isEmpty {
-                    TranscriptAccessory(active: actions?.active ?? true) {
-                        PostAttachments(post: post, context: context, store: store.attachments)
-                    }
+            }
+            if !post.reactions.isEmpty {
+                ViewThatFits {
+                    HStack(spacing: 4) { reactionButtons }
+                    ScrollView(.horizontal) { HStack(spacing: 4) { reactionButtons } }.scrollIndicators(.hidden)
                 }
-                if !post.reactions.isEmpty {
-                    ViewThatFits {
-                        HStack(spacing: 4) { reactionButtons }
-                        ScrollView(.horizontal) { HStack(spacing: 4) { reactionButtons } }.scrollIndicators(.hidden)
-                    }
-                }
-                if let thread, let openThread { ThreadChip(summary: thread, store: store, open: openThread) }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let thread, let openThread { ThreadChip(summary: thread, store: store, open: openThread) }
         }
-        .padding(.top, grouped ? 2 : 7)
-        .padding(.bottom, grouped ? 2 : 4)
-        .padding(.horizontal, 10)
+        // Reserve the fixed avatar column without measuring the whole message
+        // at the minimum and maximum widths of a horizontal stack.
+        .frame(maxWidth: .infinity, minHeight: grouped ? 1 : 30, alignment: .topLeading)
+        .padding(.leading, 39)
+        .overlay(alignment: .topLeading) {
+            if !grouped { WorkspaceAvatar(name: author, id: post.userID, size: 30, user: post.userID) }
+        }
+        .padding(EdgeInsets(top: grouped ? 2 : 7, leading: 10, bottom: grouped ? 2 : 4, trailing: 10))
         .background(threadOpen ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.primary.opacity(hovered ? 0.035 : 0)),
                     in: RoundedRectangle(cornerRadius: 12))
         .frame(minHeight: 23)
@@ -347,7 +346,7 @@ private struct ReactionPillAppearance: ViewModifier {
                 }
             }
             .contentShape(Capsule())
-            .onTranscriptHover { hovered = $0 }
+            .onTranscriptHover(duringScroll: false) { hovered = $0 }
             .pointerStyle(hovered ? .link : .default)
     }
 }
@@ -418,7 +417,7 @@ struct ThreadChip: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .onTranscriptHover { hovered = $0 }
+        .onTranscriptHover(duringScroll: false) { hovered = $0 }
         .pointerStyle(hovered ? .link : .default)
         .accessibilityLabel(Text("Open thread, ^[\(summary.count) reply](inflect: true)"))
         .accessibilityValue(summary.unread > 0 ? Text("^[\(summary.unread) unread reply](inflect: true)") : Text(""))

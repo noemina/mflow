@@ -99,6 +99,26 @@ final class ExternalAttachmentFiles {
     }
 }
 
+/// Track the subscript a card read. Updating a normal observable dictionary
+/// would also invalidate the layout of every other card in the transcript.
+@MainActor @Observable
+final class AttachmentValues<Value: Equatable> {
+    @ObservationIgnored fileprivate var snapshot: [String: Value]
+
+    init(_ values: [String: Value] = [:]) { snapshot = values }
+
+    fileprivate(set) subscript(id: String) -> Value? {
+        get {
+            access(keyPath: \.[id])
+            return snapshot[id]
+        }
+        set {
+            guard snapshot[id] != newValue else { return }
+            withMutation(keyPath: \.[id]) { snapshot[id] = newValue }
+        }
+    }
+}
+
 @MainActor @Observable
 final class AttachmentStore {
     private struct PreviewKey: Hashable {
@@ -132,9 +152,10 @@ final class AttachmentStore {
     @ObservationIgnored private var librarySync: Task<Void, Never>?
     @ObservationIgnored private var nextSync = Date.distantPast
     private(set) var records: [String: AttachmentRecord] = [:]
-    private(set) var details: [String: AttachmentInfo] = [:]
-    private var previewURLs: [String: URL] = [:]
-    private(set) var thumbnailURLs: [String: URL] = [:]
+    private var detailsByID = AttachmentValues<AttachmentInfo>()
+    var details: [String: AttachmentInfo] { detailsByID.snapshot }
+    private var previewURLs = AttachmentValues<URL>()
+    private(set) var thumbnailURLs = AttachmentValues<URL>()
     private(set) var localFiles: [String: URL] = [:]
     private(set) var failures: [String: String] = [:]
     private(set) var downloading: Set<String> = []
@@ -189,14 +210,14 @@ final class AttachmentStore {
         for job in jobs.values { job.task.cancel() }
         for job in previews.values { job.task.cancel() }
         previews = [:]; indexing = []; unavailablePreviews = []; unavailableThumbnails = []; unrenderable = []
-        previewURLs = [:]; thumbnailURLs = [:]; externalFiles.removeAll()
+        previewURLs = AttachmentValues(); thumbnailURLs = AttachmentValues(); externalFiles.removeAll()
         if let old = cache { scheduleMaintenance { await old.invalidate() } }
         cache = nil
         jobs = [:]; downloading = []; metadataJobs = []
         removedPosts = []; revokedFiles = []; permittedChannels = nil
         generation = UUID()
         self.accountID = accountID
-        records = [:]; details = [:]; localFiles = [:]; failures = [:]; staging = [:]
+        records = [:]; detailsByID = AttachmentValues(); localFiles = [:]; failures = [:]; staging = [:]
         windowStates.forEach { $0.resetFocus() }; message = nil
         for panel in pinned { panel.close() }
         pinned = []
@@ -204,7 +225,7 @@ final class AttachmentStore {
         do {
             let stored = try disk.withDatabase(accountID) { try $0.loadAttachments() }
             records = stored.records
-            details = stored.details
+            detailsByID = AttachmentValues(stored.details)
             staging = stored.staging.mapValues { items in
                 items.filter { validStagedURL($0) && FileManager.default.fileExists(atPath: $0.url.path) }
             }
@@ -315,7 +336,7 @@ final class AttachmentStore {
             unavailableThumbnails.remove(item.id); unrenderable.remove(item.id)
             metadataJobs.remove(item.id)
             if let cache { scheduleMaintenance { try await cache.remove(fileID: item.id) } }
-            records[item.id] = nil; details[item.id] = nil; localFiles[item.id] = nil; failures[item.id] = nil
+            records[item.id] = nil; detailsByID[item.id] = nil; localFiles[item.id] = nil; failures[item.id] = nil
         }
         let spotlightIDs = removed.map { "mflow://file/" + $0.channelID + "/" + $0.postID + "/" + $0.id }
         CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: spotlightIDs, completionHandler: nil)
@@ -426,7 +447,7 @@ final class AttachmentStore {
     }
 
     func indexedPages(_ id: String) async throws -> [String] {
-        guard let accountID, details[id]?.indexedPages != nil else { return [] }
+        guard let accountID, detailsByID[id]?.indexedPages != nil else { return [] }
         let session = generation
         let pages = try await disk.libraryOperation(accountID) { try $0.attachmentInfo(id)?.textPages ?? [] }
         guard session == generation, !revokedFiles.contains(id) else { throw CancellationError() }
@@ -501,7 +522,7 @@ final class AttachmentStore {
 
     func thumbnailURL(for file: MMFile) -> URL? { previewURLs[file.id] ?? thumbnailURLs[file.id] }
 
-    func info(for file: MMFile) -> AttachmentInfo? { details[file.id] }
+    func info(for file: MMFile) -> AttachmentInfo? { detailsByID[file.id] }
 
     private func check(_ cache: AttachmentCache, file: MMFile) throws {
         try Task.checkCancellation()
@@ -532,13 +553,11 @@ final class AttachmentStore {
         return result
     }
 
-    // Dictionary subscript writes invalidate every view observing the dictionary,
-    // even when a new display lease points to the exact same file.
     private func publish(_ url: URL, for id: String, kind: AttachmentCache.Kind) {
         switch kind {
         case .original: if localFiles[id] != url { localFiles[id] = url }
-        case .preview: if previewURLs[id] != url { previewURLs[id] = url }
-        case .thumbnail: if thumbnailURLs[id] != url { thumbnailURLs[id] = url }
+        case .preview: previewURLs[id] = url
+        case .thumbnail: thumbnailURLs[id] = url
         }
     }
 
@@ -613,15 +632,15 @@ final class AttachmentStore {
     }
 
     private func saveInfo(_ info: AttachmentInfo, for file: MMFile) {
-        guard details[file.id] != info else { return }
-        details[file.id] = info.summary
+        guard detailsByID[file.id] != info else { return }
+        detailsByID[file.id] = info.summary
         updateIndex(refresh: !file.isImage) { try $0.storeAttachmentDetails(info, for: file.id) }
     }
 
     private func inspectOriginal(_ source: URL, file: MMFile, cache: AttachmentCache, indexText: Bool) async throws {
         let renderer = AttachmentRenderer.shared
         let info: AttachmentInfo
-        if let previous = details[file.id], previous.isImage || previous.pageCount != nil || previous.isLocked {
+        if let previous = detailsByID[file.id], previous.isImage || previous.pageCount != nil || previous.isLocked {
             info = previous
         } else {
             info = await renderer.inspect(source, pdf: file.isPDF)
@@ -639,11 +658,11 @@ final class AttachmentStore {
         }
         try check(cache, file: file)
         // Publishing the classification can replace the visible card. Its successor must find the thumbnail on disk.
-        if details[file.id]?.indexedPages == nil { saveInfo(info, for: file) }
-        if indexText, file.isPDF, let count = details[file.id]?.pageCount, details[file.id]?.indexedPages != count {
+        if detailsByID[file.id]?.indexedPages == nil { saveInfo(info, for: file) }
+        if indexText, file.isPDF, let count = detailsByID[file.id]?.pageCount, detailsByID[file.id]?.indexedPages != count {
             let pages = await AttachmentRenderer.extractText(source)
             try check(cache, file: file)
-            guard var info = details[file.id] else { return }
+            guard var info = detailsByID[file.id] else { return }
             info.textPages = pages
             saveInfo(info, for: file)
             if let accountID, let record = try await libraryRecord(file.id) {
@@ -717,7 +736,7 @@ final class AttachmentStore {
         if file.isImage, try await cached(.preview, file: file, cache: cache) != nil { return }
         let thumbnail = try await cached(.thumbnail, file: file, cache: cache)
         defer { thumbnail?.release() }
-        let needsPageInfo = file.isPDF && allowOriginal && details[file.id] == nil
+        let needsPageInfo = file.isPDF && allowOriginal && detailsByID[file.id] == nil
         if (thumbnail != nil && !needsPageInfo && !request.preferPreview) || unrenderable.contains(file.id) { return }
         if let original = try await cached(.original, file: file, cache: cache) {
             defer { original.release() }

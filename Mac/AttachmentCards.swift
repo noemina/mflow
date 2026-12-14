@@ -16,9 +16,10 @@ struct AttachmentRaster: View {
     var body: some View {
         GeometryReader { geometry in
             let width = Int(ceil(max(1, geometry.size.width) * scale))
+            let cached = AttachmentRenderer.shared.cachedImage(url, page: page, pixelWidth: width)
             ZStack {
                 if pdf { Color.white }
-                if let image {
+                if let image = cached ?? image {
                     Image(decorative: image, scale: scale)
                         .resizable().interpolation(.high).aspectRatio(contentMode: fit ? .fit : .fill)
                 } else if unavailable {
@@ -29,7 +30,8 @@ struct AttachmentRaster: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
-            .task(id: "\(url.path)|\(page)|\(width)") {
+            .task(id: cached == nil ? "\(url.path)|\(page)|\(width)" : nil) {
+                guard cached == nil else { return }
                 let render = await AttachmentRenderer.shared.image(url, pdf: pdf, page: page, pixelWidth: width)
                 if !Task.isCancelled { image = render; unavailable = render == nil }
             }
@@ -44,7 +46,7 @@ struct AttachmentThumbnail: View {
     var allowOriginal = true
     var preferPreview = false
     @Environment(\.attachmentWindow) private var state
-    @State private var visible = false
+    @State private var loading: Task<Void, Never>?
     @State private var displayLease: AttachmentOriginalLease?
 
     private struct Request: Equatable {
@@ -66,14 +68,26 @@ struct AttachmentThumbnail: View {
                 AttachmentPreviewProgress()
             }
         }
-        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
-        .task(id: visible ? Request(file: file, allowOriginal: allowOriginal, preferPreview: preferPreview) : nil) {
-            displayLease = nil
-            guard visible else { return }
+        .onScrollVisibilityChange(threshold: 0.01) { visible in
+            if visible != (loading != nil) { setVisible(visible) }
+        }
+        .onChange(of: Request(file: file, allowOriginal: allowOriginal, preferPreview: preferPreview)) {
+            if loading != nil { setVisible(true) }
+        }
+        .onDisappear { setVisible(false) }
+    }
+
+    // Visibility controls the lifetime of the cache lease.
+    // Keep it out of body so crossing the viewport edge doesn't rebuild the view.
+    private func setVisible(_ visible: Bool) {
+        loading?.cancel()
+        loading = nil
+        displayLease = nil
+        guard visible else { return }
+        loading = Task {
             let lease = await store.acquireVisibleThumbnail(file, allowOriginal: allowOriginal, preferPreview: preferPreview)
             if !Task.isCancelled { displayLease = lease }
         }
-        .onDisappear { displayLease = nil }
     }
 }
 
@@ -159,8 +173,10 @@ struct AttachmentCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if picture {
-                AttachmentThumbnail(file: file, store: store, preferPreview: file.isImage)
-                    .aspectRatio(info?.aspect ?? 4.0 / 3.0, contentMode: .fit)
+                // Size from the file metadata before the preview is available.
+                Color.clear
+                    .aspectRatio(info?.aspect ?? file.imageAspectRatio ?? 4.0 / 3.0, contentMode: .fit)
+                    .overlay { AttachmentThumbnail(file: file, store: store, preferPreview: file.isImage) }
                     .frame(maxHeight: 500, alignment: .leading)
             } else {
                 HStack(spacing: 10) {

@@ -10,17 +10,26 @@ public struct MMFile: Codable, Identifiable, Hashable, Sendable {
     public let userID: String?
     public let channelID: String?
     public let createdAt: Date?
+    public let width: Int?
+    public let height: Int?
 
     public var isPDF: Bool { mimeType.lowercased() == "application/pdf" || fileExtension.lowercased() == "pdf" }
     public var isImage: Bool { mimeType.lowercased().hasPrefix("image/") }
 
+    /// Reserve space for an inline image before its preview arrives.
+    public var imageAspectRatio: Double? {
+        guard isImage, let width, let height, width > 0, height > 0 else { return nil }
+        return Double(width) / Double(height)
+    }
+
     enum CodingKeys: String, CodingKey {
-        case id, name, size, mimeType = "mime_type", fileExtension = "extension"
+        case id, name, size, width, height, mimeType = "mime_type", fileExtension = "extension"
         case postID = "post_id", userID = "user_id", channelID = "channel_id", createdAt = "create_at"
     }
 
     public init(id: String, name: String, size: Int64, mimeType: String, fileExtension: String,
-                postID: String? = nil, userID: String? = nil, channelID: String? = nil, createdAt: Date? = nil) {
+                postID: String? = nil, userID: String? = nil, channelID: String? = nil, createdAt: Date? = nil,
+                width: Int? = nil, height: Int? = nil) {
         self.id = id
         self.name = name
         self.size = size
@@ -30,6 +39,8 @@ public struct MMFile: Codable, Identifiable, Hashable, Sendable {
         self.userID = userID
         self.channelID = channelID
         self.createdAt = createdAt
+        self.width = width
+        self.height = height
     }
 }
 

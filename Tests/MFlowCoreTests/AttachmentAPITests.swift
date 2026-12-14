@@ -9,6 +9,36 @@ final class AttachmentAPITests: XCTestCase {
         return try MattermostClient(server: URL(string: "https://files.invalid")!, token: "fixture", configuration: session)
     }
 
+    func testInlineImageDimensionsSurvivePostCaching() throws {
+        let data = Data(#"""
+            {"id":"post","channel_id":"channel","user_id":"user","create_at":1000,"message":"","metadata":{"files":[
+              {"id":"wide","name":"wide.png","size":42,"mime_type":"image/png","extension":"png","width":1024,"height":576},
+              {"id":"legacy","name":"old.png","size":42,"mime_type":"image/png","extension":"png"}
+            ]}}
+            """#.utf8)
+        let post = try JSONDecoder().decode(MMPost.self, from: data)
+        let wide = try XCTUnwrap(post.files.first)
+        XCTAssertEqual(wide.imageAspectRatio, 16.0 / 9.0)
+        XCTAssertNil(post.files.last?.imageAspectRatio)
+        let cached = try JSONDecoder().decode(MMPost.self, from: JSONEncoder().encode(post))
+        XCTAssertEqual(cached.files, post.files)
+    }
+
+    func testImageAspectRequiresBothPositiveImageDimensions() {
+        func image(_ width: Int?, _ height: Int?) -> MMFile {
+            MMFile(id: "img", name: "photo.jpg", size: 42, mimeType: "image/jpeg", fileExtension: "jpg",
+                   width: width, height: height)
+        }
+        XCTAssertEqual(image(300, 400).imageAspectRatio, 0.75)
+        XCTAssertNil(image(0, 400).imageAspectRatio)
+        XCTAssertNil(image(300, -1).imageAspectRatio)
+        XCTAssertNil(image(nil, 400).imageAspectRatio)
+        XCTAssertNil(image(300, nil).imageAspectRatio)
+        let pdf = MMFile(id: "doc", name: "plot.pdf", size: 42, mimeType: "application/pdf", fileExtension: "pdf",
+                         width: 300, height: 400)
+        XCTAssertNil(pdf.imageAspectRatio)
+    }
+
     func testOrderedSearchAcrossTeamsAndOriginalMetadata() async throws {
         let api = try client()
         let files = try await api.searchFiles("in:tracking residual", page: 1)

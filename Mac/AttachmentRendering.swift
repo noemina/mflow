@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import MFlowCore
 import PDFKit
+import Synchronization
 import UniformTypeIdentifiers
 
 struct AttachmentInfo: Codable, Hashable, Sendable {
@@ -31,9 +32,21 @@ struct AttachmentInfo: Codable, Hashable, Sendable {
 
 actor AttachmentRenderer {
     static let shared = AttachmentRenderer()
-    private let rasters = NSCache<NSString, CGImage>()
+    private nonisolated let rasters = Mutex(NSCache<NSString, CGImage>())
 
-    init() { rasters.totalCostLimit = 96 * 1024 * 1024 }
+    init() { rasters.withLock { $0.totalCostLimit = 96 * 1024 * 1024 } }
+
+    private nonisolated func rasterKey(_ url: URL, page: Int, pixelWidth: Int, maxDimension: Int) -> (String, Int) {
+        let width = min(maxDimension, max(16, ((pixelWidth + 15) / 16) * 16))
+        return ("\(url.path)|\(page)|\(width)|\(maxDimension)", width)
+    }
+
+    // A returning row can draw a resident image in its first layout pass.
+    // The lock covers only the memory cache. File I/O and decoding stay on the actor.
+    nonisolated func cachedImage(_ url: URL, page: Int = 0, pixelWidth: Int, maxDimension: Int = 4096) -> CGImage? {
+        let (key, _) = rasterKey(url, page: page, pixelWidth: pixelWidth, maxDimension: maxDimension)
+        return rasters.withLock { $0.object(forKey: key as NSString) }
+    }
 
     func inspect(_ url: URL, pdf: Bool) -> AttachmentInfo {
         if pdf {
@@ -66,9 +79,8 @@ actor AttachmentRenderer {
 
     /// Width is expressed in backing pixels; cap the longest side for unusually tall plots.
     func image(_ url: URL, pdf: Bool, page index: Int = 0, pixelWidth: Int, maxDimension: Int = 4096) -> CGImage? {
-        let width = min(maxDimension, max(16, ((pixelWidth + 15) / 16) * 16))
-        let key = "\(url.path)|\(index)|\(width)|\(maxDimension)" as NSString
-        if let hit = rasters.object(forKey: key) { return hit }
+        let (key, width) = rasterKey(url, page: index, pixelWidth: pixelWidth, maxDimension: maxDimension)
+        if let hit = rasters.withLock({ $0.object(forKey: key as NSString) }) { return hit }
         let image: CGImage?
         if pdf {
             guard let doc = PDFDocument(url: url), !doc.isLocked, let page = doc.page(at: index)?.pageRef else { return nil }
@@ -103,7 +115,7 @@ actor AttachmentRenderer {
                                               kCGImageSourceThumbnailMaxPixelSize: Int(longest)]
             image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         }
-        if let image { rasters.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
+        if let image { rasters.withLock { $0.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height) } }
         return image
     }
 

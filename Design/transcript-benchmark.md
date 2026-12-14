@@ -4,7 +4,9 @@
 
 Run `just benchmark-scroll` on an unlocked Mac. Leave the synthetic windows uncovered and the pointer outside the transcript. The Release test takes about three minutes after the build. It uses the main workspace, a temporary attachment cache and a local URL protocol. It does not access an account or save window images.
 
-The test prints results after each complete round. An occluded window or suspended screen capture skips that round. To repeat one round, pass its number (1–4), for example `just benchmark-scroll 4`.
+The suite runs one app-side profile and four display capture rounds. It prints capture results after each complete round. An occluded window or suspended screen capture skips that round. To repeat one round, pass its number (1–4), for example `just benchmark-scroll 4`.
+
+Run `just benchmark-scroll-layout` for the app-side profile alone. It works without screen capture and reports whether the window was visible at the end of each pass. It runs the 4:3 case twice, bracketing a 16:9 case with dimensions in the file metadata (`wideSized`) and the text control. `cpuP95`, `cpuP99` and `cpuMax` measure main-thread CPU milliseconds between successive callbacks. They exclude time waiting for the next callback. To compare runs, use the same display and check the reported refresh rate.
 
 Each 1050 × 650 point window opens a 200-message conversation at the newest post. A message jump makes the full history available before timing. A display link moves the native scroll view up 5,400 points over three seconds, then repeats from the bottom. It compensates for late callbacks. This exercises lazy layout, card visibility and rendering. It excludes trackpad input, momentum, history paging and network latency.
 
@@ -53,6 +55,93 @@ The row counts include 200 ms after scrolling. Actions return after 80 ms withou
 On images, delaying the controls alone gave no consistent timing improvement. The profiles showed extra SwiftUI layout work when cards updated. Image preparation ran on worker threads. Revisiting ten cached previews originally evaluated thumbnail bodies 128 times. The diagnostic build reduced that to 30 by avoiding redundant URL updates and acquiring cached leases directly. It also tried bypassing the grouping view for single attachments. The counts measure SwiftUI work.
 
 After restoring normal attachment grouping, one capture run with the hover and cache changes measured a p95 of 32.5 ms on the first 4:3 pass and 32.9 ms on repeat. Those passes still had 19 and 13 gaps over 25 ms. The striped previews make movement easier to detect than a solid placeholder, which can fill the probe's sampling area. The measurements do not establish a visible improvement for image-heavy conversations.
+
+### Layout profiling
+
+The follow-up used a 60 Hz screen. In one diagnostic pass with preloaded previews, 30 of 31 callback intervals that used more than 8.33 ms of main-thread CPU included building a new message row. Removing card gestures, visibility handling or author tracking individually left most of the spikes. An eager stack of 50 messages increased opening time and CPU work. A separate short-history lazy run failed its distance checks as the estimated height changed. The comparisons below use the full 200-message fixture.
+
+The optimized layout keeps the lazy stack, reserves a fixed column for avatars and sizes images independently of their loading UI. File dimensions supply the initial aspect ratio when available. For example, a 500-point-wide 16:9 image can start at 281 points tall instead of shrinking from 375 points after inspection. Each card observes its own file's metadata and URLs. Cached rasters are available during the first layout pass, while file access and decoding remain asynchronous.
+
+Each Release profile below includes six image passes of three seconds each, four with 4:3 previews and two with 16:9 previews. The baseline includes the hover delay and lease changes. The two text passes per profile are reported separately.
+
+| App-side measurement | Baseline | Updated, run 1 | Updated, run 2 |
+| --- | ---: | ---: | ---: |
+| 4:3 callback gaps over 25 ms | 24 | 12 | 12 |
+| 16:9 callback gaps over 25 ms | 7 | 0 | 2 |
+| All image callback gaps over 25 ms | 31 | 12 | 14 |
+| Total main-thread CPU across 18 s of images | 5.90 s | 5.97 s | 6.03 s |
+| Text callback gaps over 25 ms | 0 | 0 | 1 |
+
+All image passes moved 5,400 points with no measured offset correction. Known-size wide images exposed 12 new previews on the first pass, up from ten. The updated runs had fewer long intervals with slightly more total main-thread CPU. Some windows were occluded, so these app-side timings cannot establish a displayed frame rate.
+
+A separate capture of round 3 with the updated window fully visible at 60 Hz still showed uneven updates. The p95 intervals between captured changes on the first and repeat passes were 31.8 and 35.0 ms for 4:3 previews, 33.3 and 35.3 ms for 16:9 previews without dimensions, and 34.6 and 33.7 ms for text.
+
+I also ran the same capture on commit `513bffe` at 60 Hz. Two attempts failed the 4:3 distance check (4,108 and 1,230 points) and a third was occluded. The 4:3 repeats then loaded new previews, so there is no comparable 4:3 baseline. One run completed the remaining workloads. Both wide-image passes traveled the full distance with the expected preview counts and no measured correction. The earlier build had 30 and 30 captured gaps over 25 ms, with p95 intervals of 30.9 and 32.4 ms. The updated build had 21 and 39 gaps. This single pair shows no reduction in the total number of long gaps on screen.
+
+## Comparing scroll renderers with local message layouts
+
+For manual scrolling, run `just preview-native-scroll`. The Release test host opens **MFlow — Native AppKit Preview** with the image-heavy sample selected. Switch to **Mixed** to try mostly text. Closing the preview ends the session. This mode uses the same anonymized layouts and generated images as the measurements below, without automated scrolling or screen capture.
+
+These commands opt in to reading cached message layouts in the MFlow test host. The standard synthetic benchmarks and ordinary builds exclude this reader. Run on an unlocked Mac, leave the pointer outside the transcript and keep each test window uncovered. Each command takes about 80 seconds after compilation.
+
+```sh
+just benchmark-scroll-cached app
+just benchmark-scroll-cached app reverse
+just benchmark-scroll-cached display
+just benchmark-scroll-cached display reverse
+```
+
+Each invocation builds two in-memory fixtures and runs one renderer at a time with XCTest parallelism disabled. A new invocation takes a new sample, so check the printed row, grouping and image counts before combining results. Discard interrupted captures. A skipped XCTest can still produce a successful build.
+
+### What gets replayed
+
+Only the extra `MFLOW_CACHED_SCROLL_BENCHMARK` build flag enables access to the local cache. The reader opens workspace SQLite databases read-only, extracting top-level, non-system messages and optional image dimensions from metadata or indexed summaries. It generates new words of similar lengths, preserving line breaks, adjacent author grouping and some inline formatting. Links use `example.invalid`. It supplies mock authors, dates, IDs and filenames. Original text, identities and images never enter the benchmark window. The loader uses generated striped PNGs and an isolated disk cache, with no requests to Mattermost.
+
+Each fixture combines the last 25 eligible posts from four conversations. The mixed sample selects blocks closest to the mean image count. The image-heavy sample puts the highest image count last, where scrolling begins. Each post retains at most one image, with aspect ratios limited to 0.75–3 and a 4:3 fallback. This tests preview transfer, decoding and layout with known dimensions. It excludes the original encodings, multi-image groups, other files, reactions and thread controls.
+
+### What gets measured
+
+All four paths open the same workspace shell with 100 messages. The SwiftUI paths use the normal channel timeline with either a lazy or an eager vertical stack. Both AppKit tables cache row heights at the current width and reuse cells. One rebinds the SwiftUI message row inside an `NSHostingView`. The other uses native text fields, attributed text, initials avatars and image views. The native prototype supports the sampled content, with no production message actions, full Markdown rendering, editing or live history updates. Native text layout also produces slightly different row heights.
+
+Every pass applies 3,600 points of input over three seconds, starting at the bottom. The first pass loads new previews. The repeat checks for zero new previews. The driver verifies the input distance separately from the final distance to the bottom. A lazy stack can revise its estimated height, so the latter can change without an equivalent visible jump. The display runs check for actual preview bands in the window and time changes using the same frame probe as the synthetic benchmark.
+
+`openMS` starts before constructing the controller and window and ends when layout exposes the end of the document. It includes any up-front row measurement and excludes waiting for preview pixels or a display timestamp. `openMB` and `deltaMB` are changes in process physical footprint in MiB after opening and scrolling respectively. Only use these as rough indications in app-only runs. Shared caches, allocator reuse and screen capture can dominate individual differences.
+
+### Local layout replay on 14 December 2026
+
+Release on a 60 Hz display. The mixed fixture had 4 image posts, 37 grouped posts and 11 multiline posts. The image-heavy fixture had 25, 19 and 17 respectively. Dimensions were available for all four mixed images and 23 of the other 25. Both tables reused cells on every pass. Across the two scrolls of the image-heavy fixture the native table allocated seven cells and reused them 28 times.
+
+The following totals combine the forward and reverse app-only runs. Each row covers four three-second scrolls. Opening times and changes in process footprint after the repeat show both run orders. Some reverse-order windows were occluded. The large positive and negative memory changes make those figures unsuitable for ranking the renderers.
+
+| Sample | Renderer | Main CPU in 12 s | Callback gaps over 25 ms | Open, ms | Footprint change, MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mixed | Lazy SwiftUI | 4.82 s | 8 | 446 / 278 | +67 / +44 |
+| Mixed | Eager SwiftUI | 5.47 s | 5 | 464 / 479 | +94 / +39 |
+| Mixed | Hosted SwiftUI | 4.13 s | 34 | 455 / 419 | +51 / −132 |
+| Mixed | Native AppKit | 2.73 s | 2 | 223 / 203 | +183 / +96 |
+| Image-heavy | Lazy SwiftUI | 3.48 s | 5 | 289 / 265 | +64 / +26 |
+| Image-heavy | Eager SwiftUI | 5.49 s | 4 | 566 / 538 | +148 / +84 |
+| Image-heavy | Hosted SwiftUI | 2.76 s | 16 | 472 / 427 | +88 / −3 |
+| Image-heavy | Native AppKit | 1.57 s | 1 | 266 / 216 | +18 / +36 |
+
+All paths loaded three new mixed previews on the first pass. On the image-heavy fixture the hosted table started with two previews and loaded nine. The others started with one and loaded ten. Repeats loaded none. The native document was about 6–7% taller than the eagerly laid out SwiftUI document, so equal input distances can traverse different numbers of messages. The lazy stack's largest single correction to estimated distance from the bottom was 600 points in the mixed app-only runs. No such corrections appeared in the other renderers.
+
+The separate display comparison includes two complete, visible runs in opposite orders. One interrupted reverse attempt was excluded. Every pass showed preview bands in the captured window. Each row combines 12 seconds, and the p95 column gives the range of the four per-pass 95th percentiles. The last two count columns overlap.
+
+| Sample | Renderer | Captured changes | Gaps over 25 ms | Gaps over 50 ms | p95 range, ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mixed | Lazy SwiftUI | 577 | 142 | 5 | 32.6–34.8 |
+| Mixed | Eager SwiftUI | 629 | 91 | 2 | 24.0–33.9 |
+| Mixed | Hosted SwiftUI | 600 | 119 | 3 | 32.8–39.6 |
+| Mixed | Native AppKit | 656 | 70 | 0 | 27.2–33.5 |
+| Image-heavy | Lazy SwiftUI | 600 | 83 | 11 | 33.6–49.3 |
+| Image-heavy | Eager SwiftUI | 520 | 192 | 0 | 33.6–34.4 |
+| Image-heavy | Hosted SwiftUI | 638 | 51 | 17 | 33.3–49.4 |
+| Image-heavy | Native AppKit | 665 | 63 | 0 | 31.2–33.4 |
+
+Native AppKit was the strongest overall candidate. It used 55% less main-thread CPU than the lazy stack on the image-heavy sample and 43% less on the mixed sample. It also delivered the most captured changes in each workload and had no captured gaps over 50 ms. Hosting SwiftUI in reusable cells had the fewest image-heavy gaps over 25 ms, but one third of those exceeded 50 ms. Eager SwiftUI helped the mixed sample and struggled with images even after all previews were cached.
+
+These are two short samples from one machine at 60 Hz. The native prototype still showed uneven intervals. A production decision should include measuring the cost of restoring message interactions, accessibility, rich content, paging and live updates, and repeating the test at 120 Hz.
 
 ## Warm channel switching
 

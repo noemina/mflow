@@ -85,6 +85,10 @@ final class AttachmentTests: XCTestCase {
             XCTAssertEqual(info.aspect, rotation == 0 ? 2 : 0.5, accuracy: 0.001)
             let output = await AttachmentRenderer.shared.image(url, pdf: true, pixelWidth: 480)
             let image = try XCTUnwrap(output)
+            // Widths sharing a 16-pixel bucket can draw immediately on a return visit.
+            XCTAssertTrue(AttachmentRenderer.shared.cachedImage(url, pixelWidth: 477) === image)
+            XCTAssertNil(AttachmentRenderer.shared.cachedImage(url, pixelWidth: 481))
+            XCTAssertNil(AttachmentRenderer.shared.cachedImage(url, page: 1, pixelWidth: 480))
             XCTAssertEqual(image.width, 480)
             XCTAssertEqual(image.height, rotation == 0 ? 240 : 960)
             let bitmap = NSBitmapImageRep(cgImage: image)

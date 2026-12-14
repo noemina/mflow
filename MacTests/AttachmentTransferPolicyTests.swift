@@ -114,6 +114,29 @@ final class AttachmentTransferPolicyTests: XCTestCase {
         XCTAssertEqual(fixture.network.requests.withLock { $0.filter { $0 == "/api/v4/files/figure" }.count }, 1)
     }
 
+    func testInlineImageReservesSpaceBeforeLoadingItsPreview() async throws {
+        let fixture = try fixture()
+        func height(of file: MMFile) -> CGFloat {
+            let card = AttachmentCard(file: file, context: { [file] }, store: fixture.store)
+                .frame(width: 320).fixedSize(horizontal: false, vertical: true)
+            return NSHostingView(rootView: card).fittingSize.height
+        }
+        let wide = MMFile(id: "wide", name: "wide.png", size: 42, mimeType: "image/png", fileExtension: "png",
+                          width: 1024, height: 576)
+        let square = MMFile(id: "image", name: "square.png", size: 42, mimeType: "image/png", fileExtension: "png",
+                            width: 640, height: 640)
+        XCTAssertEqual(height(of: wide), 180, accuracy: 1)
+        XCTAssertEqual(height(of: fixture.image), 240, accuracy: 1, "Unknown dimensions start at 4:3")
+        let before = height(of: square)
+        XCTAssertEqual(before, 320, accuracy: 1)
+        XCTAssertTrue(fixture.network.requests.withLock { $0.isEmpty })
+
+        await fixture.store.prepare(square, preferPreview: true)
+        XCTAssertNotNil(fixture.store.thumbnailURL(for: square))
+        XCTAssertEqual(height(of: square), before, accuracy: 1)
+        XCTAssertEqual(height(of: fixture.image), before, accuracy: 1, "A cached preview supplies missing dimensions")
+    }
+
     func testScrollingRequestsOnlyVisibleAttachmentSources() async throws {
         let fixture = try fixture()
         let content = ScrollView {
@@ -166,6 +189,25 @@ final class AttachmentTransferPolicyTests: XCTestCase {
         await fixture.store.prepare(fixture.image, preferPreview: true)
         XCTAssertNotNil(fixture.store.thumbnailURL(for: fixture.image))
         XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/image/preview"])
+    }
+
+    func testLoadingAnotherImageDoesNotInvalidateTheObservedCard() async throws {
+        let fixture = try fixture()
+        let store = fixture.store
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = store.thumbnailURL(for: fixture.image)
+            _ = store.info(for: fixture.image)
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        let other = MMFile(id: "small", name: "small.png", size: 120, mimeType: "image/png", fileExtension: "png")
+        await store.prepare(other, preferPreview: true)
+        XCTAssertNotNil(store.thumbnailURL(for: other))
+        XCTAssertNotNil(store.info(for: other))
+        XCTAssertFalse(changed.withLock { $0 })
+        await store.prepare(fixture.image, preferPreview: true)
+        XCTAssertTrue(changed.withLock { $0 })
     }
 
     func testRevisitingPreviewDoesNotInvalidateThumbnails() async throws {
