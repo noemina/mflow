@@ -209,6 +209,90 @@ struct SidebarChannelActivity: Equatable {
     }
 }
 
+/// A native split view adds a separate hosting/layout pass even with one child.
+/// Keep the primary view in the same position when the user opens or closes Beside.
+struct WorkspacePanes<Primary: View>: View {
+    let store: ChatStore
+    @Binding var beside: JumpRoute?
+    var mainWindow = false
+    @ViewBuilder let primary: () -> Primary
+
+    @State private var available: CGFloat = 0
+    @State private var preferred: CGFloat?
+    @Environment(\.layoutDirection) private var direction
+
+    var body: some View {
+        let minimum: CGFloat = mainWindow ? 310 : 270
+        HStack(spacing: 0) {
+            primary().frame(minWidth: minimum, maxWidth: .infinity, maxHeight: .infinity)
+            if let beside {
+                let lower: CGFloat = mainWindow ? 300 : 270
+                let upper = max(lower, available - minimum - 1)
+                let width = min(preferred ?? (mainWindow ? 410 : 380), upper)
+                divider(width: width, limits: lower...upper)
+                VStack(spacing: 0) {
+                    HStack {
+                        if mainWindow { Label("Beside", systemImage: "rectangle.split.2x1") }
+                        else { Text("Beside") }
+                        Spacer()
+                        Button("Close pane", systemImage: "xmark") { self.beside = nil }.labelStyle(.iconOnly)
+                    }.foregroundStyle(.secondary).padding(mainWindow ? 10 : 8)
+                    Divider()
+                    WorkspaceSecondaryView(store: store, route: beside, embedded: true).id(beside)
+                }
+                .frame(minWidth: lower, idealWidth: width, maxWidth: width)
+                .layoutPriority(1)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { available = $0 }
+    }
+
+    private func divider(width: CGFloat, limits: ClosedRange<CGFloat>) -> some View {
+        let sign: CGFloat = direction == .leftToRight ? -1 : 1
+        return PaneResizeHandle { delta in
+            preferred = min(limits.upperBound, max(limits.lowerBound, width + sign * delta))
+        }
+        .frame(maxHeight: .infinity)
+        .frame(width: 9)
+        .overlay { Color(nsColor: .separatorColor).frame(width: 1).allowsHitTesting(false) }
+        .padding(.horizontal, -4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Beside pane width")
+        .accessibilityValue("\(Int(width)) points")
+        .accessibilityAdjustableAction { action in
+            preferred = min(limits.upperBound, max(limits.lowerBound, width + (action == .increment ? 20 : -20)))
+        }
+        .zIndex(1)
+    }
+}
+
+/// Track the drag in window coordinates so moving the divider beneath the pointer
+/// does not change the starting point or hand the drag to a neighboring scroll view.
+private struct PaneResizeHandle: NSViewRepresentable {
+    let resize: (CGFloat) -> Void
+
+    final class Handle: NSView {
+        var resize: ((CGFloat) -> Void)?
+        private var drag: ((CGFloat) -> Void)?
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            let origin = event.locationInWindow.x
+            drag = { [resize] x in resize?(x - origin) }
+        }
+
+        override func mouseDragged(with event: NSEvent) { drag?(event.locationInWindow.x) }
+        override func mouseUp(with event: NSEvent) { drag = nil }
+    }
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) { view.resize = resize }
+}
+
 struct ConversationView: View {
     let store: ChatStore
     @Environment(\.openWindow) private var openWindow
@@ -227,6 +311,7 @@ struct ConversationView: View {
     @State private var switching = false
     @State private var showAllDirect = false
     @State private var showQuiet = false
+    @State private var sidebarCache = SidebarRowsCache()
 
     init(store: ChatStore, threadID: String? = nil, fileID: String? = nil, requestedRoute: Binding<PendingRoute?> = .constant(nil)) {
         self.store = store
@@ -255,21 +340,7 @@ struct ConversationView: View {
                     }
                     .buttonStyle(.borderless).padding(10).background(.orange.opacity(0.10))
                 }
-                HSplitView {
-                    destination
-                        .frame(minWidth: 310, maxWidth: .infinity, maxHeight: .infinity)
-                    if let beside {
-                        VStack(spacing: 0) {
-                            HStack {
-                                Label("Beside", systemImage: "rectangle.split.2x1")
-                                Spacer()
-                                Button("Close pane", systemImage: "xmark") { self.beside = nil }.labelStyle(.iconOnly)
-                            }.foregroundStyle(.secondary).padding(10)
-                            Divider()
-                            WorkspaceSecondaryView(store: store, route: beside, embedded: true).id(beside)
-                        }.frame(minWidth: 300, idealWidth: 410, maxWidth: .infinity)
-                    }
-                }
+                WorkspacePanes(store: store, beside: $beside, mainWindow: true) { destination }
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -328,8 +399,8 @@ struct ConversationView: View {
     private var sidebar: some View {
         let teams = store.workspaceTeams
         let currentTeam = teams.first { $0.id == teamID }
-        let rows = SidebarRows(channels: store.channels, favorites: store.visibleFavorites,
-                               team: currentTeam?.id, preferences: layout)
+        let rows = sidebarCache.rows(channels: store.channels, favorites: store.visibleFavorites,
+                                     team: currentTeam?.id, preferences: layout)
         let groups = layout.groups.filter { !rows[$0].isEmpty }
         return List(selection: Binding<WorkspaceDestination?>(
             get: { selectedSidebarDestination },

@@ -377,6 +377,29 @@ final class InboxStoreTests: XCTestCase {
         XCTAssertEqual(store.totalUnread, 2)
     }
 
+    func testSidebarCacheFollowsDirectoryFavoritesTeamAndOrdering() throws {
+        let cache = SidebarRowsCache()
+        var channels = try [channel("a"), channel("b"), channel("dm", type: "D")]
+        var favorites = FavoriteDirectory()
+        var preferences = SidebarPreferences()
+        func rows(_ team: String? = nil) -> SidebarRows {
+            cache.rows(channels: channels, favorites: favorites, team: team, preferences: preferences)
+        }
+
+        XCTAssertEqual(rows().channels.map(\.id), ["a", "b"])
+        XCTAssertEqual(rows().direct.map(\.id), ["dm"])
+        channels[0].displayName = "z"
+        XCTAssertEqual(rows().channels.map(\.id), ["b", "a"])
+        preferences.sorting[.channels] = .manual
+        preferences.positions[.channels] = ["a", "b"]
+        XCTAssertEqual(rows().channels.map(\.id), ["a", "b"])
+        favorites.byTeam["team"] = ["a", "dm"]
+        XCTAssertEqual(rows().channels.map(\.id), ["b"])
+        XCTAssertEqual(rows().favorites.map(\.id), ["dm", "a"])
+        XCTAssertTrue(rows("other").channels.isEmpty)
+        XCTAssertEqual(rows("other").direct.map(\.id), ["dm"])
+    }
+
     func testSidebarUnionAndManualOrderingKeepHiddenRowsInPlace() throws {
         let dm = try channel("dm", type: "D")
         let group = try channel("group", type: "G")

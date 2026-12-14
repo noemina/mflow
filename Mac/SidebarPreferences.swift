@@ -64,3 +64,24 @@ struct SidebarRows {
         }
     }
 }
+
+/// Reuse the sorted directory across selections. The sidebar still filters visible rows on each visit.
+final class SidebarRowsCache {
+    private struct Key: Equatable {
+        let channels: [MMChannel]
+        let favorites: FavoriteDirectory
+        let team: String?
+        let preferences: SidebarPreferences
+        let locale: Locale
+    }
+    private var cached: (key: Key, rows: SidebarRows)?
+
+    func rows(channels: [MMChannel], favorites: FavoriteDirectory, team: String?, preferences: SidebarPreferences) -> SidebarRows {
+        // localizedStandardCompare uses the current locale for channel names.
+        let key = Key(channels: channels, favorites: favorites, team: team, preferences: preferences, locale: .current)
+        if let cached, cached.key == key { return cached.rows }
+        let rows = SidebarRows(channels: channels, favorites: favorites, team: team, preferences: preferences)
+        cached = (key, rows)
+        return rows
+    }
+}

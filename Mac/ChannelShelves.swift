@@ -442,20 +442,8 @@ struct WorkspaceSecondaryView: View {
     }
 
     private var panes: some View {
-        HSplitView {
-            destination
-                .messageReferenceNavigation(store: store, open: navigate)
-                .frame(minWidth: 270, maxWidth: .infinity, maxHeight: .infinity)
-            if let beside {
-                VStack(spacing: 0) {
-                    HStack {
-                        Text("Beside"); Spacer()
-                        Button("Close pane", systemImage: "xmark") { self.beside = nil }.labelStyle(.iconOnly)
-                    }.padding(8)
-                    Divider()
-                    WorkspaceSecondaryView(store: store, route: beside, embedded: true).id(beside)
-                }.frame(minWidth: 270, idealWidth: 380)
-            }
+        WorkspacePanes(store: store, beside: $beside) {
+            destination.messageReferenceNavigation(store: store, open: navigate)
         }
         .modifier(ConversationToolbar(store: store, route: currentRoute, thread: $inspectedThread,
                                       embedded: embedded, offersNewWindow: embedded, showFiles: { id in navigate(.files); scopedFiles = id },

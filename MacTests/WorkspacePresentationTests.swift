@@ -1429,6 +1429,72 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertTrue(draft.hasSuffix("Second line"))
     }
 
+    func testBesidePaneKeepsPrimaryEditorAndFitsWindow() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        let store = ChatStore()
+        store.apply(try PresentationFixture.snapshot(), client: client)
+        store.select("direct")
+        store.setDraftText("Keep this draft", in: "direct")
+        let channel = try XCTUnwrap(store.channel(withID: "direct"))
+        @Bindable var side = WindowRouteFixture(nil)
+        let root = WorkspacePanes(store: store, beside: $side.route, mainWindow: true) {
+            ChannelScreen(store: store, channel: channel, independent: false)
+        }
+        let controller = NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 1100, height: 600))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func editor(_ label: String, in view: NSView) -> NSTextView? {
+            if let field = view as? NSTextView, field.isEditable, field.accessibilityLabel() == label { return field }
+            return view.subviews.lazy.compactMap { editor(label, in: $0) }.first
+        }
+        func waitFor(line: UInt = #line, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(condition(), "The pane layout did not settle", line: line)
+        }
+        func primary() -> NSTextView? { editor("Message Lina Rossi", in: controller.view) }
+        func secondary() -> NSTextView? { editor("Message Alex Chen", in: controller.view) }
+        try await waitFor { primary() != nil }
+        let original = try XCTUnwrap(primary())
+        let full = original.frame.width
+        side.route = .channel("dm")
+        try await waitFor { secondary() != nil && original.frame.width < full - 350 }
+        XCTAssertTrue(original === primary())
+        let initial = try XCTUnwrap(secondary()).frame.width
+        // Drag the divider left, then verify the preference survives a temporary width constraint.
+        let x = controller.view.bounds.width - (full - original.frame.width) + 0.5
+        let origin = controller.view.convert(NSPoint(x: x, y: 200), to: nil)
+        let parent = try XCTUnwrap(controller.view.superview)
+        let handle = try XCTUnwrap(controller.view.hitTest(parent.convert(origin, from: nil)))
+        func dragEvent(_ type: NSEvent.EventType, _ dx: CGFloat) throws -> NSEvent {
+            let point = NSPoint(x: origin.x + dx, y: origin.y)
+            return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        handle.mouseDown(with: try dragEvent(.leftMouseDown, 0))
+        handle.mouseDragged(with: try dragEvent(.leftMouseDragged, -60))
+        handle.mouseUp(with: try dragEvent(.leftMouseUp, -60))
+        try await waitFor { secondary().map { $0.frame.width > initial + 50 } == true }
+        let wide = try XCTUnwrap(secondary()).frame.width
+        window.setContentSize(NSSize(width: 650, height: 600))
+        try await waitFor { secondary().map { $0.frame.width < wide - 40 } == true }
+        let beside = try XCTUnwrap(secondary())
+        XCTAssertGreaterThan(original.frame.width, 100)
+        XCTAssertLessThanOrEqual(beside.convert(beside.bounds, to: controller.view).maxX, controller.view.bounds.maxX)
+        window.setContentSize(NSSize(width: 1100, height: 600))
+        try await waitFor { secondary().map { abs($0.frame.width - wide) < 2 } == true }
+        side.route = nil
+        try await waitFor { secondary() == nil && abs(original.frame.width - full) < 2 }
+        XCTAssertTrue(original === primary())
+        XCTAssertEqual(original.string, "Keep this draft")
+    }
+
     func testSwitchingChatsMeasuresDraftBeforeDisplayingComposer() async throws {
         let store = ChatStore()
         let config = URLSessionConfiguration.ephemeral
@@ -1569,7 +1635,7 @@ final class WorkspacePresentationTests: XCTestCase {
 @MainActor @Observable
 private final class WindowRouteFixture {
     var route: JumpRoute?
-    init(_ route: JumpRoute) { self.route = route }
+    init(_ route: JumpRoute?) { self.route = route }
 }
 
 private struct PrimaryWindowRouteHost: View {
@@ -1587,7 +1653,7 @@ private struct WindowRouteHost: View {
     }
 }
 
-private enum PresentationFixture {
+enum PresentationFixture {
     static func decode<T: Decodable>(_ value: Any) throws -> T {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970

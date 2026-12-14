@@ -2,7 +2,17 @@ import AppKit
 import MFlowCore
 import SwiftUI
 
+#if MFLOW_TRANSCRIPT_BENCHMARK
+typealias TranscriptReplacement = @MainActor (MMChannel, [MMPost]) -> AnyView
+extension EnvironmentValues {
+    @Entry var transcriptReplacement: TranscriptReplacement? = nil
+}
+#endif
+
 struct ChannelScreen: View {
+    #if MFLOW_TRANSCRIPT_BENCHMARK
+    @Environment(\.transcriptReplacement) private var transcriptReplacement
+    #endif
     let store: ChatStore
     let channel: MMChannel
     let independent: Bool
@@ -270,6 +280,13 @@ struct ChannelScreen: View {
         }
     }
 
+    #if MFLOW_TRANSCRIPT_BENCHMARK
+    @ViewBuilder private func benchmarkTimeline(activity: UnreadActivityRows?, threads: [ChannelThreadActivity]) -> some View {
+        if let transcriptReplacement { transcriptReplacement(channel, posts) }
+        else { timeline(unreadRows: activity, openingThreads: threads) }
+    }
+    #endif
+
     @ViewBuilder private func timeline(unreadRows: UnreadActivityRows?, openingThreads: [ChannelThreadActivity]) -> some View {
         // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
         let allPosts = posts
@@ -348,7 +365,10 @@ struct ChannelScreen: View {
                         }
                         ForEach(queued) { entry in QueuedTranscriptRow(entry: entry, store: store).padding(10) }
                         Color.clear.frame(height: 8).id("timeline-bottom")
-                            .onScrollVisibilityChange { bottomVisible = $0 }
+                            .onScrollVisibilityChange { visible in
+                                bottomVisible = visible
+                                if visible { opening.record("bottom visible") }
+                            }
                         if viewingHistory && !reachedHistoryEnd {
                             Button("Load newer messages") {
                                 openingMarkerID = nil
@@ -507,7 +527,12 @@ struct ChannelScreen: View {
                                     open: openUnread, dismiss: { dismissedNotice = request.id })
                     .id(request.id)
             }
-            timeline(unreadRows: activity, openingThreads: openingThreads).safeAreaInset(edge: .bottom, spacing: 0) {
+            #if MFLOW_TRANSCRIPT_BENCHMARK
+            let transcript = benchmarkTimeline(activity: activity, threads: openingThreads)
+            #else
+            let transcript = timeline(unreadRows: activity, openingThreads: openingThreads)
+            #endif
+            transcript.safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: 3) {
                     let typing = store.typingPeople(in: channel.id)
                     if !typing.isEmpty {

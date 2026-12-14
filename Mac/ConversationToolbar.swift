@@ -120,7 +120,10 @@ struct ConversationToolbar: ViewModifier {
                 }
             }
         }
-        .onChange(of: channel?.id) { _, _ in panels = ConversationPanels(); activity = nil }
+        .onChange(of: channel?.id) { _, _ in
+            if panels.pinnedChannel != nil || panels.searchedChannel != nil { panels = ConversationPanels() }
+            if activity != nil { activity = nil }
+        }
     }
 
     private func favorite(_ channel: MMChannel) -> some View {
@@ -129,12 +132,12 @@ struct ConversationToolbar: ViewModifier {
     }
 
     private func inbox(_ channel: MMChannel) -> some View {
-        InboxRulePicker(store: store.inbox, channel: channel, compact: true).id(channel.id)
+        InboxRulePicker(store: store.inbox, channel: channel, compact: true)
             .labelStyle(.iconOnly).modifier(ConversationControlHover())
     }
 
     private func alerts(_ channel: MMChannel) -> some View {
-        DesktopAlertPicker(store: store, channel: channel).id(channel.id)
+        DesktopAlertPicker(store: store, channel: channel)
             .labelStyle(.iconOnly).modifier(ConversationControlHover())
     }
 
