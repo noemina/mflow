@@ -132,6 +132,7 @@ struct ChannelScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isEnabled) private var enabled
     @State private var bottomVisible = false
+    @State private var visibleReplyIDs: Set<String> = []
     @State private var loadedIndependentTimeline = false
     @State private var firstUnreadBoundary: Date?
     @State private var readVisit = InboxReadVisit()
@@ -460,11 +461,14 @@ struct ChannelScreen: View {
         } else {
             let items = transcriptItems(rows, posts: timelinePosts, context: allPosts, threads: threads,
                                         firstUnread: firstUnreadID, queued: queued)
+            let replies = inlineReadCandidates(openingThreads + unreadThreads, posts: allPosts)
             transcript(NativeTranscript(store: store, channel: channel, posts: allPosts, items: items,
-                                        request: scrollPosition, active: active, openThread: openThread,
+                                        request: scrollPosition, active: active, trackedPostIDs: Set(replies.map(\.id)),
+                                        openThread: openThread,
                                         interacted: { positioned = true }) { viewport in
                 opening.record("first transcript layout")
                 bottomVisible = viewport.atBottom
+                visibleReplyIDs = viewport.visibleTrackedIDs
                 nearBottom = viewport.nearBottom
                 if viewport.atBottom { opening.record("bottom visible") }
                 if viewport.nearBottom { showNew = false }
@@ -473,6 +477,19 @@ struct ChannelScreen: View {
                     scrollPosition.scrollTo(id: first.id, anchor: .top)
                 }
             })
+                .background {
+                    // Each reply owns its delay so scrolling another thread into view
+                    // doesn't restart timers for replies that stayed on screen.
+                    ForEach(replies.filter { visibleReplyIDs.contains($0.id) }) { reply in
+                        Color.clear.task(id: readVisit) {
+                            let visit = readVisit
+                            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+                            guard visibleReplyIDs.contains(reply.id), visit == readVisit, expandThreads,
+                                  readingInForeground, hasLatestPosts, !store.isOffline else { return }
+                            await store.inbox.viewedThread(reply.rootID, in: channel, through: reply.createdAt, visit: visit)
+                        }
+                    }
+                }
                 .onChange(of: expandThreads) {
                     if positioned, nearBottom, !viewingHistory {
                         scrollPosition.bottom()
@@ -574,6 +591,22 @@ struct ChannelScreen: View {
             })
         }
         return items
+    }
+
+    private func inlineReadCandidates(_ activity: [ChannelThreadActivity], posts: [MMPost]) -> [MMPost] {
+        guard expandThreads, positioned, readingInForeground, hasLatestPosts, !store.isOffline,
+              !activity.isEmpty else { return [] }
+        var pending = Dictionary(activity.map { ($0.id, $0.lastActivity) }, uniquingKeysWith: max)
+        var replies: [MMPost] = []
+        // A page may contain only older replies, or a reply whose root has paged out.
+        for post in posts.reversed() where !post.rootID.isEmpty {
+            guard let latest = pending.removeValue(forKey: post.rootID), post.createdAt >= latest,
+                  !store.inbox.holdsUnread("thread-" + post.rootID, for: readVisit),
+                  !store.inbox.holdsUnread(channel.id, for: readVisit) else { continue }
+            replies.append(post)
+            if pending.isEmpty { break }
+        }
+        return replies
     }
 
     private func openThread(_ rootID: String) {

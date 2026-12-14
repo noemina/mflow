@@ -668,10 +668,7 @@ struct ConversationView: View {
             .contextMenu {
                 FavoriteControl(store: store, channel: channel, team: team)
                 if !channel.isDM { InboxRulePicker(store: store.inbox, channel: channel) }
-                Toggle("Expand All Threads", isOn: Binding(
-                    get: { store.inbox.settings[expandThreads: channel.id] },
-                    set: { store.inbox.settings[expandThreads: channel.id] = $0 }
-                ))
+                ExpandThreadsToggle(inbox: store.inbox, channelID: channel.id)
                 Divider()
                 MarkMessageUnreadButton(store: store, channel: channel)
                 if store.inbox.unread(in: channel) > 0 {

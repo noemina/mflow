@@ -7,6 +7,72 @@ import XCTest
 
 @MainActor
 final class ChannelReadReceiptTests: XCTestCase {
+    func testInlineThreadRequiresContinuousForegroundVisibilityOfLatestReply() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        ReadReceiptTransport.states.withLock { $0[host] = .init(latest: 3, replies: true) }
+        defer { ReadReceiptTransport.states.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReadReceiptTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let user: MMUser = try PresentationFixture.decode(["id": "me", "username": "sam"])
+        let channel: MMChannel = try PresentationFixture.decode(["id": "science", "team_id": "lab", "name": "science",
+            "display_name": "Science", "type": "O", "last_post_at": 3000, "total_msg_count": 1])
+        let store = ChatStore()
+        store.apply(WorkspaceSnapshot(user: user, channels: [channel]), client: client)
+        await store.inbox.refresh(client: client, user: user, channels: [channel])
+        store.select(channel.id)
+        await store.reloadPosts()
+        var snapshot = store.inbox.snapshot
+        snapshot.threads["post1"] = try PresentationFixture.decode(["id": "post1", "post": ReadReceiptTransport.post(1),
+            "last_viewed_at": 1000, "last_reply_at": 3000, "unread_replies": 2])
+        snapshot.threadTeams["post1"] = "lab"
+        store.inbox.restore(snapshot)
+        let original = store.inbox.settings
+        defer { store.inbox.settings = original }
+        store.inbox.settings[expandThreads: channel.id] = false
+        let activity = ReceiptTestActivity()
+        let content = ReceiptTestWindow(store: store, channel: channel, activity: activity)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setContentSize(.init(width: 640, height: 540))
+        window.orderFront(nil)
+        func receipts() -> [String] { ReadReceiptTransport.states.withLock { $0[host]?.threadReceipts ?? [] } }
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertTrue(receipts().isEmpty, "A collapsed summary cannot read a thread")
+        store.inbox.settings[expandThreads: channel.id] = true
+        try await Task.sleep(for: .milliseconds(250))
+        activity.focus = .anotherWindow
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertTrue(receipts().isEmpty, "Losing focus must cancel the pending receipt")
+        activity.focus = .foreground
+        try await Task.sleep(for: .milliseconds(250))
+        store.inbox.settings[expandThreads: channel.id] = false
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertTrue(receipts().isEmpty, "Collapsing must cancel the pending receipt")
+        store.inbox.settings[expandThreads: channel.id] = true
+        try await Task.sleep(for: .milliseconds(250))
+        func transcript(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.documentView is NSTableView { return scroll }
+            return view.subviews.lazy.compactMap { transcript(in: $0) }.first
+        }
+        let scroll = try XCTUnwrap(transcript(in: XCTUnwrap(window.contentView)))
+        let table = try XCTUnwrap(scroll.documentView as? NSTableView)
+        XCTAssertGreaterThan(table.bounds.height, scroll.contentSize.height)
+        table.scrollRowToVisible(0)
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertTrue(receipts().isEmpty, "Seeing only an older reply must not clear the thread")
+        table.scrollRowToVisible(table.numberOfRows - 1)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(receipts().isEmpty, "Returning to the latest reply must start a fresh delay")
+        let deadline = ContinuousClock.now + .seconds(3)
+        while store.inbox.unreadThreadReplies(in: channel) > 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(receipts(), ["3000"])
+        XCTAssertEqual(store.inbox.unreadThreadReplies(in: channel), 0)
+    }
+
     func testWarmReturnRefreshesTheLatestPageAndOnlyReadsAfterReturning() async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"
         ReadReceiptTransport.states.withLock { $0[host] = .init(reviewRead: true) }
@@ -294,6 +360,8 @@ private struct ReloadingWorkspace: View {
 private final class ReadReceiptTransport: URLProtocol {
     struct State {
         var latest = 1
+        var replies = false
+        var threadReceipts: [String] = []
         var receipts: [Int] = []
         var reviewRead: Bool? = nil
         var channelReceipts: [String] = []
@@ -329,9 +397,20 @@ private final class ReadReceiptTransport: URLProtocol {
             json = ["order": ["review1"], "posts": ["review1": ["id": "review1", "user_id": "peer", "channel_id": "review",
                                                                   "create_at": 1000, "message": "Review this result"]]]
         case "/api/v4/channels/science/posts":
-            let latest = Self.states.withLock { $0[host]?.latest ?? 1 }
+            let state = Self.states.withLock { $0[host] }
+            let latest = state?.latest ?? 1
             let ids = (0...latest).map { "post\($0)" }
-            json = ["order": Array(ids.reversed()), "posts": Dictionary(uniqueKeysWithValues: zip(ids, (0...latest).map(Self.post)))]
+            json = ["order": Array(ids.reversed()), "posts": Dictionary(uniqueKeysWithValues: zip(ids, (0...latest).map { number in
+                var post = Self.post(number)
+                if state?.replies == true, number > 1 {
+                    post["root_id"] = "post1"
+                    if number == 2 { post["message"] = String(repeating: "Long reply\n", count: 50) }
+                }
+                return post
+            }))]
+        case let path where path.hasPrefix("/api/v4/users/me/teams/lab/threads/post1/read/"):
+            Self.states.withLock { $0[host]?.threadReceipts.append(url.lastPathComponent) }
+            json = ["status": "OK"]
         case "/api/v4/users/ids": json = [["id": "peer", "username": "martha"], ["id": "other", "username": "nina"]]
         case "/api/v4/users/me/channels/science/posts/unread":
             json = ["order": ["post3"], "posts": ["post3": Self.post(3)]]

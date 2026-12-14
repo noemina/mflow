@@ -746,7 +746,7 @@ final class WorkspacePresentationTests: XCTestCase {
             if let surface = view as? ConversationHoverSurface { return surface }
             return view.subviews.lazy.compactMap { hoverSurface(in: $0) }.first
         }
-        let chatActions = ["Inbox", "Pinned Messages", "Search", "Files", "Read Status", "Open in New Window"]
+        let chatActions = ["Inbox", "Thread Layout", "Pinned Messages", "Search", "Files", "Read Status", "Open in New Window"]
         for route: WorkspaceDestination in [.inbox, .channel("direct"), .channel("software"), .channel("dm"), .inbox, .channel("direct")] {
             store.navigate(route)
             let reload = Task { if case .channel = route { await store.reloadPosts() } }

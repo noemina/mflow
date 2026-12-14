@@ -53,6 +53,18 @@ final class ConversationHoverSurface: WindowPointerRegionView {
     }
 }
 
+struct ExpandThreadsToggle: View {
+    @Bindable var inbox: InboxStore
+    let channelID: String
+
+    var body: some View {
+        let expanded = inbox.settings[expandThreads: channelID]
+        Toggle("Expand All Threads", systemImage: expanded ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right",
+               isOn: $inbox.settings[expandThreads: channelID])
+            .help(expanded ? "Collapse all threads" : "Expand all threads")
+    }
+}
+
 /// Each window owns one toolbar across navigation and transcript loads. A conversation
 /// opened beside it keeps its controls in its own pane.
 struct ConversationToolbar: ViewModifier {
@@ -85,6 +97,7 @@ struct ConversationToolbar: ViewModifier {
                             favorite(channel)
                             if !channel.isDM { inbox(channel) }
                             alerts(channel)
+                            expandThreads(channel).labelsHidden()
                             search(channel)
                             pins(channel)
                             files(channel)
@@ -104,6 +117,7 @@ struct ConversationToolbar: ViewModifier {
                         // DMs are always included, so show their fixed setting in the same slot.
                         ToolbarItem(id: "conversation.inbox") { inbox(channel).disabled(channel.isDM) }
                         ToolbarItem(id: "conversation.notifications") { alerts(channel) }
+                        ToolbarItem(id: "conversation.expandThreads") { expandThreads(channel) }
                         ToolbarItem(id: "conversation.search") { search(channel) }
                         ToolbarItem(id: "conversation.pins") { pins(channel) }
                         ToolbarItem(id: "conversation.files") { files(channel) }
@@ -139,6 +153,16 @@ struct ConversationToolbar: ViewModifier {
     private func alerts(_ channel: MMChannel) -> some View {
         DesktopAlertPicker(store: store, channel: channel)
             .labelStyle(.iconOnly).modifier(ConversationControlHover())
+    }
+
+    private func expandThreads(_ channel: MMChannel) -> some View {
+        @Bindable var inbox = store.inbox
+        return Picker("Thread Layout", selection: $inbox.settings[expandThreads: channel.id]) {
+            Label("Collapsed Threads", systemImage: "bubble.left.and.bubble.right").tag(false)
+            Label("Expanded Threads", systemImage: "list.bullet").tag(true)
+        }
+        .pickerStyle(.segmented).labelStyle(.iconOnly)
+        .help("Show collapsed threads or expand replies inline")
     }
 
     private func search(_ channel: MMChannel) -> some View {

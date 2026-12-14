@@ -25,6 +25,7 @@ struct TranscriptViewportState: Equatable {
     let atTop: Bool
     let atBottom: Bool
     let nearBottom: Bool
+    var visibleTrackedIDs: Set<String> = []
 }
 
 /// Dividers have independent identities so adding one never replaces a message cell.
@@ -63,6 +64,7 @@ struct NativeTranscript: NSViewRepresentable {
     let items: [TranscriptItem]
     let request: TranscriptPosition
     var active = true
+    var trackedPostIDs: Set<String> = []
     var openThread: ((String) -> Void)?
     let interacted: () -> Void
     let viewport: (TranscriptViewportState) -> Void
@@ -238,7 +240,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
             finishUpdate(anchor: anchor)
         } else {
             updating = false
-            if next.active != previous.active { refreshViewport() }
+            if next.active != previous.active || next.trackedPostIDs != previous.trackedPostIDs { refreshViewport() }
         }
     }
 
@@ -441,7 +443,18 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         }
         let clip = scroll.contentView.bounds
         let distance = end - clip.maxY
-        let state = TranscriptViewportState(atTop: clip.minY <= 2, atBottom: distance <= 4, nearBottom: distance < 85)
+        var state = TranscriptViewportState(atTop: clip.minY <= 2, atBottom: distance <= 4, nearBottom: distance < 85)
+        if !model.trackedPostIDs.isEmpty, clip.height > 0 {
+            // AppKit keeps extra cells around the viewport. Count a reply only once
+            // its end and at least half a row (or half a screen for tall posts) are visible.
+            for row in Range(table.rows(in: clip)) ?? 0..<0 {
+                guard case let .message(id) = keys[row].id, model.trackedPostIDs.contains(id) else { continue }
+                let rect = table.rect(ofRow: row)
+                if rect.maxY <= clip.maxY + 1, rect.intersection(clip).height >= min(rect.height, clip.height) / 2 {
+                    state.visibleTrackedIDs.insert(id)
+                }
+            }
+        }
         guard lastViewport != state else { return }
         lastViewport = state
         DispatchQueue.main.async { [weak self] in
