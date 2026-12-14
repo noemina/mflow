@@ -8,6 +8,33 @@ import XCTest
 @testable import MFlow
 
 final class AttachmentTests: XCTestCase {
+    @MainActor
+    func testExternalFilesReleaseOnReplacementTerminationAndReset() throws {
+        let center = NotificationCenter()
+        let files = ExternalAttachmentFiles(center: center)
+        let app = NSRunningApplication.current
+        let url = try tempDirectory().appending(component: "file.pdf")
+        func keep() -> AttachmentOriginalLease {
+            let file = AttachmentOriginalLease(url: url) {}
+            files.keep(file, for: app)
+            return file
+        }
+
+        weak let first = keep()
+        XCTAssertNotNil(first)
+        weak let second = keep()
+        XCTAssertNil(first)
+        XCTAssertNotNil(second)
+        center.post(name: NSWorkspace.didTerminateApplicationNotification, object: nil,
+                    userInfo: [NSWorkspace.applicationUserInfoKey: app])
+        XCTAssertNil(second)
+
+        weak let third = keep()
+        XCTAssertNotNil(third)
+        files.removeAll()
+        XCTAssertNil(third)
+    }
+
     private func tempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

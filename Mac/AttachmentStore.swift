@@ -68,6 +68,37 @@ final class AttachmentWindowState {
 
 }
 
+/// Keep one lease per application and URL without observing individual apps via KVO.
+@MainActor
+final class ExternalAttachmentFiles {
+    private var files: [NSRunningApplication: [URL: AttachmentOriginalLease]] = [:]
+    private let center: NotificationCenter
+    private var terminationObserver: NSObjectProtocol?
+
+    init(center: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+        self.center = center
+        terminationObserver = center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
+                                                 object: nil, queue: .main) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated { self?.files[app] = nil }
+        }
+    }
+
+    isolated deinit {
+        if let terminationObserver { center.removeObserver(terminationObserver) }
+    }
+
+    func keep(_ file: AttachmentOriginalLease, for app: NSRunningApplication) {
+        // The viewer may have exited before NSWorkspace.open returned.
+        guard !app.isTerminated else { return }
+        files[app, default: [:]][file.url] = file
+    }
+
+    func removeAll() {
+        files.removeAll()
+    }
+}
+
 @MainActor @Observable
 final class AttachmentStore {
     private struct PreviewKey: Hashable {
@@ -119,7 +150,7 @@ final class AttachmentStore {
     @ObservationIgnored private var cache: AttachmentCache?
     @ObservationIgnored private var maintenance: Task<Void, Never>?
     @ObservationIgnored private let previewQueue = AttachmentPreviewQueue()
-    @ObservationIgnored private var externalFiles: [URL: (AttachmentOriginalLease, NSKeyValueObservation)] = [:]
+    private let externalFiles = ExternalAttachmentFiles()
     @ObservationIgnored private var metadataJobs: Set<String> = []
     @ObservationIgnored private var removedPosts: Set<String> = []
     @ObservationIgnored private var revokedFiles: Set<String> = []
@@ -158,7 +189,7 @@ final class AttachmentStore {
         for job in jobs.values { job.task.cancel() }
         for job in previews.values { job.task.cancel() }
         previews = [:]; indexing = []; unavailablePreviews = []; unavailableThumbnails = []; unrenderable = []
-        previewURLs = [:]; thumbnailURLs = [:]; externalFiles = [:]
+        previewURLs = [:]; thumbnailURLs = [:]; externalFiles.removeAll()
         if let old = cache { scheduleMaintenance { await old.invalidate() } }
         cache = nil
         jobs = [:]; downloading = []; metadataJobs = []
@@ -776,20 +807,9 @@ final class AttachmentStore {
                 let original = try await acquireOriginal(file)
                 let app = try await NSWorkspace.shared.open(original.url, configuration: NSWorkspace.OpenConfiguration())
                 // The external application can lazily read the file until it exits.
-                keepExternalFile(original, for: app)
+                externalFiles.keep(original, for: app)
             } catch { message = "Could not open \(file.name). \(error.localizedDescription)" }
         }
-    }
-
-    private func keepExternalFile(_ file: AttachmentOriginalLease, for app: NSRunningApplication) {
-        let observation = app.observe(\.isTerminated, options: [.initial, .new]) { [weak self, weak file] app, _ in
-            guard app.isTerminated else { return }
-            Task { @MainActor in
-                guard let file, self?.externalFiles[file.url]?.0 === file else { return }
-                self?.externalFiles[file.url] = nil
-            }
-        }
-        externalFiles[file.url] = (file, observation)
     }
 
     func notificationImage(for file: MMFile) async -> URL? {
