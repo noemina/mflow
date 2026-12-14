@@ -70,6 +70,67 @@ final class NativeTranscriptTests: XCTestCase {
         XCTAssertEqual(clip.bounds.maxY, table.rect(ofRow: posts.count - 1).maxY, accuracy: 1)
     }
 
+    func testScrollingRestoresTextControlsOnClickAndOnIdle() async throws {
+        let store = ChatStore()
+        let posts = try (0..<45).map { try post($0) }
+        let view = TranscriptTableView(frame: NSRect(x: 0, y: 0, width: 610, height: 310))
+        let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { view.detach(); window.close() }
+        var environment = EnvironmentValues()
+        let region = TranscriptHoverRegion()
+        environment.transcriptHoverRegion = region
+        environment.accessibilityEnabled = false
+        var opened: URL?
+        var openedDuringScroll = false
+        environment.openURL = OpenURLAction { url in
+            opened = url
+            openedDuringScroll = region.scrolling
+            return .handled
+        }
+        let snapshot = try model(posts, store: store, position: TranscriptPosition())
+        view.apply(snapshot, environment: environment)
+        view.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(view.subviews.compactMap { $0 as? NSScrollView }.first)
+        let table = try XCTUnwrap(scroll.documentView as? NSTableView)
+        region.didScroll()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let first = try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NativeMessageCell)
+        let next = try XCTUnwrap(table.view(atColumn: 0, row: 1, makeIfNecessary: true) as? NativeMessageCell)
+        if !NSWorkspace.shared.isVoiceOverEnabled {
+            XCTAssertTrue(first.controlsDeferred)
+            XCTAssertTrue(next.controlsDeferred)
+        }
+        let point = first.convert(NSPoint(x: 70, y: 13), to: nil)
+        region.didScroll()
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1))
+            NSApp.postEvent(event, atStart: false)
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while (opened == nil || region.scrolling), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(opened, MessageReference.author("alex").url)
+        XCTAssertTrue(openedDuringScroll)
+        XCTAssertFalse(next.controlsDeferred)
+        XCTAssertTrue(next.subviews.contains { ($0 as? NSTextField)?.isSelectable == true })
+
+        environment.accessibilityEnabled = true
+        view.apply(snapshot, environment: environment)
+        region.didScroll()
+        table.scrollRowToVisible(posts.count - 1)
+        let last = try XCTUnwrap(table.view(atColumn: 0, row: posts.count - 1, makeIfNecessary: true) as? NativeMessageCell)
+        XCTAssertFalse(last.controlsDeferred)
+    }
+
     func testSwitchingBetweenNativeAndRichRowsPreservesNeighborsAndActions() throws {
         let store = ChatStore()
         var posts = try [post(0), post(1), post(2, text: "Message to @alex")]

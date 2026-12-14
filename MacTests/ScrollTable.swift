@@ -4,14 +4,16 @@ import SwiftUI
 @testable import MFlow
 @testable import MFlowCore
 
-enum ScrollRenderer: String, CaseIterable {
+enum ScrollRenderer: String {
     case lazy, eager, hosted, native, production
+    case empty, liveDocument, tiles, liveTable
+    static let comparison: [Self] = [.lazy, .eager, .hosted, .native, .production]
 }
 
-/// Both table variants use the same viewport, posts, height cache and reuse policy.
+/// All table variants use the same viewport, posts, height cache and reuse policy.
 @MainActor
 final class ScrollTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-    private let native: Bool
+    private let renderer: ScrollRenderer
     private let store: ChatStore
     private let posts: [MMPost]
     private let grouped: [Bool]
@@ -25,8 +27,8 @@ final class ScrollTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private(set) var created = 0
     private(set) var shown = Set<String>()
 
-    init(native: Bool, store: ChatStore, posts: [MMPost]) {
-        self.native = native
+    init(renderer: ScrollRenderer, store: ChatStore, posts: [MMPost]) {
+        self.renderer = renderer
         self.store = store
         self.posts = posts
         grouped = posts.indices.map { $0 > 0 && posts[$0].groups(with: posts[$0 - 1]) }
@@ -103,7 +105,9 @@ final class ScrollTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if let height = heights[row] { return height }
         let height: CGFloat
-        if native {
+        if renderer == .empty {
+            height = NativeMessageCell.height(post: posts[row], grouped: grouped[row], store: store, width: width)
+        } else if renderer == .native {
             height = NativeScrollCell.height(for: posts[row], width: width, grouped: grouped[row])
         } else {
             let view = message(row)
@@ -120,7 +124,12 @@ final class ScrollTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let id = column.identifier
         let candidate = tableView.makeView(withIdentifier: id, owner: self)
         if candidate == nil { created += 1 } else { reused += 1 }
-        if native {
+        if renderer == .empty {
+            let cell = candidate ?? NSTableCellView(frame: .zero)
+            cell.identifier = id
+            return cell
+        }
+        if renderer == .native {
             let cell = candidate as? NativeScrollCell ?? NativeScrollCell(frame: .zero)
             cell.identifier = id
             cell.bind(posts[row], store: store, grouped: grouped[row])
@@ -153,6 +162,7 @@ final class ScrollTable: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     @objc private func boundsChanged(_ notification: Notification) { refreshVisibility() }
 
     func refreshVisibility() {
+        guard renderer != .empty else { return }
         table.enumerateAvailableRowViews { view, row in self.update(view, row: row) }
     }
 

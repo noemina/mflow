@@ -195,8 +195,8 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        let table = ScrollTable(native: true, store: store, posts: images)
-        let preview = NativePreview(images: table, mixed: ScrollTable(native: true, store: store, posts: mixed))
+        let table = ScrollTable(renderer: .native, store: store, posts: images)
+        let preview = NativePreview(images: table, mixed: ScrollTable(renderer: .native, store: store, posts: mixed))
         let window = NSWindow(contentViewController: NSHostingController(rootView: preview))
         window.title = "MFlow — Native AppKit Preview"
         window.isReleasedWhenClosed = false
@@ -213,12 +213,16 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
     }
     #endif
 
+    func testCachedDocuments() async throws { try await replay([.empty, .tiles, .liveDocument, .production], capture: false) }
+    func testCachedDocumentsDisplay() async throws { try await replay([.tiles, .liveDocument, .production], capture: true) }
+    func testCachedControls() async throws { try await replay([.liveTable, .production], capture: false) }
+    func testCachedControlsDisplay() async throws { try await replay([.production, .liveTable], capture: true) }
     func testCachedProductionDisplay() async throws { try await replay([.production], capture: true) }
     func testCachedProduction() async throws { try await replay([.production], capture: false) }
-    func testCachedRenderers() async throws { try await replay(ScrollRenderer.allCases, capture: false) }
-    func testCachedRenderersReverse() async throws { try await replay(ScrollRenderer.allCases.reversed(), capture: false) }
-    func testCachedDisplay() async throws { try await replay(ScrollRenderer.allCases, capture: true) }
-    func testCachedDisplayReverse() async throws { try await replay(ScrollRenderer.allCases.reversed(), capture: true) }
+    func testCachedRenderers() async throws { try await replay(ScrollRenderer.comparison, capture: false) }
+    func testCachedRenderersReverse() async throws { try await replay(ScrollRenderer.comparison.reversed(), capture: false) }
+    func testCachedDisplay() async throws { try await replay(ScrollRenderer.comparison, capture: true) }
+    func testCachedDisplayReverse() async throws { try await replay(ScrollRenderer.comparison.reversed(), capture: true) }
 
     private func replay(_ renderers: [ScrollRenderer], capture: Bool) async throws {
         for (label, posts) in try CachedScrollFixture.workloads() {
@@ -289,12 +293,19 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
         store.jump(channelID: "dm", postID: posts.last?.id)
         let initialMB = footprintMB()
         let start = CACurrentMediaTime()
-        let table = renderer == .native || renderer == .hosted
-            ? ScrollTable(native: renderer == .native, store: store, posts: posts) : nil
+        let table = renderer == .native || renderer == .hosted || renderer == .empty
+            ? ScrollTable(renderer: renderer, store: store, posts: posts) : nil
         var replacement: TranscriptReplacement?
         if let table { replacement = { _, _ in AnyView(ScrollTable.Pane(controller: table)) } }
+        let tiles = renderer == .tiles ? StaticScrollDocument(store: store, posts: posts) : nil
+        if let tiles { replacement = { _, _ in AnyView(StaticScrollDocument.Pane(controller: tiles)) } }
+        if renderer == .liveDocument {
+            let live = EagerScrollDocument(store: store, posts: posts)
+            replacement = { _, _ in AnyView(EagerScrollDocument.Pane(controller: live).transcriptHoverViewport(native: true)) }
+        }
         let host = NSHostingController(rootView: ConversationView(store: store)
             .environment(\.transcriptReplacement, replacement)
+            .environment(\.benchmarkLiveControls, renderer == .liveTable)
             .environment(\.eagerTranscript, renderer == .eager ? true : renderer == .lazy ? false : nil)
             .attachmentPreview(attachments).environment(store.emoji))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1050, height: 650),
@@ -319,6 +330,11 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(5))
             } while ContinuousClock.now < deadline
             XCTAssertLessThan(ContinuousClock.now, deadline, "The last message never became visible")
+        }
+        if let tiles {
+            try await tiles.prepare()
+            XCTAssertEqual(tiles.preparedImages, posts.flatMap(\.files).count)
+            print("Transcript scroll static rasterMiB=\(tiles.preparedBytes / 1_048_576) images=\(tiles.preparedImages)")
         }
         let openMS = Int((CACurrentMediaTime() - start) * 1000)
         try await Task.sleep(for: .milliseconds(600))
@@ -404,7 +420,13 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
                 XCTAssertGreaterThan(CMClockMakeHostTimeFromSystemUnits(last.time - first.time).seconds, ScrollDriver.duration * 0.9,
                                      "Incomplete capture during scroll")
             }
-            if replay != nil {
+            if renderer == .tiles {
+                XCTAssertEqual(new, 0)
+                // A mixed fixture can have no images in the scrolled portion.
+                if capture && files.count >= 8 { XCTAssertGreaterThan(images, 0, "Missing generated previews on static tiles") }
+            } else if renderer == .empty {
+                XCTAssertEqual(loaded(), 0)
+            } else if replay != nil {
                 if pass == "repeat" { XCTAssertEqual(new, 0) }
                 if pass == "first" { crossedPreview = new > 0 }
                 if capture && crossedPreview { XCTAssertGreaterThan(images, 0, "No image reached the test window") }

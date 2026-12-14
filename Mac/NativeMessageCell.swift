@@ -21,6 +21,7 @@ final class NativeMessageCell: NSTableCellView {
     }
 
     private let author = NSButton(title: "", target: nil, action: nil)
+    private var authorLabel = NSAttributedString(string: "")
     private let timestamp = NSTextField(labelWithString: "")
     private let authorHover = MessageLinkTrackingView()
     private let avatarHover = MessageLinkTrackingView()
@@ -44,6 +45,9 @@ final class NativeMessageCell: NSTableCellView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        // Draw the label in the same place whether the accessible button is
+        // mounted or the row is moving. AppKit tints detached buttons differently.
+        author.isTransparent = true
         author.isBordered = false
         author.alignment = .left
         author.font = .systemFont(ofSize: Self.font.pointSize, weight: .semibold)
@@ -55,11 +59,39 @@ final class NativeMessageCell: NSTableCellView {
         timestamp.textColor = .secondaryLabelColor
         authorHover.mode = .author
         avatarHover.mode = .avatar
+        installControls()
+    }
+
+    // Newly exposed rows can draw their existing NSCells directly during
+    // momentum. Keep the same content, metrics and avatar as the live controls.
+    var controlsDeferred: Bool { message.superview == nil }
+
+    func deferControls() {
+        guard !controlsDeferred else { return }
+        author.removeFromSuperview()
+        timestamp.removeFromSuperview()
+        authorHover.removeFromSuperview()
+        avatarHover.removeFromSuperview()
+        message.removeFromSuperview()
+    }
+
+    func installControls() {
+        guard controlsDeferred else { return }
         addSubview(author)
         addSubview(timestamp)
         addSubview(authorHover)
         addSubview(avatarHover)
         addSubview(message)
+        needsDisplay = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // A click can stop momentum before the idle notification arrives.
+        if controlsDeferred, frame.contains(point), let event = NSApp.currentEvent, event.window === window,
+           event.type == .leftMouseDown || event.type == .rightMouseDown {
+            installControls()
+        }
+        return super.hitTest(point)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -197,7 +229,10 @@ final class NativeMessageCell: NSTableCellView {
         attachments = store.attachments
         if let file {
             let image = preview ?? TranscriptImageView(frame: .zero)
-            if preview == nil { addSubview(image, positioned: .below, relativeTo: message); preview = image }
+            if preview == nil {
+                addSubview(image, positioned: .below, relativeTo: controlsDeferred ? nil : message)
+                preview = image
+            }
             image.isHidden = false
             image.bind(file: file, store: store.attachments, state: environment.attachmentWindow,
                        owner: environment.attachmentSpaceOwner, files: files, sizeChanged: sizeChanged)
@@ -239,6 +274,10 @@ final class NativeMessageCell: NSTableCellView {
         guard author.title != name || avatar !== image else { return }
         if author.title != name {
             author.title = name
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingTail
+            authorLabel = NSAttributedString(string: name, attributes: [
+                .font: author.font ?? Self.font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
             let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "," })
             let letters = words.prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
             initials = NSAttributedString(string: letters.isEmpty ? "?" : letters, attributes: [
@@ -274,7 +313,16 @@ final class NativeMessageCell: NSTableCellView {
             NSRect(x: bounds.maxX - 28, y: bounds.midY - 6, width: 20, height: 12).fill()
         }
         #endif
+        if controlsDeferred {
+            if !grouped, dirtyRect.intersects(timestamp.frame) {
+                timestamp.cell?.draw(withFrame: timestamp.frame, in: self)
+            }
+            if !message.isHidden, dirtyRect.intersects(message.frame) {
+                message.cell?.draw(withFrame: message.frame, in: self)
+            }
+        }
         guard !grouped else { return }
+        if dirtyRect.intersects(author.frame) { authorLabel.draw(in: author.frame) }
         let rect = avatarHover.frame
         guard rect.intersects(dirtyRect) else { return }
         if let avatar, let context = NSGraphicsContext.current?.cgContext {
@@ -352,6 +400,7 @@ final class NativeMessageCell: NSTableCellView {
         active = false
         clearHeader()
         author.title = ""
+        authorLabel = NSAttributedString(string: "")
         timestamp.stringValue = ""
         message.stringValue = ""
         grouped = true

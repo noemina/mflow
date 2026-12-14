@@ -9,6 +9,7 @@ final class TranscriptHoverRegion {
     @ObservationIgnored fileprivate weak var view: TranscriptViewportView?
     private(set) var scrolling = false
     @ObservationIgnored private var idleAt = ContinuousClock.now
+    @ObservationIgnored var didStopScrolling: (() -> Void)?
     @ObservationIgnored var pointerChanged: ((NSPoint?) -> Void)?
 
     // Wheel scrolling and direct clip-view updates don't always change the SwiftUI
@@ -24,6 +25,7 @@ final class TranscriptHoverRegion {
                 catch { break }
             }
             self?.scrolling = false
+            self?.didStopScrolling?()
             self?.refreshPointer()
         }
     }

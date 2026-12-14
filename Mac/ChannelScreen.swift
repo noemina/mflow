@@ -7,6 +7,7 @@ typealias TranscriptReplacement = @MainActor (MMChannel, [MMPost]) -> AnyView
 extension EnvironmentValues {
     @Entry var transcriptReplacement: TranscriptReplacement? = nil
     @Entry var eagerTranscript: Bool? = nil
+    @Entry var benchmarkLiveControls = false
 }
 #endif
 

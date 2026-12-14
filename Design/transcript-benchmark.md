@@ -167,6 +167,49 @@ One separate display run completed with both windows visible. Two interrupted at
 
 The mixed sample still showed uneven delivery. These fixtures exercise generated previews, ordinary text, links and grouping. They do not predict the cost of a conversation full of equations, reactions, or other hosted content.
 
+### Scrolling with fewer live controls on 14 December 2026
+
+Use the same local fixtures and keep the benchmark window uncovered. Run each command separately.
+
+```sh
+just benchmark-scroll-controls
+just benchmark-scroll-controls display
+just benchmark-scroll-documents
+just benchmark-scroll-documents display
+```
+
+The first pair isolates the cost of attaching controls to reusable native rows. Both variants use the integrated table and draw the same author label. `liveTable` keeps the text fields, author button and hover views attached. In `production`, a row that enters during scrolling draws the text fields' existing cells directly. Rows already in view retain their controls, including any active text selection. Images stay live. A mouse-down restores the target row before hit testing, and 80 ms of scroll inactivity restores the remaining rows before refreshing hover. Accessibility and VoiceOver keep the controls attached throughout.
+
+Two runs on the same 60 Hz display used the 100-message fixtures above. Each row combines four three-second passes, two with new previews and two repeats. CPU and display measurements came from separate runs. The app-only run measured `liveTable` first and capture measured `production` first. The first comparison included diagnostic counters that were removed before the second. All passes moved 3,600 points with no measured offset corrections.
+
+| Sample | Controls | Main CPU in 12 s | Captured changes | Gaps over 25 ms | Longest gap |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mixed | Always attached | 2.96 s | 653 | 69 | 35.4 ms |
+| Mixed | Deferred | 2.18 s | 708 | 8 | 37.9 ms |
+| Image-heavy | Always attached | 1.79 s | 686 | 31 | 34.3 ms |
+| Image-heavy | Deferred | 1.50 s | 707 | 9 | 36.1 ms |
+
+Deferring controls saved 26% of main-thread CPU on the mixed sample and 16% on the image-heavy sample. Long gaps became less frequent, though the worst gap was slightly longer in both samples. These intervals measure changes in the captured window. They exclude restoring the controls after the scroll ends. Results at 120 Hz and with physical trackpad input remain unmeasured.
+
+### Pre-rendering the entire document
+
+The second pair compares the production table with two experimental documents. `liveDocument` keeps 100 native cells mounted, loading previews as they become visible. `tiles` renders every message and generated preview into static image tiles up to 768 points tall. Its opening time includes preparing all previews and rasterizing the entire document. The other renderers can open before the previews finish loading. The app-only pass also includes an empty table with the native row heights. Blank rows have no visible motion for the display probe to measure.
+
+A separate Release run used the same 60 Hz display. Each row covers the first scroll and the cached repeat, six seconds total. All the visible renderers used the same 800 × 590 point viewport. The two experimental documents omit the day separator above the measured range. The table below uses the app-only run for opening and CPU time and the display run for the last two columns.
+
+| Sample | Renderer | Open, ms | Main CPU in 6 s | Captured changes | Gaps over 25 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mixed | Empty table | 383 | 0.49 s | — | — |
+| Mixed | Static tiles | 512 | 0.27 s | 356 | 3 |
+| Mixed | 100 live cells | 350 | 2.84 s | 273 | 90 |
+| Mixed | Production table | 252 | 1.13 s | 354 | 4 |
+| Image-heavy | Empty table | 223 | 0.37 s | — | — |
+| Image-heavy | Static tiles | 865 | 0.27 s | 357 | 1 |
+| Image-heavy | 100 live cells | 369 | 2.84 s | 274 | 88 |
+| Image-heavy | Production table | 253 | 0.73 s | 355 | 3 |
+
+The tiles use 75 MiB for mixed messages and 198 MiB for image-heavy messages at 2×. These are raw pixel sizes, excluding decoded previews and compositor resources. They provide a reference for smooth motion at the cost of extra preparation time and losing interaction. Keeping every cell alive also avoids reuse, but costs more CPU than the table even on repeats. The app retains the reusable table without a document-sized image cache.
+
 ## Warm channel switching
 
 Run `just benchmark-transcript` on an unlocked Mac. The Release tests open a succession of synthetic workspace windows. Only builds with `MFLOW_TRANSCRIPT_BENCHMARK` include the alternative renderers, AppKit toolbar and frame probe. The fixture uses a local URL protocol and a nonpersistent WebKit document.

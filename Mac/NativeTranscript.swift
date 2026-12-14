@@ -164,6 +164,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
 
     func detach() {
         environment.transcriptHoverRegion?.pointerChanged = nil
+        environment.transcriptHoverRegion?.didStopScrolling = nil
         table.delegate = nil
         table.dataSource = nil
         model = nil
@@ -173,10 +174,15 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         let previous = model
         let anchor = currentAnchor()
         updating = true
+        if self.environment.transcriptHoverRegion !== environment.transcriptHoverRegion {
+            self.environment.transcriptHoverRegion?.pointerChanged = nil
+            self.environment.transcriptHoverRegion?.didStopScrolling = nil
+        }
         self.environment = environment
         let avatarStoreChanged = self.avatars !== avatars
         self.avatars = avatars
         environment.transcriptHoverRegion?.pointerChanged = { [weak self] in self?.hover(at: $0) }
+        environment.transcriptHoverRegion?.didStopScrolling = { [weak self] in self?.installControls() }
         model = next
         let saved = environment.postActions?.savedIDs ?? []
         let oldKeys = keys
@@ -300,8 +306,23 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         let cell = table.makeView(withIdentifier: id, owner: self) ??
             (native ? NativeMessageCell(frame: .zero) : HostedTranscriptCell(frame: .zero))
         cell.identifier = id
+        if let message = cell as? NativeMessageCell, canDeferControls { message.deferControls() }
         configure(cell, row: row, bindMessage: true)
         return cell
+    }
+
+    private var canDeferControls: Bool {
+        #if MFLOW_TRANSCRIPT_BENCHMARK
+        if environment.benchmarkLiveControls { return false }
+        #endif
+        return environment.transcriptHoverRegion?.scrolling == true &&
+            !environment.accessibilityEnabled && !NSWorkspace.shared.isVoiceOverEnabled
+    }
+
+    private func installControls() {
+        table.enumerateAvailableRowViews { view, _ in
+            (view.view(atColumn: 0) as? NativeMessageCell)?.installControls()
+        }
     }
 
     private func configure(_ cell: NSView, row: Int, bindMessage: Bool) {
@@ -309,6 +330,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         let id = item.id
         let measuredWidth = width
         if let native = cell as? NativeMessageCell, let post = item.post {
+            if native.controlsDeferred && !canDeferControls { native.installControls() }
             if bindMessage {
                 native.bind(post: post, grouped: item.grouped, store: model.store, avatars: avatars, environment: environment,
                             files: { [weak self] in

@@ -43,6 +43,58 @@ final class NativeMessageCellTests: XCTestCase {
         XCTAssertEqual(style?.paragraphSpacingBefore, 5)
     }
 
+    func testScrollingUsesTheSameGlyphPositionsAsLiveControls() throws {
+        let store = ChatStore()
+        let text = "Here's a **long** message with a link to [the report](https://example.org).\n\nThe next paragraph wraps as well."
+        let post = try post(text)
+        let width: CGFloat = 330
+        let height = NativeMessageCell.height(post: post, grouped: false, store: store, width: width)
+        let cell = NativeMessageCell(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let window = NSWindow(contentRect: cell.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = cell
+        window.orderFront(nil)
+        defer { window.close() }
+        cell.deferControls()
+        cell.bind(post: post, grouped: false, store: store, environment: EnvironmentValues(), files: { [] }, sizeChanged: {})
+        cell.updateVisibility(active: true)
+        func capture(_ rect: NSRect) throws -> NSBitmapImageRep {
+            cell.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            let image = try XCTUnwrap(cell.bitmapImageRepForCachingDisplay(in: rect))
+            cell.cacheDisplay(in: rect, to: image)
+            return image
+        }
+        let moving = try capture(cell.bounds)
+        XCTAssertTrue(cell.controlsDeferred)
+        cell.installControls()
+        XCTAssertFalse(cell.controlsDeferred)
+        let live = try capture(cell.bounds)
+        guard live.pixelsWide == moving.pixelsWide, live.pixelsHigh == moving.pixelsHigh,
+              !live.isPlanar, !moving.isPlanar, live.bitsPerPixel == 32, moving.bitsPerPixel == 32 else {
+            return XCTFail("Expected matching 32-bit display captures")
+        }
+
+        // A transparent button is still the hit target. Check the name actually
+        // contains ink, since an empty label in both images would also match.
+        let author = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first)
+        let name = try capture(author.frame)
+        let ink = (0..<name.pixelsHigh).contains { y in
+            (0..<name.pixelsWide).contains { x in (name.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 }
+        }
+        XCTAssertTrue(ink)
+        // Allow small antialiasing differences, but catch a shift of the glyphs.
+        let first = try XCTUnwrap(moving.bitmapData)
+        let second = try XCTUnwrap(live.bitmapData)
+        var changed = 0
+        for y in 0..<live.pixelsHigh {
+            for x in 0..<(live.pixelsWide * 4) {
+                if abs(Int(first[y * moving.bytesPerRow + x]) - Int(second[y * live.bytesPerRow + x])) > 32 { changed += 1 }
+            }
+        }
+        XCTAssertLessThan(changed, 300)
+    }
+
     func testHeightTracksWrappingGroupingAndImageAspectRatio() throws {
         let store = ChatStore()
         let paragraph = try post(String(repeating: "A line with several words. ", count: 12))

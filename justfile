@@ -55,6 +55,18 @@ benchmark-scroll-production pass="app": (_benchmark \
     + (if pass == "app" { "" } else if pass == "display" { "Display" } else { error("Choose app or display") })) \
     "MFLOW_CACHED_SCROLL_BENCHMARK")
 
+# Compare scrolling with text controls always mounted and with deferred controls.
+benchmark-scroll-controls pass="app": (_benchmark \
+    ("TranscriptScrollBenchmarkTests/testCachedControls" \
+    + (if pass == "app" { "" } else if pass == "display" { "Display" } else { error("Choose app or display") })) \
+    "MFLOW_CACHED_SCROLL_BENCHMARK")
+
+# Compare the production table with pre-rendered tiles and a document of live cells.
+benchmark-scroll-documents pass="app": (_benchmark \
+    ("TranscriptScrollBenchmarkTests/testCachedDocuments" \
+    + (if pass == "app" { "" } else if pass == "display" { "Display" } else { error("Choose app or display") })) \
+    "MFLOW_CACHED_SCROLL_BENCHMARK")
+
 # Opt in to deriving anonymous message shapes from MFlow's local SQLite cache.
 benchmark-scroll-cached pass="app" order="forward": (_benchmark \
     ("TranscriptScrollBenchmarkTests/testCached" \
