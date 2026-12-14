@@ -33,15 +33,22 @@ final class EmojiArtwork: Sendable {
 private actor EmojiDecoder {
     static let shared = EmojiDecoder()
 
-    func decode(_ data: Data) throws -> EmojiArtwork {
+    func decode(_ data: Data, inlineGIF: Bool = false) throws -> EmojiArtwork {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else {
             throw CocoaError(.fileReadCorruptFile)
         }
         let count = CGImageSourceGetCount(source)
+        if inlineGIF {
+            guard CGImageSourceGetType(source) as String? == UTType.gif.identifier, count <= 1000,
+                  let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = info[kCGImagePropertyPixelWidth] as? Int, (1...4096).contains(width),
+                  let height = info[kCGImagePropertyPixelHeight] as? Int, (1...4096).contains(height)
+            else { throw CocoaError(.fileReadCorruptFile) }
+        }
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceCreateThumbnailWithTransform: true,
                        kCGImageSourceShouldCacheImmediately: true,
-                       kCGImageSourceThumbnailMaxPixelSize: 64] as CFDictionary
+                       kCGImageSourceThumbnailMaxPixelSize: inlineGIF ? 320 : 64] as CFDictionary
         let format: (properties: CFString, delay: CFString, clamped: CFString, loop: CFString)?
         let type = CGImageSourceGetType(source) as String?
         switch type {
@@ -55,7 +62,7 @@ private actor EmojiDecoder {
         }
         let frameCount = format == nil ? 1 : count
         // Preserve the full duration of long animations while bounding decoded pixel memory.
-        let maxFrames = 180
+        let maxFrames = inlineGIF ? 60 : 180
         let stride = (frameCount + maxFrames - 1) / maxFrames
         var frames: [CGImage] = []
         var starts: [Double] = []
@@ -383,5 +390,85 @@ struct EmojiChooser: View {
             }.frame(height: min(186, CGFloat(max(1, (matches.count + 5) / 6)) * 35))
         }.padding(12).frame(width: 248)
             .onAppear { emoji?.loadCatalog() }
+    }
+}
+
+/// Only fetch direct GIF media from known providers. Never use the authenticated
+/// Mattermost session, follow redirects, or send cookies to the media host.
+actor InlineGIFLoader {
+    static let shared = InlineGIFLoader()
+    private static let limit = 8 * 1024 * 1024
+    private let cache = NSCache<NSURL, EmojiArtwork>()
+    private let session: URLSession
+    private let decoder = EmojiDecoder()
+
+    init(configuration: URLSessionConfiguration = .ephemeral) {
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForResource = 20
+        configuration.httpMaximumConnectionsPerHost = 3
+        session = URLSession(configuration: configuration, delegate: MediaDelegate(), delegateQueue: nil)
+        cache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    nonisolated static func accepts(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443, url.pathExtension.lowercased() == "gif",
+              let host = url.host?.lowercased() else { return false }
+        return ["media.tenor.com", "c.tenor.com", "i.giphy.com", "media.giphy.com",
+                "media0.giphy.com", "media1.giphy.com", "media2.giphy.com",
+                "media3.giphy.com", "media4.giphy.com"].contains(host)
+    }
+
+    private final class MediaDelegate: NSObject, URLSessionDownloadDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+            if max(totalBytesWritten, totalBytesExpectedToWrite) > limit { downloadTask.cancel() }
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    }
+
+    func load(_ url: URL) async throws -> EmojiArtwork {
+        guard Self.accepts(url) else { throw URLError(.unsupportedURL) }
+        if let cached = cache.object(forKey: url as NSURL) { return cached }
+        let (file, response) = try await session.download(from: url)
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.limit
+        else { throw URLError(.badServerResponse) }
+        let result = try await decoder.decode(Data(contentsOf: file), inlineGIF: true)
+        cache.setObject(result, forKey: url as NSURL, cost: result.byteCount)
+        return result
+    }
+}
+
+struct InlineGIF: View {
+    let url: URL
+    @Environment(\.postActions) private var actions
+    @State private var artwork: EmojiArtwork?
+
+    var body: some View {
+        let active = actions?.active != false
+        Group {
+            if let artwork, active {
+                Link(destination: url) {
+                    EmojiImage(artwork: artwork)
+                        .frame(maxWidth: 320, maxHeight: 220)
+                        .clipShape(.rect(cornerRadius: 8))
+                }.buttonStyle(.plain).accessibilityLabel("Open GIF")
+            } else { Color.clear.frame(height: 0) }
+        }
+        .task(id: active) {
+            guard active, artwork == nil else { return }
+            let image = try? await InlineGIFLoader.shared.load(url)
+            if !Task.isCancelled { artwork = image }
+        }
     }
 }

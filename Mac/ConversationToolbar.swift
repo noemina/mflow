@@ -15,7 +15,6 @@ extension EnvironmentValues {
 struct ConversationHoverIconLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         Label(configuration).labelStyle(.iconOnly)
-            .frame(minWidth: 28, minHeight: 26)
             .modifier(ConversationControlHover())
     }
 }
@@ -25,6 +24,7 @@ struct ConversationControlHover: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .frame(minWidth: 28, minHeight: 26)
             .contentShape(Rectangle())
             .overlay { ConversationHoverOverlay(enabled: enabled).allowsHitTesting(false).accessibilityHidden(true) }
     }
@@ -92,22 +92,9 @@ struct ConversationToolbar: ViewModifier {
         Group {
             if embedded {
                 body.environment(\.embeddedConversation, true).safeAreaInset(edge: .top, spacing: 0) {
-                    if let channel {
-                        HStack(spacing: 12) {
-                            Spacer()
-                            favorite(channel)
-                            if !channel.isDM { inbox(channel) }
-                            alerts(channel)
-                            expandThreads(channel).labelsHidden()
-                            search(channel)
-                            pins(channel)
-                            files(channel)
-                            readStatus(channel)
-                            OpenConversationWindowButton(route: .channel(channel.id)).modifier(ConversationControlHover())
-                        }
-                        .buttonStyle(.borderless).labelStyle(.iconOnly).padding(.horizontal, 12).padding(.vertical, 6)
-                    } else if route == .inbox {
-                        markInboxRead.frame(maxWidth: .infinity, alignment: .trailing).padding(6)
+                    if channel != nil || route == .inbox {
+                        embeddedActions.frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.horizontal, 8).padding(.vertical, 5).background(.bar)
                     }
                 }
             } else {
@@ -133,12 +120,40 @@ struct ConversationToolbar: ViewModifier {
                         ToolbarItem(id: "inbox.read") { markInboxRead }
                     }
                 }
+                .transaction(value: channel?.id) { transaction in
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
+                }
+                .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
             }
         }
         .onChange(of: channel?.id) { _, _ in
             if panels.pinnedChannel != nil || panels.searchedChannel != nil { panels = ConversationPanels() }
             if activity != nil { activity = nil }
         }
+    }
+
+    private var embeddedActions: some View {
+        HStack(spacing: 3) {
+            if let channel {
+                favorite(channel)
+                inbox(channel).disabled(channel.isDM)
+                alerts(channel)
+                expandThreads(channel).labelsHidden()
+                search(channel)
+                pins(channel)
+                files(channel)
+                readStatus(channel)
+                if offersNewWindow {
+                    OpenConversationWindowButton(route: .channel(channel.id)).modifier(ConversationControlHover())
+                }
+            } else if route == .inbox {
+                markInboxRead
+            }
+        }
+        .buttonStyle(.borderless).menuStyle(.borderlessButton)
+        .labelStyle(.iconOnly)
+        .font(.system(size: 14)).fixedSize()
     }
 
     private func favorite(_ channel: MMChannel) -> some View {

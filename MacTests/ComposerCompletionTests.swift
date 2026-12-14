@@ -6,6 +6,56 @@ import XCTest
 
 @MainActor
 final class ComposerCompletionTests: XCTestCase {
+    func testMentionContextAndSearchQuality() throws {
+        typealias Fixture = PresentationFixture
+        let people: [MMUser] = try Fixture.decode([
+            Fixture.person("alex", "Alex"), Fixture.person("alexandra", "Zoë García"),
+            Fixture.person("alice", "Alice"), Fixture.person("me", "Me"),
+            Fixture.person("sam", "Sam"), Fixture.person("zara", "Zara")
+        ])
+        let users = Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0) })
+        let posts: [MMPost] = try Fixture.decode([
+            Fixture.post("root", "alexandra", "", 1),
+            Fixture.post("reply", "zara", "", 2, root: "root"),
+            Fixture.post("later", "sam", "", 3),
+            Fixture.post("other", "alex", "", 4, in: "elsewhere"),
+            Fixture.post("own", "me", "", 5)
+        ])
+        let thread = MentionRanking(me: "me", partner: nil, channelID: "tracking", rootID: "root",
+                                    posts: posts, recentDMs: ["alice"])
+        XCTAssertEqual(thread.suggestions(users, query: "").map(\.id), ["alexandra", "zara", "sam", "alice", "alex", "me"])
+        XCTAssertEqual(thread.suggestions(users, query: "al").first?.id, "alexandra")
+        XCTAssertEqual(thread.suggestions(users, query: "ALEX").first?.id, "alex")
+        XCTAssertEqual(thread.suggestions(users, query: "garc").first?.id, "alexandra")
+        let channel = MentionRanking(me: "me", partner: nil, channelID: "tracking", rootID: nil,
+                                     posts: posts, recentDMs: ["alice"])
+        XCTAssertEqual(channel.suggestions(users, query: "").first?.id, "sam")
+        let dm = MentionRanking(me: "me", partner: "alice", channelID: "tracking", rootID: nil,
+                                posts: posts, recentDMs: [])
+        XCTAssertEqual(dm.suggestions(users, query: "").first?.id, "alice")
+    }
+
+    func testMentionChannelSearchMergesFreshProfilesBeforeLimiting() throws {
+        typealias Fixture = PresentationFixture
+        let people: [MMUser] = try Fixture.decode((0..<10).map { Fixture.person("ann" + String($0), "Ann") })
+        let members: [MMUser] = try Fixture.decode([Fixture.person("ann9", "Updated"), Fixture.person("anna", "Anna")])
+        let ranking = MentionRanking(me: "me", partner: nil, channelID: "tracking", rootID: nil, posts: [], recentDMs: [])
+        let results = ranking.suggestions(Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0) }), query: "ann", members: members)
+        XCTAssertEqual(results.map(\.id), ["ann9", "anna", "ann0", "ann1", "ann2", "ann3", "ann4"])
+        XCTAssertEqual(results.first?.displayName, "Updated")
+    }
+
+    func testSmileyBoundariesAndLiterals() {
+        for (face, emoji) in [(":D", "😁"), (":-D", "😁"), (":)", "🙂"), (";)", "😉"), (":P", "😛"),
+                              (":(", "🙁"), (":'(", "😢"), (":O", "😮"), ("<3", "❤️")] {
+            XCTAssertEqual(ComposerToken.finishingSmiley(in: face), emoji)
+            XCTAssertEqual(ComposerToken.finishingSmiley(in: "👋 hello " + face), "👋 hello " + emoji)
+        }
+        for literal in ["https://host/:D", "x:D", "[:D", "`code :D", "~~~swift\n:D", "\\:D", ":Dancer:", ":party:"] {
+            XCTAssertEqual(ComposerToken.finishingSmiley(in: literal), literal)
+        }
+    }
+
     func testTokensFollowCaretAndRespectLiteralText() throws {
         let text = "👋 ask (@alison), then #gene and ~physics"
         let fragment = (text as NSString).range(of: "@al")
@@ -146,6 +196,14 @@ final class ComposerCompletionTests: XCTestCase {
             XCTAssertTrue(text.wrappedValue.hasSuffix("#general "), "\(field == nil ? "Channel" : "Inbox") editor: \(text.wrappedValue)")
             XCTAssertTrue(window.firstResponder === editor)
 
+            editor.insertText(":D", replacementRange: editor.selectedRange())
+            XCTAssertTrue(window.childWindows?.isEmpty ?? true)
+            key(" ", code: 49)
+            XCTAssertTrue(text.wrappedValue.hasSuffix("😁 "), text.wrappedValue)
+            editor.insertText(";)", replacementRange: editor.selectedRange())
+            editor.insertText("!", replacementRange: editor.selectedRange())
+            XCTAssertTrue(text.wrappedValue.hasSuffix("😉!"))
+            editor.insertText(" ", replacementRange: editor.selectedRange())
             editor.insertText(":party-par", replacementRange: editor.selectedRange())
             func emojiPanel() -> NSWindow? {
                 window.childWindows?.first { $0.isVisible && $0.accessibilityLabel() == "Suggested emoji" }

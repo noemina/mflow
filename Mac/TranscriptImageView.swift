@@ -36,7 +36,7 @@ final class TranscriptImageView: NSView, NSDraggingSource {
         preview.setAccessibilityElement(false)
         addSubview(preview)
         addSubview(source)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
                                        owner: self, userInfo: nil))
         toolTip = "Space to Quick Look · Double-click to open"
         setAccessibilityElement(true)
@@ -251,8 +251,16 @@ final class TranscriptImageView: NSView, NSDraggingSource {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
-    override func mouseEntered(with event: NSEvent) { setHovered(inViewport) }
+    override func mouseEntered(with event: NSEvent) { updateHover(event) }
+    override func mouseMoved(with event: NSEvent) { updateHover(event) }
     override func mouseExited(with event: NSEvent) { setHovered(false) }
+
+    private func updateHover(_ event: NSEvent) {
+        // The tracking area includes the part drawn beneath the composer.
+        guard inViewport, let scroll = enclosingScrollView else { setHovered(inViewport); return }
+        let point = scroll.contentView.convert(event.locationInWindow, from: nil)
+        setHovered(scroll.exposedTranscriptBounds.contains(point))
+    }
 
     private func setHovered(_ inside: Bool) {
         guard hovered != inside, let file else { return }

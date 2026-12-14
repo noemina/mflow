@@ -134,6 +134,7 @@ struct ChannelUnreadButton<Label: View>: View {
 struct UnreadActivityRows {
     let threads: [ChannelThreadActivity]
     let messages: [MMPost]
+    let unreadPostIDs: Set<String>
     fileprivate(set) var unlocatedCount: Int
     fileprivate let locatedPosts: [MMPost]
     var isEmpty: Bool { messages.isEmpty && threads.isEmpty }
@@ -167,16 +168,15 @@ struct UnreadActivityRows {
             post.rootID.isEmpty && post.userID != snapshot.userID && (cardIDs.contains(post.id) || mentionIDs.contains(post.id) ||
                 (reported > 0 && membership.map { post.createdAt > $0.lastViewedAt } == true))
         }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
-        let messageIDs = Set(messages.map(\.id))
-        let replyIDs = Set(threads.flatMap(\.unreadReplyIDs))
-        let locatedIDs = messageIDs.union(replyIDs).union(threads.map(\.id))
+        unreadPostIDs = Set(messages.map(\.id)).union(threads.flatMap(\.unreadReplyIDs))
+        let locatedIDs = unreadPostIDs.union(threads.map(\.id))
         locatedPosts = byID.values.filter { locatedIDs.contains($0.id) }
         let includeReplies = !collapsed || membership?.msgCountRoot == nil || channel.totalMsgCountRoot == nil
-        let counted = includeReplies ? messageIDs.union(replyIDs).filter { id in
+        let counted = includeReplies ? unreadPostIDs.filter { id in
             guard let post = byID[id], let membership else { return false }
             return post.createdAt > membership.lastViewedAt
         }.count : messages.count
-        let knownMentions = mentionIDs.intersection(messageIDs.union(replyIDs)).count
+        let knownMentions = mentionIDs.intersection(unreadPostIDs).count
         unlocatedCount = max(0, reported - counted, reportedMentions - knownMentions)
     }
 }

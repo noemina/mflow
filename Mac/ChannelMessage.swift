@@ -47,25 +47,67 @@ struct CompactPost: View {
     }
 }
 
+private struct MessageRowLayout: ViewModifier {
+    let grouped: Bool
+    let author: String
+    let userID: String
+
+    func body(content: Content) -> some View {
+        content
+            // Reserve the fixed avatar column without measuring the whole message
+            // at the minimum and maximum widths of a horizontal stack.
+            .frame(maxWidth: .infinity, minHeight: grouped ? 1 : 30, alignment: .topLeading)
+            .padding(.leading, 39)
+            .overlay(alignment: .topLeading) {
+                if !grouped { WorkspaceAvatar(name: author, id: userID, size: 30, user: userID) }
+            }
+            .padding(EdgeInsets(top: grouped ? 2 : 7, leading: 10, bottom: grouped ? 2 : 4, trailing: 10))
+            .frame(minHeight: 23)
+    }
+}
+
+extension TranscriptItem {
+    static func queued(_ entry: QueuedMessage, after prior: MMPost?, store: ChatStore) -> TranscriptItem {
+        let userID = store.user?.id ?? ""
+        let pending = MMPost(pendingID: entry.id, channelID: entry.channelID, userID: userID,
+                             message: entry.text, rootID: entry.rootID, createdAt: .now)
+        let grouped = pending.groups(with: prior) && store.isDelivering(entry.id)
+        return TranscriptItem(.queued(entry.id), grouped: grouped) {
+            QueuedTranscriptRow(entry: entry, store: store, grouped: grouped, showsAvatar: false)
+                .modifier(MessageRowLayout(grouped: grouped, author: store.user?.displayName ?? "You", userID: userID))
+        }
+    }
+}
+
 struct QueuedTranscriptRow: View {
     let entry: QueuedMessage
     let store: ChatStore
+    var grouped = false
+    var showsAvatar = true
 
     var body: some View {
         let name = store.user?.displayName ?? "You"
-        return HStack(alignment: .top, spacing: 10) {
-            WorkspaceAvatar(name: name, id: store.user?.id ?? "", size: 30, user: store.user?.id)
+        HStack(alignment: .top, spacing: 10) {
+            if showsAvatar { WorkspaceAvatar(name: name, id: store.user?.id ?? "", size: 30, user: store.user?.id) }
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(verbatim: name).fontWeight(.semibold).authorLink(store.user?.id ?? "")
-                    Text(store.isDelivering(entry.id) ? "Sending…" : entry.failure ?? "Waiting to send")
-                        .font(.caption).foregroundStyle(.secondary)
+                if !grouped {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: name).fontWeight(.semibold).authorLink(store.user?.id ?? "")
+                        Text(store.isDelivering(entry.id) ? "Sending…" : entry.failure ?? "Waiting to send")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if !entry.text.isEmpty { ChannelMarkdown(text: entry.text) }
                 ForEach(entry.files) { file in Label(file.name, systemImage: "paperclip").font(.callout) }
                 if !entry.remoteFileIDs.isEmpty {
                     Label("^[\(entry.remoteFileIDs.count) attachment](inflect: true)", systemImage: "paperclip").font(.callout)
                 }
+            }
+        }
+        .overlay(alignment: .leading) {
+            if grouped {
+                Image(systemName: "clock").font(.caption2).foregroundStyle(.secondary)
+                    .offset(x: -21).accessibilityLabel("Sending")
             }
         }
     }
@@ -137,7 +179,7 @@ struct TranscriptActions: ViewModifier {
         guard active, let me = store.user else { return }
         switch action {
         case let .react(name, add):
-            mutate { try await $0.react(name, add: add, postID: post.id, userID: me.id) }
+            mutate { _ in try await store.react(name, on: post, added: add) }
         case .save:
             mutate { client in
                 let saved = try await client.savedPostIDs(userID: me.id)
@@ -198,6 +240,7 @@ struct ChannelMessageRow: View {
             if !grouped {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(verbatim: author).fontWeight(.semibold).authorLink(post.userID)
+                    CustomStatusBadge(person: store.users[post.userID] ?? store.inbox.authors[post.userID])
                     Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
                     if post.isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Pinned") }
                     if saved { Image(systemName: "bookmark.fill").font(.caption).foregroundStyle(Color.accentColor).accessibilityLabel("Saved") }
@@ -218,17 +261,9 @@ struct ChannelMessageRow: View {
             }
             if let thread, let openThread { ThreadChip(summary: thread, store: store, open: openThread) }
         }
-        // Reserve the fixed avatar column without measuring the whole message
-        // at the minimum and maximum widths of a horizontal stack.
-        .frame(maxWidth: .infinity, minHeight: grouped ? 1 : 30, alignment: .topLeading)
-        .padding(.leading, 39)
-        .overlay(alignment: .topLeading) {
-            if !grouped { WorkspaceAvatar(name: author, id: post.userID, size: 30, user: post.userID) }
-        }
-        .padding(EdgeInsets(top: grouped ? 2 : 7, leading: 10, bottom: grouped ? 2 : 4, trailing: 10))
+        .modifier(MessageRowLayout(grouped: grouped, author: author, userID: post.userID))
         .background(threadOpen ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.primary.opacity(hovered ? 0.035 : 0)),
                     in: RoundedRectangle(cornerRadius: 12))
-        .frame(minHeight: 23)
         .overlay(alignment: .topTrailing) {
             // Keep the menu anchor mounted when the pointer leaves for a menu.
             if hasHovered || emojiPicker {
@@ -267,8 +302,8 @@ struct ChannelMessageRow: View {
                     }
                     else { Text(verbatim: ":\(name):") }
                     Text(reactions.count, format: .number)
-                }.font(.caption.weight(.medium)).padding(.horizontal, 7).padding(.vertical, 3)
-                    .contentShape(Capsule())
+                }.font(.caption.weight(.medium)).padding(.horizontal, 7)
+                    .modifier(ReactionPillSize())
                     .accessibilityLabel(":\(name):, \(reactions.count) reactions")
             }.buttonStyle(.plain)
                 .modifier(ReactionPillAppearance(selected: selected))
@@ -276,6 +311,44 @@ struct ChannelMessageRow: View {
                 .accessibilityHint(selected ? "Remove your reaction" : "Add your reaction")
                 .help(([":\(name):"] + names).joined(separator: "\n"))
         }
+        AddReactionPill(post: post, userID: store.user?.id, messageHovered: hovered)
+    }
+}
+
+private struct AddReactionPill: View {
+    let post: MMPost
+    let userID: String?
+    let messageHovered: Bool
+    @Environment(\.postActions) private var actions
+    @State private var presented = false
+
+    var body: some View {
+        let visible = messageHovered || presented
+        Button { presented = true } label: {
+            Image(systemName: "plus").font(.caption.weight(.semibold))
+                .opacity(0.7)
+                .frame(width: 26).modifier(ReactionPillSize())
+        }
+        .buttonStyle(.plain).modifier(ReactionPillAppearance(selected: false))
+        .accessibilityLabel("Add reaction").help("Add reaction")
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .disabled(!visible)
+        .accessibilityHidden(!visible)
+        .onChange(of: actions?.active) { if actions?.active == false { presented = false } }
+        .popover(isPresented: $presented) {
+            EmojiChooser { name in
+                presented = false
+                actions?.toggleReaction(name, post: post, userID: userID)
+            }
+        }
+    }
+}
+
+private extension PostActions {
+    @MainActor func toggleReaction(_ name: String, post: MMPost, userID: String?) {
+        let selected = post.reactions.contains { $0.emojiName == name && $0.userID == userID }
+        perform(.react(name, add: !selected), post)
     }
 }
 
@@ -297,16 +370,60 @@ struct MessageControls {
     }
 }
 
+private struct ActionPill: ViewModifier {
+    @State private var inside = false
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 5).padding(.vertical, 3)
+            .background(Color.primary.opacity(inside ? 0.13 : 0), in: Capsule())
+            .contentShape(Capsule())
+            .onHover { inside = $0 }
+    }
+}
+
+private struct ActionPillButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.modifier(ActionPill()).opacity(configuration.isPressed ? 0.55 : 1)
+    }
+}
+
 private struct MessageActionBar: View {
     let controls: MessageControls
     @Binding var hovered: Bool
     @Binding var emojiPicker: Bool
     @Environment(\.postActions) private var actions
 
+    private func quickReaction(_ name: String) -> some View {
+        let post = controls.post
+        let userID = controls.store.user?.id
+        let glyph = EmojiSearch.unicode(for: name)
+        // Mattermost accepts aliases such as +1 and thumbsup. Toggle the existing spelling.
+        let existing = post.reactions.filter { $0.emojiName == name || (glyph != nil && EmojiSearch.unicode(for: $0.emojiName) == glyph) }
+        let mine = existing.first { $0.userID == userID }
+        let choice = mine?.emojiName ?? existing.first?.emojiName ?? name
+        let label = mine == nil ? "React with :\(choice):" : "Remove :\(choice):"
+        return Button {
+            actions?.toggleReaction(choice, post: post, userID: userID)
+        } label: {
+            Group {
+                if let glyph { Text(verbatim: glyph).font(.system(size: 13)) }
+                else if let artwork = controls.store.emoji.artwork(named: name) {
+                    EmojiImage(artwork: artwork)
+                } else { Image(systemName: "face.dashed") }
+            }.frame(width: 16, height: 16)
+        }
+        .accessibilityLabel(label).help(label)
+        .accessibilityAddTraits(mine == nil ? [] : .isSelected)
+    }
+
     var body: some View {
         let post = controls.post
         let saved = actions?.savedIDs.contains(post.id) == true
-        HStack(spacing: 6) {
+        HStack(spacing: 1) {
+            ForEach(controls.store.reactions.quick, id: \.self) { name in
+                quickReaction(name)
+            }
             Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
             if let openThread = controls.openThread {
                 Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
@@ -314,8 +431,8 @@ private struct MessageActionBar: View {
             Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark") { actions?.perform(.save, post) }
                 .help(saved ? "Remove from Saved" : "Save message")
             Menu { controls.menu { emojiPicker = true } } label: { Label("Message actions", systemImage: "ellipsis") }
-                .menuStyle(.borderlessButton).fixedSize().help("More actions")
-        }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, controls.grouped ? 3 : 5)
+                .menuStyle(.borderlessButton).fixedSize().modifier(ActionPill()).help("More actions")
+        }.labelStyle(.iconOnly).buttonStyle(ActionPillButtonStyle()).padding(.horizontal, 4).padding(.vertical, controls.grouped ? 0 : 2)
             .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
             .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
             .padding(.trailing, 8)
@@ -328,8 +445,7 @@ private struct MessageActionBar: View {
             }
             .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
                 emojiPicker = false
-                let selected = post.reactions.contains { $0.emojiName == name && $0.userID == controls.store.user?.id }
-                actions?.perform(.react(name, add: !selected), post)
+                actions?.toggleReaction(name, post: post, userID: controls.store.user?.id)
             } }
     }
 }
@@ -362,6 +478,14 @@ private struct MessageActionMenu: View {
             Button("Edit Message", systemImage: "pencil") { perform(.edit) }.disabled(edit?.post != nil)
             Button("Delete Message…", systemImage: "trash", role: .destructive) { perform(.delete) }
         }
+    }
+}
+
+private struct ReactionPillSize: ViewModifier {
+    @ScaledMetric(relativeTo: .caption) private var height: CGFloat = 20
+
+    func body(content: Content) -> some View {
+        content.frame(height: height).contentShape(Capsule())
     }
 }
 
@@ -503,8 +627,21 @@ struct ChannelMarkdown: View {
             }
         }
     }
-    private func inline(_ text: String) -> some View {
-        MessageText(source: text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder private func inline(_ text: String) -> some View {
+        let message = MessageText(source: text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        if text.contains("/pl/") || text.localizedCaseInsensitiveContains(".gif") {
+            VStack(alignment: .leading, spacing: 4) {
+                message
+                if text.contains("/pl/") {
+                    ForEach(MessagePermalink.ids(in: text), id: \.self) { id in
+                        LinkedMessagePreview(id: id)
+                    }
+                }
+                if text.localizedCaseInsensitiveContains(".gif") {
+                    ForEach(MessageInline.gifURLs(in: text).prefix(3), id: \.self) { url in InlineGIF(url: url) }
+                }
+            }
+        } else { message }
     }
     enum Block: Equatable { case paragraph(String), heading(Int, String), quote(String), code(String), rule }
     static func blocks(_ text: String) -> [Block] {

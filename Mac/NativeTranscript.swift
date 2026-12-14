@@ -7,14 +7,22 @@ struct TranscriptPosition {
     private(set) var id: String?
     private(set) var anchor = UnitPoint.bottom
     private(set) var generation = 0
+    private(set) var submission: ChatStore.Submission?
+
+    mutating func reveal(_ submission: ChatStore.Submission) {
+        bottom()
+        self.submission = submission
+    }
 
     mutating func scrollTo(id: String, anchor: UnitPoint) {
+        submission = nil
         self.id = id
         self.anchor = anchor
         generation &+= 1
     }
 
     mutating func bottom() {
+        submission = nil
         id = nil
         anchor = .bottom
         generation &+= 1
@@ -26,6 +34,15 @@ struct TranscriptViewportState: Equatable {
     let atBottom: Bool
     let nearBottom: Bool
     var visibleTrackedIDs: Set<String> = []
+}
+
+extension NSScrollView {
+    // The clip view draws under the composer. Only the exposed portion is
+    // available for positioning, read receipts and pointer interaction.
+    var exposedTranscriptBounds: NSRect {
+        let clip = contentView
+        return clip.bounds.divided(atDistance: contentInsets.bottom, from: clip.isFlipped ? .maxYEdge : .minYEdge).remainder
+    }
 }
 
 /// Dividers have independent identities so adding one never replaces a message cell.
@@ -56,8 +73,7 @@ struct TranscriptItem: Identifiable {
     }
 }
 
-struct NativeTranscript: NSViewRepresentable {
-    @Environment(AvatarStore.self) private var avatars: AvatarStore?
+struct NativeTranscript: View {
     let store: ChatStore
     let channel: MMChannel
     let posts: [MMPost]
@@ -69,14 +85,33 @@ struct NativeTranscript: NSViewRepresentable {
     let interacted: () -> Void
     let viewport: (TranscriptViewportState) -> Void
 
-    func makeNSView(context: Context) -> TranscriptTableView { TranscriptTableView(frame: .zero) }
-
-    func updateNSView(_ view: TranscriptTableView, context: Context) {
-        view.apply(self, environment: context.environment, avatars: avatars)
+    var body: some View {
+        // Only the scrolling surface extends under the glass composer. The
+        // hover probe and jump buttons stay inside the readable area.
+        GeometryReader { geometry in
+            Surface(transcript: self, bottomInset: geometry.safeAreaInsets.bottom)
+                .ignoresSafeArea(.container, edges: .bottom)
+        }
     }
 
-    static func dismantleNSView(_ view: TranscriptTableView, coordinator: ()) {
-        view.detach()
+    #if MFLOW_TRANSCRIPT_BENCHMARK
+    var docked: some View { Surface(transcript: self, bottomInset: 0) }
+    #endif
+
+    private struct Surface: NSViewRepresentable {
+        @Environment(AvatarStore.self) private var avatars: AvatarStore?
+        let transcript: NativeTranscript
+        let bottomInset: CGFloat
+
+        func makeNSView(context: Context) -> TranscriptTableView { TranscriptTableView(frame: .zero) }
+
+        func updateNSView(_ view: TranscriptTableView, context: Context) {
+            view.apply(transcript, environment: context.environment, avatars: avatars, bottomInset: bottomInset)
+        }
+
+        static func dismantleNSView(_ view: TranscriptTableView, coordinator: ()) {
+            view.detach()
+        }
     }
 }
 
@@ -140,6 +175,9 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
     private var lastViewport: TranscriptViewportState?
     private var updating = false
     private weak var hovered: NativeMessageCell?
+    private weak var enteringRow: NSTableRowView?
+    private var pendingEntrance: (id: String, start: CFTimeInterval)?
+    private static let entranceDuration = 0.24
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -152,6 +190,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         table.addTableColumn(column)
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
         scroll.hasVerticalScroller = true
         scroll.documentView = table
         addSubview(scroll)
@@ -165,6 +204,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
     required init?(coder: NSCoder) { nil }
 
     func detach() {
+        cancelEntrance()
         environment.transcriptHoverRegion?.pointerChanged = nil
         environment.transcriptHoverRegion?.didStopScrolling = nil
         table.delegate = nil
@@ -172,15 +212,20 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         model = nil
     }
 
-    func apply(_ next: NativeTranscript, environment: EnvironmentValues, avatars: AvatarStore? = nil) {
+    func apply(_ next: NativeTranscript, environment: EnvironmentValues, avatars: AvatarStore? = nil, bottomInset: CGFloat = 0) {
         let previous = model
         let anchor = currentAnchor()
+        let oldOrigin = scroll.exposedTranscriptBounds.minY
         updating = true
         if self.environment.transcriptHoverRegion !== environment.transcriptHoverRegion {
             self.environment.transcriptHoverRegion?.pointerChanged = nil
             self.environment.transcriptHoverRegion?.didStopScrolling = nil
         }
         self.environment = environment
+        let insetChanged = scroll.contentInsets.bottom != bottomInset
+        if insetChanged {
+            scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
+        }
         let avatarStoreChanged = self.avatars !== avatars
         self.avatars = avatars
         environment.transcriptHoverRegion?.pointerChanged = { [weak self] in self?.hover(at: $0) }
@@ -190,7 +235,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         let oldKeys = keys
         keys = next.items.map { RowKey(id: $0.id, native: $0.usesNativeCell(saved: saved)) }
         isHidden = !next.active
-        if !next.active { hover(at: nil); lastViewport = nil }
+        if !next.active { cancelEntrance(); hover(at: nil); lastViewport = nil }
         guard width > 0, let previous else {
             updating = false
             needsLayout = true
@@ -236,12 +281,17 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         }
         // A refresh of the surrounding screen must not interrupt momentum or
         // clamp the elastic offset when the document hasn't changed.
-        if structural || !changed.isEmpty || next.request.generation != appliedGeneration {
-            finishUpdate(anchor: anchor)
+        if insetChanged || structural || !changed.isEmpty || next.request.generation != appliedGeneration {
+            finishUpdate(anchor: anchor, oldOrigin: oldOrigin)
         } else {
             updating = false
             if next.active != previous.active || next.trackedPostIDs != previous.trackedPostIDs { refreshViewport() }
         }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if scroll.contentInsets.bottom > 0, convert(point, from: superview).y < scroll.contentInsets.bottom { return nil }
+        return super.hitTest(point)
     }
 
     override func layout() {
@@ -381,6 +431,10 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
     }
 
     func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        if rowView === enteringRow {
+            rowView.layer?.removeAnimation(forKey: "messageEntrance")
+            enteringRow = nil
+        }
         if let cell = rowView.view(atColumn: 0) as? NativeMessageCell {
             if hovered === cell { hover(at: nil) }
             cell.updateVisibility(active: false)
@@ -392,16 +446,18 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
     private var end: CGFloat { keys.isEmpty ? 0 : table.rect(ofRow: keys.count - 1).maxY }
 
     private func currentAnchor() -> Anchor? {
-        let top = scroll.contentView.bounds.minY
-        guard width > 0, end - scroll.contentView.bounds.maxY > 2 || keys.last?.id == .newer else { return nil }
+        let viewport = scroll.exposedTranscriptBounds
+        let top = viewport.minY
+        guard width > 0, end - viewport.maxY > 2 || keys.last?.id == .newer else { return nil }
         let row = table.row(at: NSPoint(x: 1, y: max(0, top)))
         guard keys.indices.contains(row) else { return nil }
         return Anchor(id: keys[row].id, offset: top - table.rect(ofRow: row).minY, origin: top)
     }
 
-    private func finishUpdate(anchor: Anchor?) {
+    private func finishUpdate(anchor: Anchor?, oldOrigin: CGFloat? = nil) {
         let position = model.request
-        let viewport = scroll.contentView.bounds
+        let viewport = scroll.exposedTranscriptBounds
+        let submission = position.generation != appliedGeneration ? position.submission : nil
         var y = anchor?.origin ?? end - viewport.height
         if position.generation != appliedGeneration {
             if let id = position.id {
@@ -423,12 +479,96 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
             scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
         }
+        // A long jump can materialize rows whose heights AppKit only estimated.
+        // Resolve the measured bottom in this same update, before animating.
+        if submission != nil {
+            let measured = max(0, end - viewport.height)
+            if abs(measured - y) > 0.5 {
+                y = measured
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
         updating = false
+        if submission != nil || pendingEntrance != nil {
+            updateEntrance(submission, displacement: y - (oldOrigin ?? viewport.minY))
+        }
         refreshViewport()
         if model.active { environment.transcriptHoverRegion?.refreshPointer() }
     }
 
-    @objc private func startedScrolling() { model?.interacted() }
+    // Commit the final scroll position and row heights once. Only the presentation
+    // layers move, leaving selection, read receipts and scroll anchoring intact.
+    private func updateEntrance(_ submission: ChatStore.Submission?, displacement: CGFloat) {
+        guard model.active, !environment.accessibilityReduceMotion else { cancelEntrance(); return }
+        let now = CACurrentMediaTime()
+        let start: CFTimeInterval
+        let row: Int?
+        if let submission {
+            cancelEntrance()
+            start = now
+            switch submission {
+            case let .delivered(id):
+                row = keys.lastIndex { $0.id == .message(id) }
+            case let .queued(id):
+                pendingEntrance = (id, start)
+                row = keys.lastIndex { $0.id == .queued(id) }
+                    ?? model.items.lastIndex { $0.post?.pendingPostID == id }
+            }
+        } else if let pending = pendingEntrance {
+            guard now - pending.start < Self.entranceDuration else { pendingEntrance = nil; return }
+            // Continue the same swipe when a fast server echo replaces the queued row.
+            start = pending.start
+            row = model.items.lastIndex { $0.post?.pendingPostID == pending.id }
+            if row != nil { pendingEntrance = nil }
+        } else { return }
+
+        let timing = CAMediaTimingFunction(controlPoints: 0.2, 0.75, 0.25, 1)
+        if abs(displacement) > 0.5, abs(displacement) < scroll.exposedTranscriptBounds.height / 2 {
+            let clip = scroll.contentView
+            clip.wantsLayer = true
+            let glide = CABasicAnimation(keyPath: "bounds.origin.y")
+            glide.isAdditive = true
+            glide.fromValue = -displacement
+            glide.toValue = 0
+            // A composer resize or a different measured height on confirmation
+            // contributes its own delta without replacing the in-flight glide.
+            glide.duration = max(0.08, Self.entranceDuration - (now - start))
+            glide.timingFunction = timing
+            clip.layer?.add(glide, forKey: submission == nil ? "sendAdjustment" : "sendGlide")
+        }
+        guard let row, table.rect(ofRow: row).intersects(scroll.exposedTranscriptBounds),
+              let view = table.rowView(atRow: row, makeIfNecessary: true) else { return }
+        enteringRow = view
+        view.wantsLayer = true
+        let swipe = CABasicAnimation(keyPath: "transform.translation.x")
+        swipe.fromValue = environment.layoutDirection == .rightToLeft ? -28 : 28
+        swipe.toValue = 0
+        swipe.duration = Self.entranceDuration
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 0.16
+        let group = CAAnimationGroup()
+        group.animations = [swipe, fade]
+        group.duration = Self.entranceDuration
+        group.beginTime = start
+        group.timingFunction = timing
+        view.layer?.add(group, forKey: "messageEntrance")
+    }
+
+    private func cancelEntrance() {
+        pendingEntrance = nil
+        enteringRow?.layer?.removeAnimation(forKey: "messageEntrance")
+        enteringRow = nil
+        scroll.contentView.layer?.removeAnimation(forKey: "sendGlide")
+        scroll.contentView.layer?.removeAnimation(forKey: "sendAdjustment")
+    }
+
+    @objc private func startedScrolling() {
+        cancelEntrance()
+        model?.interacted()
+    }
 
     @objc private func boundsChanged() {
         guard !updating, model != nil, width > 0 else { return }
@@ -441,7 +581,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         table.enumerateAvailableRowViews { view, _ in
             (view.view(atColumn: 0) as? NativeMessageCell)?.updateVisibility(active: true)
         }
-        let clip = scroll.contentView.bounds
+        let clip = scroll.exposedTranscriptBounds
         let distance = end - clip.maxY
         var state = TranscriptViewportState(atTop: clip.minY <= 2, atBottom: distance <= 4, nearBottom: distance < 85)
         if !model.trackedPostIDs.isEmpty, clip.height > 0 {

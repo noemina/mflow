@@ -42,7 +42,12 @@ enum MessageReference: Equatable, Sendable {
     }
 }
 
+struct OpenReferencedPost {
+    let navigate: (JumpRoute) -> Void
+}
+
 extension EnvironmentValues {
+    @Entry var openReferencedPost: OpenReferencedPost? = nil
     @Entry var profileStore: ChatStore? = nil
     @Entry var messageTeamID = ""
 }
@@ -62,10 +67,22 @@ private struct MessageReferenceNavigation: ViewModifier {
     @State private var choosingForWindow = false
     @State private var channelChoices: [MMChannel] = []
     @State private var choosingTeam = false
-    @State private var openingPerson: Task<Void, Never>?
+    @State private var openingReference: Task<Void, Never>?
 
     func body(content: Content) -> some View {
-        content.environment(\.profileStore, store).environment(\.openURL, OpenURLAction { url in
+        content.environment(\.profileStore, store).environment(\.openReferencedPost, OpenReferencedPost(navigate: open))
+            .environment(\.openURL, OpenURLAction { url in
+            if let id = MessagePermalink.postID(url), let client = store.client {
+                openingReference?.cancel()
+                openingReference = Task {
+                    let post = try? await client.singlePost(id)
+                    guard !Task.isCancelled, store.client === client else { return }
+                    if let post, post.id == id, !post.isDeleted, store.channel(withID: post.channelID) != nil {
+                        open(.message(channelID: post.channelID, postID: post.id))
+                    } else { openURL(url) }
+                }
+                return .handled
+            }
             guard let reference = MessageReference(url: url) else {
                 openURL(url)
                 return .handled
@@ -73,10 +90,10 @@ private struct MessageReferenceNavigation: ViewModifier {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let teamID = items.first { $0.name == "team" }?.value ?? ""
             let newWindow = items.contains { $0.name == "window" && $0.value == "new" }
-            openingPerson?.cancel()
+            openingReference?.cancel()
             switch reference {
             case .person, .author:
-                openingPerson = Task { await openPerson(reference, newWindow: newWindow) }
+                openingReference = Task { await openPerson(reference, newWindow: newWindow) }
             case let .channel(name):
                 let matches = store.channels.filter {
                     !$0.isDM && (teamID.isEmpty || teamID == $0.teamID) && $0.name.caseInsensitiveCompare(name) == .orderedSame
@@ -98,7 +115,7 @@ private struct MessageReferenceNavigation: ViewModifier {
             }
             Button("Cancel", role: .cancel) {}
         }
-        .onDisappear { openingPerson?.cancel() }
+        .onDisappear { openingReference?.cancel() }
     }
 
     private func show(_ channel: MMChannel, newWindow: Bool) {
@@ -135,6 +152,68 @@ private struct MessageReferenceNavigation: ViewModifier {
             if store.client === client, store.channel(withID: channel.id) != nil { show(channel, newWindow: newWindow) }
         } catch {
             if !Task.isCancelled, store.client === client { store.showError(error) }
+        }
+    }
+}
+
+enum MessagePermalink {
+    static func postID(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https", url.host?.lowercased() == DesktopLogin.server.host,
+              url.port == nil || url.port == 443, url.user == nil, url.password == nil else { return nil }
+        let path = url.pathComponents
+        guard path.count == 4, path[2] == "pl", path[3].utf8.count == 26,
+              path[3].utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) }) else { return nil }
+        return path[3]
+    }
+
+    @MainActor static func ids(in markdown: String) -> [String] {
+        var seen = Set<String>()
+        return MessageInline.attributed(markdown).runs.compactMap { run in
+            guard let id = run.link.flatMap(postID), seen.insert(id).inserted else { return nil }
+            return id
+        }
+    }
+}
+
+struct LinkedMessagePreview: View {
+    let id: String
+    @Environment(\.profileStore) private var store
+    @Environment(\.openReferencedPost) private var open
+    @Environment(\.postActions) private var actions
+    @State private var post: MMPost?
+
+    var body: some View {
+        if let store, let client = store.client, let open, actions?.active != false {
+            Group {
+                if let post, post.id == id, let channel = store.channel(withID: post.channelID) {
+                    Button { open.navigate(.message(channelID: post.channelID, postID: id)) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                let author = store.users[post.userID] ?? store.inbox.authors[post.userID]
+                                if let author {
+                                    WorkspaceAvatar(name: author.displayName, id: post.userID, size: 18, user: post.userID)
+                                    Text(verbatim: author.displayName).fontWeight(.semibold)
+                                }
+                                Text(verbatim: channel.workspaceTitle).foregroundStyle(.secondary)
+                                Text(post.createdAt, format: .dateTime.month().day().hour().minute()).foregroundStyle(.secondary)
+                                Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
+                            }.font(.caption).lineLimit(1)
+                            if !post.message.isEmpty { MessageInline.text(post.message).lineLimit(4) }
+                            ForEach(post.files.prefix(3)) { file in Label(file.name, systemImage: "paperclip").font(.caption) }
+                        }
+                        .padding(10).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                        .overlay(alignment: .leading) { Capsule().fill(Color.accentColor).frame(width: 3) }
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Open original message")
+                } else { Color.clear.frame(height: 0) }
+            }
+            .task(id: id) {
+                guard post?.id != id, let result = try? await client.singlePost(id), result.id == id,
+                      !Task.isCancelled, store.client === client, !result.isDeleted,
+                      store.channel(withID: result.channelID) != nil else { return }
+                post = result
+                await store.resolveAuthors([result])
+            }
         }
     }
 }

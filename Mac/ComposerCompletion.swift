@@ -43,6 +43,29 @@ struct ComposerToken: Equatable {
         closedShortcode = closed
     }
 
+    // Wait for a boundary so :D can still grow into :Dancer: or a custom shortcode.
+    private static let smileys = [
+        ":D": "😁", ":-D": "😁", ":)": "🙂", ":-)": "🙂", ";)": "😉", ";-)": "😉",
+        ":P": "😛", ":-P": "😛", ":(": "🙁", ":-(": "🙁", ":'(": "😢", ":’(": "😢",
+        ":O": "😮", ":-O": "😮", "<3": "❤️"
+    ]
+
+    static func smiley(atEndOf text: Substring) -> (emoji: String, range: NSRange)? {
+        for length in [2, 3] {
+            let suffix = text.suffix(length)
+            guard let emoji = smileys[String(suffix)] else { continue }
+            let before = text[..<suffix.startIndex]
+            guard before.last?.isWhitespace ?? true, !inCode(before) else { continue }
+            return (emoji, NSRange(suffix.startIndex..<text.endIndex, in: text.base))
+        }
+        return nil
+    }
+
+    static func finishingSmiley(in text: String) -> String {
+        guard let match = smiley(atEndOf: text[...]) else { return text }
+        return (text as NSString).replacingCharacters(in: match.range, with: match.emoji)
+    }
+
     private static func inCode(_ prefix: Substring) -> Bool {
         guard prefix.contains("`") || prefix.contains("~~~") else { return false }
         var fence: (Character, Int)?
@@ -83,6 +106,67 @@ struct ComposerToken: Equatable {
             return (token + " ", NSRange(original.lowerBound..<text.index(after: end), in: text))
         }
         return (token, range)
+    }
+}
+
+/// Context is local to the editor, including when a popout and the main window differ.
+struct MentionRanking {
+    let me: String
+    private var priority: [String: Int] = [:]
+
+    init(me: String, partner: String?, channelID: String, rootID: String?, posts: [MMPost], recentDMs: [String]) {
+        self.me = me
+        for (index, id) in recentDMs.enumerated() { priority[id] = 500 + index }
+        // Newer speakers win within each group. Keep the root even in long threads.
+        func consider(_ post: MMPost, index: Int) {
+            guard post.channelID == channelID, !post.isDeleted, !post.type.hasPrefix("system_") else { return }
+            let rank: Int
+            if post.id == rootID { rank = 1 }
+            else if post.rootID == rootID { rank = 2 + index }
+            else { rank = 200 + index }
+            priority[post.userID] = min(priority[post.userID] ?? .max, rank)
+        }
+        if let first = posts.first, first.id == rootID { consider(first, index: 0) }
+        for (index, post) in posts.reversed().prefix(150).enumerated() { consider(post, index: index) }
+        if let partner { priority[partner] = 0 }
+    }
+
+    func suggestions(_ users: [String: MMUser], query: String, members: [MMUser] = []) -> [MMUser] {
+        var candidates = users
+        var ranks = priority
+        for member in members {
+            candidates[member.id] = member
+            ranks[member.id] = min(ranks[member.id] ?? .max, 400)
+        }
+        func normalized(_ text: String) -> String {
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        }
+        let term = normalized(query)
+        typealias Key = (Int, Int, Int, String)
+        var best: [(key: Key, user: MMUser)] = []
+        for user in candidates.values {
+            let handle = user.username.lowercased()
+            let match: Int
+            if !term.isEmpty && handle == term { match = 0 }
+            else if term.isEmpty || handle.hasPrefix(term) { match = 1 }
+            else {
+                let name = normalized(user.displayName + " " + (user.nickname ?? ""))
+                if name.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains(where: { $0.hasPrefix(term) }) {
+                    match = 1
+                } else if handle.contains(term) || name.contains(term) { match = 2 }
+                else { continue }
+            }
+            let rank = ranks[user.id] ?? .max
+            let penalty = user.id == me ? 2 : (user.isBot == true && rank != 0 ? 1 : 0)
+            let key: Key = (match, penalty, rank, handle)
+            // Only the first seven rows can be displayed.
+            let index = best.firstIndex { key < $0.key } ?? best.count
+            if index < 7 {
+                best.insert((key, user), at: index)
+                if best.count > 7 { best.removeLast() }
+            }
+        }
+        return best.map(\.user)
     }
 }
 
@@ -188,14 +272,19 @@ private final class CompletionPanel: NSPanel {
 class CompletingTextView: NSTextView {
     private weak var store: ChatStore?
     private var channelID: String?
+    private var rootID: String?
+    private var mentionPosts: [MMPost] = []
     private var token: ComposerToken?
     private var matches: [ComposerMatch] = []
+    private var navigated = false
     private var selected = 0
     private var search: Task<Void, Never>?
     private var panel: CompletionPanel?
 
-    func configureCompletion(store: ChatStore, channelID: String) {
-        if self.store !== store || self.channelID != channelID {
+    func configureCompletion(store: ChatStore, channelID: String, rootID: String?, posts: [MMPost]) {
+        mentionPosts = posts
+        if self.store !== store || self.channelID != channelID || self.rootID != rootID {
+            self.rootID = rootID
             resetCompletion()
             self.store = store
             self.channelID = channelID
@@ -223,11 +312,24 @@ class CompletingTextView: NSTextView {
         return resigned
     }
 
+    override func insertText(_ value: Any, replacementRange: NSRange) {
+        let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
+        if !hasMarkedText(), range.length == 0, let input = value as? String,
+           input.count == 1, let character = input.first, character.isWhitespace || ".,!?;".contains(character),
+           let caret = Range(range, in: string)?.lowerBound,
+           let match = ComposerToken.smiley(atEndOf: string[..<caret]) {
+            super.insertText(match.emoji + input, replacementRange: match.range)
+        } else {
+            super.insertText(value, replacementRange: replacementRange)
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
         if panel != nil, !hasMarkedText(), event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) {
             switch event.keyCode {
             case 53: closePanel(); return // Escape leaves the token as typed.
             case 125, 126:
+                navigated = true
                 selected = (selected + (event.keyCode == 125 ? 1 : matches.count - 1)) % matches.count
                 showPanel()
                 return
@@ -251,10 +353,16 @@ class CompletingTextView: NSTextView {
               let store, let channelID else { resetCompletion(); return }
         guard token != next else { return }
         search?.cancel()
+        navigated = false
         token = next
         if next.trigger == "@" {
             let users = store.users.merging(store.inbox.authors) { first, _ in first }
-            updateMatches(users.values.map(ComposerMatch.init), for: next)
+            let me = store.user?.id ?? ""
+            let ranking = MentionRanking(me: me, partner: store.channel(withID: channelID)?.directPartnerID(for: me),
+                                         channelID: channelID, rootID: rootID,
+                                         posts: mentionPosts.isEmpty ? (store.openingTimeline(in: channelID) ?? []) : mentionPosts,
+                                         recentDMs: store.sidebarDirect.prefix(30).compactMap { $0.directPartnerID(for: me) })
+            setMatches(ranking.suggestions(users, query: next.query).map(ComposerMatch.init), preserveSelection: false)
             guard !next.query.isEmpty, !store.isOffline, let client = store.client else { return }
             search = Task { [weak self] in
                 do {
@@ -262,10 +370,18 @@ class CompletingTextView: NSTextView {
                     let results = try await client.searchPeople(next.query, channelID: channelID)
                     try Task.checkCancellation()
                     guard let self, self.token == next, self.store?.client === client else { return }
-                    self.updateMatches(results.map(ComposerMatch.init) + self.matches, for: next)
+                    let ranked = ranking.suggestions(users, query: next.query, members: results)
+                    self.setMatches(ranked.map(ComposerMatch.init), preserveSelection: self.navigated)
                 } catch {}
             }
         } else if next.trigger == ":" {
+            // Return should send a complete smiley, not accept an unrelated shortcode.
+            if next.range.location + next.range.length == selectedRange().location,
+               let caret = Range(selectedRange(), in: string)?.lowerBound,
+               ComposerToken.smiley(atEndOf: string[..<caret]) != nil {
+                closePanel()
+                return
+            }
             let emoji = store.emoji
             updateEmojiMatches(for: next, from: emoji)
             if emoji.catalog == nil {
@@ -306,10 +422,14 @@ class CompletingTextView: NSTextView {
         setMatches(Array(ranked.prefix(7)))
     }
 
-    private func setMatches(_ next: [ComposerMatch]) {
-        let prior = matches.indices.contains(selected) ? matches[selected].id : nil
+    private func setMatches(_ next: [ComposerMatch], preserveSelection: Bool = true) {
+        let prior = preserveSelection && matches.indices.contains(selected) ? matches[selected] : nil
         matches = next
-        selected = matches.firstIndex { $0.id == prior } ?? 0
+        if navigated, token?.trigger == "@", let prior, !matches.contains(where: { $0.id == prior.id }) {
+            matches.insert(prior, at: min(selected, matches.count))
+            if matches.count > 7 { matches.removeLast() }
+        }
+        selected = matches.firstIndex { $0.id == prior?.id } ?? 0
         if matches.isEmpty { closePanel() } else { showPanel() }
     }
 

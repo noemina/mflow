@@ -129,9 +129,31 @@ enum MessageInline {
         return result
     }
 
-    static func attributed(_ markdown: String) -> AttributedString {
+    static func gifURLs(in markdown: String) -> [URL] {
+        var seen = Set<URL>()
+        // Foundation drops the image URL for [![alt](image)](page). For media
+        // discovery only, remove the opening link bracket so the image survives.
+        let source = markdown.replacingOccurrences(of: "[![", with: "![")
+        return attributed(source, preserveImages: true).runs.compactMap { run in
+            guard let url = run.imageURL ?? run.link, InlineGIFLoader.accepts(url),
+                  seen.insert(url).inserted else { return nil }
+            return url
+        }
+    }
+
+    static func attributed(_ markdown: String, preserveImages: Bool = false) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var formatted = (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
+        // SwiftUI otherwise renders only the alt text, indistinguishable from the message.
+        if !preserveImages, markdown.contains("![") {
+            for run in Array(formatted.runs).reversed() {
+                guard let url = run.imageURL, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { continue }
+                let alt = String(formatted[run.range].characters)
+                var label = AttributedString("▧ " + (alt.isEmpty || alt == "\u{fffc}" ? "Open image" : alt))
+                label.link = run.link ?? url
+                formatted.replaceSubrange(run.range, with: label)
+            }
+        }
         addLinks(to: &formatted)
         return formatted
     }

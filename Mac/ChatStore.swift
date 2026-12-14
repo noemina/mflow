@@ -55,9 +55,9 @@ private final class ChannelDirectory: Sendable {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    @concurrent func refresh(using client: MattermostClient, user: MMUser) async throws -> ChannelDirectory {
-        let updated = try await client.channels(for: user.id, username: user.username)
-        return channels == updated ? self : ChannelDirectory(updated)
+    @concurrent func refresh(using client: MattermostClient, user: MMUser) async throws -> (ChannelDirectory, [String: MMUser]) {
+        let (updated, partners) = try await client.channelsWithPartners(for: user.id, username: user.username)
+        return (channels == updated ? self : ChannelDirectory(updated), partners)
     }
 }
 
@@ -81,6 +81,126 @@ struct WorkspaceReadScope: Identifiable {
     }
 }
 
+struct ReactionChange {
+    let postID: String
+    let userID: String
+    let name: String
+    let added: Bool
+
+    func apply(to posts: inout [MMPost]) {
+        guard let index = posts.firstIndex(where: { $0.id == postID }) else { return }
+        posts[index] = posts[index].settingReaction(name, userID: userID, added: added)
+    }
+}
+
+/// Pending choices overlay the latest server row, including any concurrent reactions from others.
+@MainActor @Observable
+final class ReactionState {
+    private var pending: [String: [String: Bool]] = [:]
+    let confirmed = PassthroughSubject<ReactionChange, Never>()
+    let userID: String
+    private static let fallback = ["thumbsup", "heart", "eyes"]
+    private(set) var quick = ReactionState.fallback
+    private struct Use: Codable {
+        let name: String
+        let date: Date
+    }
+    private let defaults: UserDefaults
+    private var key: String { "quickReactions." + userID }
+    @ObservationIgnored private var uses: [Use] = []
+
+    init(userID: String, defaults: UserDefaults = .standard) {
+        self.userID = userID
+        self.defaults = defaults
+        if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode([Use].self, from: data) {
+            uses = saved
+            rank()
+        }
+    }
+
+    func seed(from history: [String: [MMPost]]) {
+        guard uses.isEmpty else { return }
+        // Cached reactions have no timestamp. Use their post dates only for the initial estimate.
+        for page in history.values {
+            for post in page where !post.isDeleted {
+                for reaction in post.reactions where reaction.userID == userID {
+                    uses.append(Use(name: reaction.emojiName, date: post.createdAt))
+                }
+            }
+        }
+        uses = Array(uses.sorted { $0.date > $1.date }.prefix(150))
+        rank()
+    }
+
+    func record(_ name: String, at date: Date = .now) {
+        uses.insert(Use(name: name, date: date), at: 0)
+        if uses.count > 150 { uses.removeLast() }
+        defaults.set(try? JSONEncoder().encode(uses), forKey: key)
+        rank()
+    }
+
+    private func rank() {
+        guard let latest = uses.first else { return }
+        var scores: [String: Double] = [:]
+        var names: [String: String] = [:]
+        for use in uses {
+            let id = EmojiSearch.unicode(for: use.name) ?? use.name
+            if names[id] == nil { names[id] = use.name }
+            // A use two weeks ago counts half as much as a new one.
+            scores[id, default: 0] += exp2(use.date.timeIntervalSince(latest.date) / (14 * 86400))
+        }
+        var ranked = scores.sorted {
+            if $0.value != $1.value { return $0.value > $1.value }
+            return $0.key < $1.key
+        }.compactMap { names[$0.key] }
+        for name in Self.fallback where scores[EmojiSearch.unicode(for: name) ?? name] == nil {
+            ranked.append(name)
+        }
+        quick = Array(ranked.prefix(3))
+    }
+
+    // Read observable state once per transcript, outside the row loop.
+    var overlay: Overlay { Overlay(userID: userID, pending: pending) }
+
+    struct Overlay {
+        let userID: String
+        let pending: [String: [String: Bool]]
+
+        func displaying(_ post: MMPost) -> MMPost {
+            guard !pending.isEmpty, let choices = pending[post.id] else { return post }
+            return choices.reduce(post) { $0.settingReaction($1.key, userID: userID, added: $1.value) }
+        }
+    }
+
+    // One writer per post and emoji. A second click changes the desired result immediately.
+    func set(_ name: String, on postID: String, added: Bool,
+             write: (Bool) async throws -> Void, commit: (ReactionChange) -> Void) async throws {
+        let writing = pending[postID]?[name] != nil
+        pending[postID, default: [:]][name] = added
+        guard !writing else { return }
+        defer {
+            pending[postID]?[name] = nil
+            if pending[postID]?.isEmpty == true { pending[postID] = nil }
+        }
+        var target = added
+        while true {
+            do { try await write(target) }
+            catch {
+                if pending[postID]?[name] == target { throw error }
+                return
+            }
+            let change = ReactionChange(postID: postID, userID: userID, name: name, added: target)
+            commit(change)
+            confirmed.send(change)
+            guard let desired = pending[postID]?[name], desired != target else {
+                if target { record(name) }
+                return
+            }
+            target = desired
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class ChatStore {
@@ -92,6 +212,18 @@ final class ChatStore {
     let avatars = AvatarStore()
     let sentPosts = PassthroughSubject<MMPost, Never>()
     let emoji = EmojiStore()
+    private(set) var reactions = ReactionState(userID: "")
+
+    func react(_ name: String, on post: MMPost, added: Bool) async throws {
+        guard let client else { return }
+        let state = reactions
+        try await state.set(name, on: post.id, added: added) { target in
+            try await client.react(name, add: target, postID: post.id, userID: state.userID)
+            guard self.client === client, self.reactions === state else { throw CancellationError() }
+        } commit: { change in
+            if post.channelID == selectedID { change.apply(to: &posts) }
+        }
+    }
     var navigation = WorkspaceDestination.inbox
     private(set) var jumpPostID: String?
     private(set) var isViewingHistory = false
@@ -322,6 +454,7 @@ final class ChatStore {
         let oldAccount = user?.id
         var eraseError: Error?
         presence.reset()
+        reactions = ReactionState(userID: "")
         client = nil
         resetFavoriteWrites()
         avatars.configure(client: nil)
@@ -526,9 +659,13 @@ final class ChatStore {
         isLoadingChannels = true
         defer { if self.client === client { isLoadingChannels = false } }
         do {
-            let refreshed = try await directory.refresh(using: client, user: user)
+            let (refreshed, partners) = try await directory.refresh(using: client, user: user)
             let updated = refreshed.channels
             guard self.client === client, !Task.isCancelled else { return }
+            if partners.contains(where: { users[$0.key] != $0.value }) {
+                users.merge(partners) { _, fresh in fresh }
+                changes.users = true
+            }
             let allowed = Set(updated.map(\.id))
             let lost = Set(directory.byID.keys).subtracting(allowed)
             if !lost.isEmpty {
@@ -695,8 +832,14 @@ final class ChatStore {
         } catch { if selectionVersion == version { await report(error, from: client) } }
     }
 
+    // Notify only the initiating composer, once the draft has actually been
+    // accepted. A later server acknowledgement must not pull the reader back.
+    enum Submission: Equatable {
+        case queued(String), delivered(String)
+    }
+
     @discardableResult
-    func send() async -> MMPost? {
+    func send(accepted: (Submission) -> Void = { _ in }) async -> MMPost? {
         guard let client, let id = selectedID, !sending.contains(id) else { return nil }
         let submitted = drafts[id] ?? MessageDraft(text: "")
         let files = attachments.staged(for: id)
@@ -705,7 +848,7 @@ final class ChatStore {
         defer { if self.client === client { sending.remove(id) } }
         errorMessage = nil
         do {
-            return try await submit(text: submitted.text, channelID: id, rootID: nil, key: id, id: submitted.pendingID)
+            return try await submit(text: submitted.text, channelID: id, rootID: nil, key: id, id: submitted.pendingID, accepted: accepted)
         } catch is BroadcastCancelled { return nil }
         catch {
             let name = channels.first(where: { $0.id == id })?.displayName ?? "the conversation"
@@ -715,14 +858,14 @@ final class ChatStore {
     }
 
     func post(text: String, channelID: String, rootID: String? = nil, stagingKey: String? = nil,
-              unreadInboxItemID: String? = nil) async throws -> MMPost {
+              unreadInboxItemID: String? = nil, accepted: (Submission) -> Void = { _ in }) async throws -> MMPost {
         let id = stagingKey.flatMap { drafts[$0] }.flatMap { $0.text == text ? $0.pendingID : nil } ?? UUID().uuidString
         return try await submit(text: text, channelID: channelID, rootID: rootID, key: stagingKey, id: id,
-                                unreadInboxItemID: unreadInboxItemID)
+                                unreadInboxItemID: unreadInboxItemID, accepted: accepted)
     }
 
     func submit(text: String, channelID: String, rootID: String?, key: String?, id: String,
-                unreadInboxItemID: String? = nil) async throws -> MMPost {
+                unreadInboxItemID: String? = nil, accepted: (Submission) -> Void = { _ in }) async throws -> MMPost {
         guard let client, let user else { throw MattermostError.invalidToken }
         if let key, draftRequiresMattermost(in: key) {
             throw TransferFailure("Open this draft in Mattermost to send it with its original message options.")
@@ -757,6 +900,7 @@ final class ChatStore {
                 attachments.removeStaged(files, for: key)
             }
             didSend(post)
+            accepted(.delivered(post.id))
             return post
         }
 
@@ -764,6 +908,7 @@ final class ChatStore {
         entry.remoteFileIDs = remoteFiles
         entry.unreadInboxItemID = unreadInboxItemID
         try enqueue(entry, replacing: submitted, key: key)
+        accepted(.queued(id))
 
         let pending = MMPost(pendingID: id, channelID: channelID, userID: user.id, message: text, rootID: rootID, createdAt: .now)
         guard !isOffline, confirmedMemberships else { return pending }
@@ -1040,7 +1185,10 @@ extension ChatStore {
             teamReadTask?.cancel()
             teamReadTask = nil; teamReadRequest = nil; teamReadStatus = nil; retryTeamRead = nil
         }
-        if self.client !== client || user?.id != me.id { presence.reset() }
+        if self.client !== client || reactions.userID != me.id {
+            presence.reset()
+            reactions = ReactionState(userID: me.id)
+        }
         self.client = client
         users[me.id] = me
         user = me
@@ -1056,6 +1204,7 @@ extension ChatStore {
         lastThreads = state.lastThreads ?? [:]
         users.merge(state.users) { current, _ in current }
         history = state.history
+        reactions.seed(from: state.history)
         historyVersions = [:]
         historyHasOlder = state.historyHasOlder
         latestFetchedIDs = state.latestFetchedIDs
@@ -1264,6 +1413,12 @@ extension ChatStore {
             scheduleReconcile()
         case "emoji_added", "emoji_deleted":
             emoji.reset()
+        case "user_updated":
+            if let profile = event.updatedUser, users[profile.id] != nil || inbox.authors[profile.id] != nil {
+                users[profile.id] = profile
+                changes.users = true
+                scheduleSave()
+            }
         case "status_change":
             if let id = event.userID, let status = event.presence { presence.update(id, status) }
         case "typing":

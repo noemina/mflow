@@ -562,7 +562,7 @@ struct ConversationView: View {
         let visible = group == .direct ? visibleDirect(channels) : channels.filter { showQuiet || !quiet.contains($0.id) }
         return Section {
             ForEach(visible) { channel in
-                channelRow(channel, teamBadge: teams[channel.teamID], team: team?.id)
+                channelRow(channel, subdued: group == .channels, teamBadge: teams[channel.teamID], team: team?.id)
             }.onMove { offsets, destination in
                 let all = SidebarRows(channels: store.channels, favorites: store.visibleFavorites, team: nil, preferences: layout)
                 layout.move(group, visible: visible.map(\.id), all: all[group].map(\.id), from: offsets, to: destination)
@@ -630,24 +630,33 @@ struct ConversationView: View {
             }
         }.sidebarRoute(route, current: selectedSidebarDestination)
     }
-    private func channelRow(_ channel: MMChannel, teamBadge: WorkspaceTeam?, team: String?) -> some View {
+    private func channelRow(_ channel: MMChannel, subdued: Bool, teamBadge: WorkspaceTeam?, team: String?) -> some View {
         let muted = !channel.isDM && store.inbox.sidebarLevel(for: channel) == .muted
         let activity = SidebarChannelActivity(channel: channel, inbox: store.inbox)
         let reason = activity.description
         return HStack(spacing: 7) {
-            if channel.isDM { WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: store.user.flatMap { channel.directPartnerID(for: $0.id) }) }
+            if channel.isDM {
+                let partner = store.user.flatMap { channel.directPartnerID(for: $0.id) }
+                WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: partner)
+                    .overlay(alignment: .bottomTrailing) {
+                        if let partner { PresenceDot(store: store, userID: partner).offset(x: 1, y: 1) }
+                    }
+            }
             else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
             Text(verbatim: channel.workspaceTitle).lineLimit(1).authorHover(store.user.flatMap { channel.directPartnerID(for: $0.id) }).fontWeight(activity.emphasized ? .semibold : .regular)
+            if let partner = store.user.flatMap({ channel.directPartnerID(for: $0.id) }) {
+                CustomStatusBadge(person: store.users[partner] ?? store.inbox.authors[partner])
+            }
             Spacer(minLength: 0)
             ChannelUnreadButton(store: store, channel: channel, reason: reason, open: { open($0, .current) }) {
                 HStack(spacing: 4) {
                     if activity.showsMentionBadge {
                         UnreadBadge(.mention, count: activity.mentions)
                     } else if activity.messages > 0 {
-                        UnreadBadge(.message, count: activity.messages)
+                        UnreadBadge(.message, count: activity.messages, subdued: subdued)
                     }
                     if activity.threadReplies > 0 {
-                        UnreadBadge(.reply, count: activity.threadReplies)
+                        UnreadBadge(.reply, count: activity.threadReplies, subdued: subdued)
                     }
                 }.fixedSize()
                     .frame(minWidth: activity.hasActivity ? 20 : 0, minHeight: activity.hasActivity ? 18 : 0)
@@ -862,6 +871,21 @@ extension MMPresence {
         case .away: Color(red: 0.98, green: 0.65, blue: 0.06)
         case .dnd: Color(red: 0.95, green: 0.23, blue: 0.22)
         case .offline: Color(white: 0.56)
+        }
+    }
+}
+
+struct PresenceDot: View {
+    @Environment(\.colorScheme) private var scheme
+    let store: ChatStore
+    let userID: String
+
+    var body: some View {
+        if let client = store.client, !store.isOffline,
+           let status = store.presence.entry(for: userID, using: client).status {
+            Circle().fill(status.color).frame(width: 9, height: 9)
+                .overlay(Circle().strokeBorder(scheme == .dark ? Color(white: 0.17) : .white, lineWidth: 1))
+                .help(status.label).accessibilityLabel(status.label)
         }
     }
 }

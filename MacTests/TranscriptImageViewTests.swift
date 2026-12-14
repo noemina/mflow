@@ -55,6 +55,33 @@ final class TranscriptImageViewTests: XCTestCase {
         XCTAssertNil(imageView.image)
     }
 
+    func testHoverStopsAtComposerEvenWithinOneImage() throws {
+        let store = AttachmentStore()
+        let state = AttachmentWindowState()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 60, right: 0)
+        let view = TranscriptImageView(frame: scroll.bounds)
+        scroll.documentView = view
+        let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = scroll
+        view.bind(file: photo, store: store, state: state, owner: nil, files: { [photo] in [photo] }, sizeChanged: {})
+        view.setVisible(true)
+        defer { view.reset() }
+        func move(to y: CGFloat) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: 10, y: y), modifierFlags: [],
+                                                        timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                        eventNumber: 1, clickCount: 0, pressure: 0))
+            view.mouseMoved(with: event)
+        }
+        try move(to: 90)
+        XCTAssertEqual(state.hoveredID, photo.id)
+        try move(to: 30)
+        XCTAssertNil(state.hoveredID)
+        try move(to: 90)
+        XCTAssertEqual(state.hoveredID, photo.id)
+    }
+
     func testSelectionPreviewAndReuseBelongToTheBoundWindow() throws {
         let store = AttachmentStore()
         let state = AttachmentWindowState()

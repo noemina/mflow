@@ -5,6 +5,7 @@ public struct MMLiveEvent: Decodable, Sendable {
     private let data: Payload?
     private let broadcast: Audience?
     public var channelID: String? { broadcast?.channelID?.isEmpty == false ? broadcast?.channelID : data?.channelID }
+    public var updatedUser: MMUser? { data?.user?.profile }
     public var presence: MMPresence? { data?.status.flatMap(MMPresence.init(rawValue:)) }
     public var userID: String? { data?.userID }
     /// The server sends the changed categories as a JSON string, including
@@ -32,13 +33,19 @@ public struct MMLiveEvent: Decodable, Sendable {
         let channelID: String?
         enum CodingKeys: String, CodingKey { case channelID = "channel_id" }
     }
+    private struct ProfileUpdate: Decodable {
+        let profile: MMUser?
+        init(from decoder: Decoder) throws { profile = try? MMUser(from: decoder) }
+    }
+
     private struct Payload: Decodable {
+        let user: ProfileUpdate?
         let channelID: String?
         let userID: String?
         let status: String?
         let post: String?
         let updatedCategories: String?
-        enum CodingKeys: String, CodingKey { case channelID = "channel_id", userID = "user_id", status, post, updatedCategories }
+        enum CodingKeys: String, CodingKey { case channelID = "channel_id", userID = "user_id", user, status, post, updatedCategories }
     }
 }
 

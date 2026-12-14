@@ -29,6 +29,7 @@ struct InboxView: View {
     var receivesExternalFocus = true
     @State private var selection = InboxSelection()
     @State private var editingID: String?
+    @State private var previewKey: String?
     @State private var focusRequest = 0
     @State private var threadTarget: MMPost?
     @State private var editRequest: UUID?
@@ -152,6 +153,7 @@ struct InboxView: View {
         }
         .onChange(of: listFocus) { _, focused in if focused { attachmentWindow?.claimSpace(for: spaceOwner) } }
         .onChange(of: active?.id) { _, id in
+            previewKey = nil
             if let composerID, composerID != id { endEditing() }
             editRequest = nil
             messageEdit = ComposerMessageEdit()
@@ -203,7 +205,7 @@ struct InboxView: View {
                         if inbox.snoozedCount > 0 { snoozedNote.padding(.horizontal, 12) }
                     }
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selectedConversation?.id)
-                    .padding(.horizontal, 18).padding(.bottom, 14)
+                    .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 14)
                 }
                 .safeAreaBar(edge: .top, spacing: 0) {
                     if selection.filter != nil || Set(inbox.items.map(\.kind)).count > 1 { filters }
@@ -318,6 +320,8 @@ struct InboxView: View {
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
+    private var cardShape: RoundedRectangle { RoundedRectangle(cornerRadius: 12, style: .circular) }
+
     private func card(_ conversation: InboxConversation, item: InboxItem, focused: Bool) -> some View {
         let partner = store.user.flatMap { item.channel.directPartnerID(for: $0.id) }
         let emphasized = focused || hoveredCard == item.id
@@ -333,6 +337,9 @@ struct InboxView: View {
                             Text(verbatim: item.channel.workspaceTitle)
                                 .authorLink(partner ?? "")
                                 .font(.headline).underline(!item.channel.isDM && hoveredTitle == item.id).lineLimit(1)
+                            if let partner {
+                                CustomStatusBadge(person: store.users[partner] ?? inbox.authors[partner])
+                            }
                         }.contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).foregroundStyle(hoveredTitle == item.id ? Color.accentColor : .primary)
@@ -395,12 +402,13 @@ struct InboxView: View {
             if focused, composerID == item.id { replyField(item) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+        .clipShape(cardShape)
+        .background(.quaternary.opacity(0.35), in: cardShape)
         .overlay {
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(focused ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary), lineWidth: focused ? 1.5 : 1)
+            cardShape
+                .strokeBorder(focused ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary), lineWidth: 1)
         }
-        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .contentShape(cardShape)
         .onHover { hovering in hoveredCard = hovering ? item.id : (hoveredCard == item.id ? nil : hoveredCard) }
         .onTapGesture {
             if !focused, composerID != item.id { selection.focusedID = item.id; endEditing() }
@@ -441,7 +449,7 @@ struct InboxView: View {
                                 if let parent = inbox.snapshot.threads[post.rootID]?.post {
                                     quotation(parent, partner: partner, context: context)
                                 } else {
-                                    Button("Open thread") { open(.thread(containing: post)) }.buttonStyle(.link).padding(.leading, 42)
+                                    LinkedMessagePreview(id: post.rootID).padding(.leading, 42)
                                 }
                             }
                             if let previous, post.id != item.posts.last?.id, post.createdAt.timeIntervalSince(previous.createdAt) >= 3600 {
@@ -496,6 +504,7 @@ struct InboxView: View {
                 if !grouped {
                     HStack(alignment: .firstTextBaseline) {
                         Text(verbatim: username).fontWeight(.semibold).authorLink(post.userID)
+                        CustomStatusBadge(person: store.users[post.userID] ?? store.inbox.authors[post.userID])
                     }
                 }
                 if !post.message.isEmpty {
@@ -542,7 +551,7 @@ struct InboxView: View {
                rootID.map({ post.rootID == $0 || post.id == $0 }) ?? post.rootID.isEmpty {
                 ChannelComposer(store: store, key: key, channelID: item.channel.id, rootID: rootID, placeholder: "Edit message",
                                 text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
-                                isSending: false, send: {})
+                                isSending: false, send: {}, mentionPosts: item.mentionPosts)
                     .environment(\.messageEdit, messageEdit)
             } else {
                 StagedAttachmentStrip(store: store.attachments, key: key)
@@ -554,12 +563,13 @@ struct InboxView: View {
             }
         }
         .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
-        .onChange(of: key) { editRequest = nil; messageEdit = ComposerMessageEdit() }
+        .onChange(of: key) { previewKey = nil; editRequest = nil; messageEdit = ComposerMessageEdit() }
         .onChange(of: messageEdit.post?.id) { old, new in
             if old != nil, new == nil, active?.id == item.id { beginEditing(item) }
         }
         .onChange(of: store.draftText(in: key)) { _, text in
             if !text.isEmpty { editRequest = nil }
+            if text.isEmpty, previewKey == key { previewKey = nil }
         }
         .modifier(EditLastMessage(store: store, channelID: item.channel.id, rootID: rootID, request: $editRequest, edit: messageEdit))
     }
@@ -570,19 +580,28 @@ struct InboxView: View {
     }
 
     private func replyRow(_ item: InboxItem, key: String, rootID: String?) -> some View {
-        HStack(spacing: 8) {
-            InboxReplyField(text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
-                            store: store, channelID: item.channel.id,
-                            placeholder: rootID == nil ? "Reply to \(item.title)…" : "Reply in thread…",
-                            focusRequest: editingID == item.id ? focusRequest : nil,
-                            // AppKit can report editing changes while SwiftUI is updating the card.
-                            onBegin: { Task { @MainActor in editingID = item.id } },
-                            onEnd: { Task { @MainActor in if editingID == item.id { editingID = nil } } },
-                            escape: endEditing,
-                            editLast: { editRequest = UUID() },
-                            submit: { read in send(item, key: key, rootID: rootID, read: read) })
-            ComposerPreviewButton(text: store.draftText(in: key))
-            let empty = store.draftRequiresMattermost(in: key)
+        let previewing = previewKey == key
+        let text = store.draftText(in: key)
+        return HStack(spacing: 8) {
+            if previewing {
+                ComposerPreview(text: text)
+            } else {
+                InboxReplyField(text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
+                                store: store, channelID: item.channel.id, rootID: rootID, posts: item.mentionPosts,
+                                placeholder: rootID == nil ? "Reply to \(item.title)…" : "Reply in thread…",
+                                focusRequest: editingID == item.id ? focusRequest : nil,
+                                // AppKit can report editing changes while SwiftUI is updating the card.
+                                onBegin: { Task { @MainActor in editingID = item.id } },
+                                onEnd: { Task { @MainActor in if editingID == item.id { editingID = nil } } },
+                                escape: endEditing,
+                                editLast: { editRequest = UUID() },
+                                submit: { read in send(item, key: key, rootID: rootID, read: read) })
+            }
+            ComposerPreviewButton(text: text, previewing: Binding(get: { previewKey == key }, set: { show in
+                if show { previewKey = key }
+                else { beginEditing(item) }
+            }))
+            let empty = previewing || store.draftRequiresMattermost(in: key)
                 || (store.draftText(in: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     && store.draftFileIDs(in: key).isEmpty && store.attachments.staged(for: key).isEmpty)
             Button { send(item, key: key, rootID: rootID, read: false) } label: {
@@ -594,7 +613,7 @@ struct InboxView: View {
             .help("Return to send · ⌘Return to send and mark read")
         }
         .padding(.leading, 16).padding(.trailing, 7).padding(.vertical, 7)
-        .glassEffect(.regular, in: Capsule())
+        .glassEffect(.regular, in: .rect(cornerRadius: 21))
     }
 
     // MARK: Quiet channels and the caught-up state
@@ -641,7 +660,10 @@ struct InboxView: View {
         }
     }
     private func send(_ item: InboxItem, key: String, rootID: String?, read: Bool) {
-        let text = store.draftText(in: key)
+        guard previewKey != key else { return }
+        let draft = store.draftText(in: key)
+        let text = ComposerToken.finishingSmiley(in: draft)
+        if text != draft { store.setDraftText(text, in: key) }
         Task { await inbox.reply(text, to: item, markRead: read, draftKey: key, threadRootID: rootID) }
     }
 
@@ -654,6 +676,7 @@ struct InboxView: View {
 
     private func beginEditing(_ item: InboxItem) {
         if composerID != item.id { threadTarget = nil }
+        previewKey = nil
         selection.focusedID = item.id
         focusRequest += 1
         composerID = item.id
@@ -715,5 +738,13 @@ struct InboxView: View {
 private extension InboxKind {
     var short: String {
         switch self { case .direct: "Direct"; case .following: "Channels"; case .thread: "Threads"; case .mentions: "Mentions" }
+    }
+}
+
+
+private extension InboxItem {
+    var mentionPosts: [MMPost] {
+        guard let root else { return posts }
+        return [root] + posts
     }
 }

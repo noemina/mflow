@@ -7,6 +7,78 @@ import XCTest
 
 final class ChatStoreTests: XCTestCase {
     @MainActor
+    func testQuickReactionRanking() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = ReactionState(userID: "me", defaults: defaults)
+        XCTAssertEqual(state.quick, ["thumbsup", "heart", "eyes"])
+        let now = Date.now
+        for _ in 0..<3 { state.record("heart", at: now.addingTimeInterval(-28 * 86400)) }
+        state.record("party-parrot", at: now.addingTimeInterval(-60))
+        state.record("+1", at: now)
+        state.record("thumbsup", at: now)
+        XCTAssertEqual(state.quick, ["thumbsup", "party-parrot", "heart"])
+        XCTAssertEqual(ReactionState(userID: "me", defaults: defaults).quick, state.quick)
+        XCTAssertEqual(ReactionState(userID: "other", defaults: defaults).quick, ["thumbsup", "heart", "eyes"])
+    }
+
+    @MainActor
+    func testOptimisticReactions() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = ReactionState(userID: "me", defaults: defaults)
+        let post: MMPost = try PresentationFixture.decode(PresentationFixture.post("handbook", "sam", "Hi", 0))
+        var rows = [post]
+        let concurrent = post.settingReaction("heart", userID: "other", added: true)
+        do {
+            try await state.set("+1", on: post.id, added: true) { _ in
+                XCTAssertEqual(state.overlay.displaying(post).reactions.count, 2)
+                XCTAssertEqual(state.overlay.displaying(concurrent).reactions.count, 3)
+                throw URLError(.notConnectedToInternet)
+            } commit: { _ in XCTFail("Failed writes must not commit") }
+            XCTFail("Expected a failed request")
+        } catch is URLError {}
+        XCTAssertEqual(state.overlay.displaying(concurrent), concurrent)
+        XCTAssertNil(defaults.data(forKey: "quickReactions.me"))
+
+        var writes: [Bool] = []
+        try await state.set("eyes", on: post.id, added: true) { added in
+            writes.append(added)
+            if added {
+                XCTAssertEqual(state.overlay.displaying(post).reactions.count, 2)
+                try await state.set("eyes", on: post.id, added: false) { _ in XCTFail("Writes must serialize") }
+                    commit: { _ in XCTFail("Only the original writer commits") }
+                XCTAssertEqual(state.overlay.displaying(post), post)
+            } else {
+                XCTAssertEqual(state.overlay.displaying(rows[0]), post)
+            }
+        } commit: { $0.apply(to: &rows) }
+        XCTAssertEqual(writes, [true, false])
+        XCTAssertEqual(rows, [post])
+        try await state.set("rocket", on: post.id, added: true) { _ in } commit: { $0.apply(to: &rows) }
+        XCTAssertEqual(state.quick.first, "rocket")
+        XCTAssertEqual(rows[0].reactions.count, 2)
+    }
+
+    @MainActor
+    func testMessagePermalinkDetectionAndImageFallback() throws {
+        let id = "abcdefghijklmnopqrstuvwxyz"
+        let link = "https://mattermost.web.cern.ch/ops/pl/" + id
+        XCTAssertEqual(MessagePermalink.ids(in: "See [this](\(link)) or \(link)."), [id])
+        XCTAssertEqual(MessagePermalink.ids(in: "`\(link)`"), [])
+        XCTAssertEqual(MessagePermalink.ids(in: link.replacingOccurrences(of: ".ch/", with: ".ch.invalid/")), [])
+        XCTAssertEqual(MessagePermalink.ids(in: link + "/more"), [])
+        XCTAssertEqual(MessagePermalink.ids(in: link.replacingOccurrences(of: "/ops/", with: "/_redirect/")), [id])
+        let image = MessageInline.attributed("![Bird GIF](https://example.org/bird.gif)")
+        XCTAssertEqual(image.runs.first?.link?.absoluteString, "https://example.org/bird.gif")
+        XCTAssertTrue(InboxStore.isCancellation(URLError(.cancelled)))
+        XCTAssertTrue(InboxStore.isCancellation(CancellationError()))
+        XCTAssertFalse(InboxStore.isCancellation(URLError(.timedOut)))
+    }
+
+    @MainActor
     func testPresenceBatchAndLiveChange() async throws {
         let client = try client(steps: [
             Step("POST", "users/status/ids", [["user_id": "a", "status": "online"], ["user_id": "b", "status": "away"]])
@@ -105,11 +177,14 @@ final class ChatStoreTests: XCTestCase {
         store.draft = "A different conversation"
         store.select("c1")
         XCTAssertEqual(store.draft, "My reply")
-        await store.send()
+        var accepted: [ChatStore.Submission] = []
+        await store.send { accepted.append($0) }
+        XCTAssertTrue(accepted.isEmpty)
         XCTAssertNotNil(store.errorMessage)
         XCTAssertTrue(deliveries.isEmpty)
         XCTAssertEqual(store.draft, "My reply")
-        await store.send()
+        await store.send { accepted.append($0) }
+        XCTAssertEqual(accepted, [.delivered("p2")])
         XCTAssertEqual(store.draft, "")
         XCTAssertEqual(store.posts.map(\.id), ["p2"])
         XCTAssertEqual(deliveries, store.posts, "Other windows receive the confirmed post without a socket echo.")
@@ -195,7 +270,11 @@ final class ChatStoreTests: XCTestCase {
         try await first.connect(connection)
         await first.reloadChannels()
         first.draft = "Still editing"
-        _ = try await first.submit(text: "Queued reply", channelID: "c1", rootID: "thread", key: nil, id: "stable")
+        var accepted: [ChatStore.Submission] = []
+        _ = try await first.submit(text: "Queued reply", channelID: "c1", rootID: "thread", key: nil, id: "stable") {
+            accepted.append($0)
+        }
+        XCTAssertEqual(accepted, [.queued("stable")])
         let saved = try XCTUnwrap(disk.load("me"))
         XCTAssertEqual(saved.drafts["c1"]?.text, "Still editing")
         XCTAssertEqual(saved.outbox.first?.rootID, "thread")
@@ -691,5 +770,60 @@ extension ChatStoreTests {
         XCTAssertEqual(store.draftText(in: "c1"), "@all hello")
         XCTAssertTrue(store.queuedMessages.isEmpty)
         XCTAssertNil(store.errorMessage)
+    }
+}
+
+private final class InlineGIFFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+        let gif = Data(base64Encoded: "R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQABQAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBDwABACwAAAAABAAEAIEAAP8AAAAAAAAAAAAICQABCBxIsCCAgAA7")!
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/gif"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: gif)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension ChatStoreTests {
+    @MainActor
+    func testExternalGIFPreviewAndHostPolicy() async throws {
+        let url = try XCTUnwrap(URL(string: "https://media1.giphy.com/media/birds/giphy.gif?x=1"))
+        let markdown = "[![Bird GIF](\(url))](https://giphy.com/birds)"
+        XCTAssertEqual(MessageInline.gifURLs(in: markdown), [url])
+        XCTAssertEqual(MessageInline.gifURLs(in: "![Bird GIF](\(url))"), [url])
+        XCTAssertEqual(MessageInline.gifURLs(in: "![](\(url))"), [url])
+        XCTAssertTrue(MessageInline.gifURLs(in: "`\(markdown)`").isEmpty)
+        XCTAssertEqual(MessageInline.gifURLs(in: "\(url)"), [url])
+        XCTAssertTrue(MessageInline.gifURLs(in: "`\(url)`").isEmpty)
+        XCTAssertTrue(MessageInline.gifURLs(in: "https://media.tenor.com.evil.invalid/birds.gif").isEmpty)
+        XCTAssertTrue(MessageInline.gifURLs(in: "http://media.tenor.com/birds.gif").isEmpty)
+        let post = MMPost(pendingID: "gif", channelID: "chat", userID: "alex", message: markdown, rootID: nil, createdAt: .now)
+        XCTAssertFalse(NativeMessageCell.supports(post))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [InlineGIFFixture.self]
+        let loader = InlineGIFLoader(configuration: configuration)
+        let artwork = try await loader.load(url)
+        XCTAssertEqual(artwork.frames.count, 2)
+        XCTAssertEqual(artwork.duration, 0.2, accuracy: 0.001)
+        let cached = try await loader.load(url)
+        XCTAssertTrue(artwork === cached)
+    }
+
+    @MainActor
+    func testCustomStatusAndExpiration() throws {
+        func person(_ raw: String) throws -> MMUser {
+            let data = try JSONSerialization.data(withJSONObject: ["id": "alex", "username": "alex", "props": ["customStatus": raw]])
+            return try JSONDecoder().decode(MMUser.self, from: data)
+        }
+        let user = try person(#"{"emoji":"coffee","text":"On break","expires_at":"2099-04-01T12:00:00.000Z"}"#)
+        XCTAssertEqual(user.customStatus?.summary, "☕ On break")
+        XCTAssertEqual(try JSONDecoder().decode(MMUser.self, from: JSONEncoder().encode(user)), user)
+        XCTAssertNil(try person(#"{"emoji":"coffee","expires_at":"2020-04-01T12:00:00Z"}"#).customStatus)
+        XCTAssertNil(try person("malformed").customStatus)
+        XCTAssertEqual(try person(#"{"text":"Working","expires_at":"0001-01-01T00:00:00Z"}"#).customStatus?.text, "Working")
     }
 }

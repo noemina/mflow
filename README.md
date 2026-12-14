@@ -45,6 +45,8 @@ The count is the last locally synced Inbox count. For sends, the helper opens MF
 
 ## Project and signing
 
+Run `just publish-release` to test, sign and notarize the committed app, then tag its marketing version and publish a GitHub Release. See [local release setup](Design/github-releases.md#local-release). For a local build without publishing, use `just release`.
+
 `Package.swift` defines the UI-independent Swift 6 `MFlowCore` library, which still supports macOS 14. The XcodeGen spec in `project.yml` defines the app, its tests, helper and Share extension. Edit the spec and run `just generate` to regenerate the project. `just open` opens it in Xcode.
 
 `Config/Version.xcconfig` supplies the version, build number and bundle ID `com.paulgessinger.MFlow`. Xcode signs the app and its helpers with an Apple Development identity for team `ZHKJ4NHK6F`. The sandboxed app has outgoing network and user-selected file access. It exchanges send requests with its signed helpers through a shared app group. The session token stays in the app’s Keychain entry.

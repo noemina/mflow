@@ -23,6 +23,7 @@ final class ChannelReadReceiptTests: XCTestCase {
         store.select(channel.id)
         await store.reloadPosts()
         var snapshot = store.inbox.snapshot
+        snapshot.memberships["science"]?.lastViewedAt = Date(timeIntervalSince1970: 3)
         snapshot.threads["post1"] = try PresentationFixture.decode(["id": "post1", "post": ReadReceiptTransport.post(1),
             "last_viewed_at": 1000, "last_reply_at": 3000, "unread_replies": 2])
         snapshot.threadTeams["post1"] = "lab"
@@ -59,6 +60,10 @@ final class ChannelReadReceiptTests: XCTestCase {
         let scroll = try XCTUnwrap(transcript(in: XCTUnwrap(window.contentView)))
         let table = try XCTUnwrap(scroll.documentView as? NSTableView)
         XCTAssertGreaterThan(table.bounds.height, scroll.contentSize.height)
+        let reply = try XCTUnwrap((1..<table.numberOfRows).first { table.rect(ofRow: $0).height > scroll.contentSize.height })
+        let dividerHeight = NSHostingView(rootView: UnreadMessagesDivider()).fittingSize.height
+        XCTAssertEqual(table.rect(ofRow: reply - 1).height, dividerHeight, accuracy: 1,
+                       "The divider belongs immediately before the first unread inline reply")
         table.scrollRowToVisible(0)
         try await Task.sleep(for: .milliseconds(750))
         XCTAssertTrue(receipts().isEmpty, "Seeing only an older reply must not clear the thread")
@@ -71,6 +76,8 @@ final class ChannelReadReceiptTests: XCTestCase {
         }
         XCTAssertEqual(receipts(), ["3000"])
         XCTAssertEqual(store.inbox.unreadThreadReplies(in: channel), 0)
+        XCTAssertEqual(table.rect(ofRow: reply - 1).height, dividerHeight, accuracy: 1,
+                       "The opening divider stays put when the thread receipt clears the badge")
     }
 
     func testWarmReturnRefreshesTheLatestPageAndOnlyReadsAfterReturning() async throws {
@@ -125,8 +132,10 @@ final class ChannelReadReceiptTests: XCTestCase {
         store.select("science")
         try await wait { store.hasLoadedTimeline && message("Post 2", in: content) != nil }
         XCTAssertTrue(message("Post 1", in: content) === first)
-        try await wait { receipts() == ["science"] }
-        XCTAssertEqual(store.inbox.memberships["science"]?.lastViewedAt, Date(timeIntervalSince1970: 2))
+        // The transport records the request before the client applies its response.
+        try await wait {
+            receipts() == ["science"] && store.inbox.memberships["science"]?.lastViewedAt == Date(timeIntervalSince1970: 2)
+        }
     }
 
     func testMarkingAnOpenChannelUnreadSurvivesDepartureAndClearsOnReturn() async throws {

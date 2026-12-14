@@ -1,5 +1,30 @@
 import Foundation
 
+public struct MMCustomStatus: Codable, Hashable, Sendable {
+    public let emoji: String
+    public let text: String
+    public let expiresAt: Date?
+
+    private enum CodingKeys: String, CodingKey { case emoji, text, expiresAt = "expires_at", duration }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        emoji = try fields.decodeIfPresent(String.self, forKey: .emoji)?.trimmingCharacters(in: CharacterSet(charactersIn: ": ")) ?? ""
+        text = try fields.decodeIfPresent(String.self, forKey: .text)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let value = try fields.decodeIfPresent(String.self, forKey: .expiresAt), !value.hasPrefix("0001-"),
+           try fields.decodeIfPresent(String.self, forKey: .duration) != "dont_clear" {
+            expiresAt = (try? Date(value, strategy: .iso8601)) ?? (try? Date(value, strategy: .iso8601.time(includingFractionalSeconds: true)))
+        } else { expiresAt = nil }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(emoji, forKey: .emoji)
+        try fields.encode(text, forKey: .text)
+        try fields.encodeIfPresent(expiresAt?.ISO8601Format(), forKey: .expiresAt)
+    }
+}
+
 public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     public let id: String
     public let username: String
@@ -11,6 +36,29 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     public let isBot: Bool?
     public let roles: String?
     private let timezone: [String: String]?
+    private let props: ProfileProps?
+
+    // Mattermost nests a JSON string inside props. Ignore malformed statuses and
+    // avoid retaining unrelated properties in the local profile cache.
+    private struct ProfileProps: Codable, Hashable, Sendable {
+        let status: MMCustomStatus?
+        enum CodingKeys: String, CodingKey { case status = "customStatus" }
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            let raw = try? fields.decode(String.self, forKey: .status)
+            status = raw.flatMap { try? JSONDecoder().decode(MMCustomStatus.self, from: Data($0.utf8)) }
+        }
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            if let status { try fields.encode(String(decoding: JSONEncoder().encode(status), as: UTF8.self), forKey: .status) }
+        }
+    }
+
+    public var customStatus: MMCustomStatus? {
+        guard let status = props?.status, !status.emoji.isEmpty || !status.text.isEmpty,
+              status.expiresAt.map({ $0 > .now }) ?? true else { return nil }
+        return status
+    }
 
     public var localTimeZone: TimeZone? {
         let key = timezone?["useAutomaticTimezone"] == "false" ? "manualTimezone" : "automaticTimezone"
@@ -40,7 +88,7 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, username, nickname, email, position, roles, timezone
+        case id, username, nickname, email, position, roles, timezone, props
         case isBot = "is_bot"
         case firstName = "first_name"
         case lastName = "last_name"
@@ -150,7 +198,7 @@ public struct MMPost: Codable, Identifiable, Hashable, Sendable {
     private let pinned: Bool?
     private let postType: String?
     private let attachmentIDs: [String]?
-    private let metadata: Metadata?
+    private var metadata: Metadata?
     private let props: [String: MMJSONValue]?
     public var rootID: String { root ?? "" }
     public var isDeleted: Bool { (deletedAt?.timeIntervalSince1970 ?? 0) != 0 }
@@ -162,6 +210,14 @@ public struct MMPost: Codable, Identifiable, Hashable, Sendable {
     public var files: [MMFile] { metadata?.files ?? [] }
     public var reactions: [MMReaction] { metadata?.reactions ?? [] }
     public var properties: [String: MMJSONValue] { props ?? [:] }
+
+    public func settingReaction(_ name: String, userID: String, added: Bool) -> MMPost {
+        let reaction = MMReaction(userID: userID, emojiName: name)
+        guard reactions.contains(reaction) != added else { return self }
+        var copy = self
+        copy.metadata = Metadata(files: metadata?.files, reactions: added ? reactions + [reaction] : reactions.filter { $0 != reaction })
+        return copy
+    }
 
     public init(pendingID: String, channelID: String, userID: String, message: String, rootID: String?, createdAt: Date) {
         self.id = pendingID

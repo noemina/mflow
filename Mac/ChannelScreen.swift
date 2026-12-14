@@ -8,6 +8,7 @@ extension EnvironmentValues {
     @Entry var transcriptReplacement: TranscriptReplacement? = nil
     @Entry var eagerTranscript: Bool? = nil
     @Entry var benchmarkLiveControls = false
+    @Entry var benchmarkDockedComposer = false
 }
 #endif
 
@@ -91,6 +92,7 @@ struct ChannelScreen: View {
     #if MFLOW_TRANSCRIPT_BENCHMARK
     @Environment(\.transcriptReplacement) private var transcriptReplacement
     @Environment(\.eagerTranscript) private var eagerTranscript
+    @Environment(\.benchmarkDockedComposer) private var benchmarkDockedComposer
     #endif
     let store: ChatStore
     let channel: MMChannel
@@ -153,7 +155,6 @@ struct ChannelScreen: View {
     @State private var loadingNewer = false
     @State private var nearBottom = true
     @State private var showNew = false
-    @State private var sentFromComposer: String?
 
     init(store: ChatStore, channel: MMChannel, independent: Bool,
          targetPostID: String? = nil, inspectedThread: Binding<String?>? = nil, mount: ChannelMount? = nil) {
@@ -311,7 +312,6 @@ struct ChannelScreen: View {
             } else {
                 positioned = false
                 latestAtOpening = nil
-                sentFromComposer = nil
             }
         }
         .onChange(of: SidebarChannelActivity(channel: channel, inbox: store.inbox), initial: true) { previous, activity in
@@ -334,6 +334,9 @@ struct ChannelScreen: View {
         .environment(\.messageTeamID, channel.teamID)
         .task(id: reloadID) {
             if independent { await refreshIndependent() }
+        }
+        .onReceive(store.reactions.confirmed) { change in
+            if independent { change.apply(to: &localPosts) }
         }
         .onReceive(store.sentPosts) { post in
             guard independent, independentAnchor == nil, post.channelID == channel.id else { return }
@@ -420,6 +423,8 @@ struct ChannelScreen: View {
                     else { LazyVStack(alignment: .leading, spacing: 0) { content } }
                 }.padding(.horizontal, 8)
             }.defaultScrollAnchor(.bottom, for: .initialOffset).transcriptHoverViewport(active: active)
+        } else if benchmarkDockedComposer {
+            table.docked.transcriptHoverViewport(active: active, native: true)
         } else { table.transcriptHoverViewport(active: active, native: true) }
         #else
         table.transcriptHoverViewport(active: active, native: true)
@@ -433,9 +438,7 @@ struct ChannelScreen: View {
         let roots = timelineCache.roots(in: allPosts)
         let timelinePosts = expandThreads ? allPosts : roots
         let queued = !active || viewingHistory ? [] : store.queuedPosts(in: channel.id, rootID: nil, excluding: allPosts)
-        let markedIDs = unreadRows.map { Set($0.messages.map(\.id)) }
-        let firstUnread = firstUnreadRoot(in: roots, identified: markedIDs)
-        let firstUnreadID = firstUnread?.id
+        let firstUnreadID = firstUnread(in: timelinePosts, activity: unreadRows)?.id
         let target = selectedAnchor.flatMap { id in allPosts.first { $0.id == id } }
         let targetRow = target.flatMap { post in
             expandThreads || post.rootID.isEmpty ? post : roots.first { $0.id == post.rootID }
@@ -450,7 +453,7 @@ struct ChannelScreen: View {
         let threads = timelineCache.threads(in: allPosts, unread: unreadByRoot)
         let rows = showFullTimeline || viewingHistory || targetRow != nil ? allRows[...]
             : ChannelTimelineRow.openingRows(allRows, unread: firstUnreadID, threads: unreadByRoot, keeping: firstPresentedID)
-        let cachedTarget = OpeningTarget(unread: firstUnreadID, threads: openingThreads, roots: timelinePosts)
+        let cachedTarget = OpeningTarget(unread: firstUnreadID, threads: openingThreads, roots: roots)
         let _ = opening.record("timeline rows prepared")
         if timelinePosts.isEmpty && queued.isEmpty && ((independent && loading) || (!independent && store.isLoadingPosts)) {
             TranscriptLoadingView()
@@ -513,15 +516,9 @@ struct ChannelScreen: View {
                 .onChange(of: posts.last?.id, initial: true) { old, new in
                     guard new != nil else { return }
                     guard selectedAnchor == nil else { return }
-                    if old != new, positioned, !viewingHistory, nearBottom || new == sentFromComposer {
+                    if old != new, positioned, !viewingHistory, nearBottom {
                         scrollPosition.bottom()
                     } else if old != new, positioned, !viewingHistory { showNew = true }
-                }
-                .onChange(of: queued.last?.id, initial: true) { _, id in
-                    if id != nil, sending { scrollPosition.bottom() }
-                }
-                .onChange(of: sentFromComposer) { _, id in
-                    if id != nil { scrollPosition.bottom() }
                 }
                 .onChange(of: target?.rootID, initial: true) { _, root in
                     guard !expandThreads, let root, !root.isEmpty else { return }
@@ -561,8 +558,9 @@ struct ChannelScreen: View {
             })
         }
         let selected = thread.wrappedValue
+        let reactions = store.reactions.overlay
         for row in rows {
-            let post = posts[row.index]
+            let post = reactions.displaying(posts[row.index])
             let prior = row.index > 0 && row.id != rows.first?.id ? posts[row.index - 1] : nil
             let unread = post.id == firstUnread
             if unread { items.append(TranscriptItem(.unread(post.id)) { UnreadMessagesDivider() }) }
@@ -581,7 +579,7 @@ struct ChannelScreen: View {
             })
         }
         for entry in queued {
-            items.append(TranscriptItem(.queued(entry.id)) { QueuedTranscriptRow(entry: entry, store: store).padding(10) })
+            items.append(.queued(entry, after: posts.last, store: store))
         }
         items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 8) })
         if viewingHistory && !reachedHistoryEnd {
@@ -626,10 +624,10 @@ struct ChannelScreen: View {
 
     private func pagingAnchor(for post: MMPost) -> String {
         guard post.isMembershipNotice else { return post.id }
-        let roots = expandThreads ? posts : ThreadSummary.roots(in: posts)
-        guard let index = roots.firstIndex(where: { $0.id == post.id }) else { return post.id }
-        let firstUnreadID = firstUnreadRoot(in: roots, identified: unreadRows.map { Set($0.messages.map(\.id)) })?.id
-        let rows = ChannelTimelineRow.rows(in: roots, firstUnreadID: firstUnreadID, expandedIDs: expandedMembershipIDs)
+        let timelinePosts = expandThreads ? posts : ThreadSummary.roots(in: posts)
+        guard let index = timelinePosts.firstIndex(where: { $0.id == post.id }) else { return post.id }
+        let firstUnreadID = firstUnread(in: timelinePosts, activity: unreadRows)?.id
+        let rows = ChannelTimelineRow.rows(in: timelinePosts, firstUnreadID: firstUnreadID, expandedIDs: expandedMembershipIDs)
         return rows.last(where: { $0.index <= index })?.id ?? post.id
     }
 
@@ -652,18 +650,7 @@ struct ChannelScreen: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 3) {
-            let typing = store.typingPeople(in: channel.id)
-            if !typing.isEmpty {
-                HStack(spacing: 3) {
-                    ForEach(typing) { person in
-                        Text(verbatim: person.displayName).lineLimit(1).authorLink(person.id)
-                        if person.id != typing.last?.id { Text(",") }
-                    }
-                    Text("typing…")
-                }
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 2)
-                    .background(.regularMaterial, in: Capsule())
-            }
+            TypingIndicator(people: store.typingPeople(in: channel.id))
             ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
                             placeholder: "Message \(title)", text: composerText,
                             isSending: sending || store.isSubmittingDraft(draftKey), send: submit,
@@ -730,7 +717,7 @@ struct ChannelScreen: View {
             guard loaded else { return }
             let latestRoot = posts.last(where: { $0.rootID.isEmpty })
             latestAtOpening = latestRoot?.createdAt ?? .distantPast
-            if latestRoot == nil && targetPostID == nil { positioned = true }
+            if latestRoot == nil && targetPostID == nil && (!expandThreads || posts.isEmpty) { positioned = true }
         }
         .onChange(of: posts.last(where: { $0.rootID.isEmpty })?.createdAt) { previous, latest in
             guard let latestAtOpening, let latest, latest > max(latestAtOpening, previous ?? .distantPast),
@@ -858,22 +845,28 @@ struct ChannelScreen: View {
         if !Task.isCancelled { searching = false }
     }
 
-    private func firstUnreadRoot(in roots: [MMPost], identified: Set<String>?) -> MMPost? {
-        guard let boundary = readBoundary, boundary.timeIntervalSince1970 > 0 else { return nil }
-        guard var index = roots.firstIndex(where: { post in
-            guard post.userID != store.user?.id, post.createdAt > boundary else { return false }
+    private func firstUnread(in timeline: [MMPost], activity: UnreadActivityRows?) -> MMPost? {
+        // Followed threads have their own read cursors. Keep the opening reply IDs
+        // even after viewing an inline reply clears its thread's unread badge.
+        let identified = activity?.unreadPostIDs
+        let boundary = readBoundary.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        guard boundary != nil || (expandThreads && identified?.isEmpty == false) else { return nil }
+        guard var index = timeline.firstIndex(where: { post in
+            guard post.userID != store.user?.id else { return false }
+            if !post.rootID.isEmpty { return identified?.contains(post.id) == true }
+            guard let boundary, post.createdAt > boundary else { return false }
             guard let identified else { return true }
             return identified.contains(post.id) || additionalUnreadIDs.contains(post.id)
         }) else { return nil }
         // A run of membership notices has one disclosure row. Keep it together
         // when the first notice after the read boundary is our own join or leave.
-        if roots[index].isMembershipNotice {
-            while index > 0, roots[index - 1].isMembershipNotice, roots[index - 1].createdAt > boundary,
-                  Calendar.current.isDate(roots[index - 1].createdAt, inSameDayAs: roots[index].createdAt) {
+        if let boundary, timeline[index].isMembershipNotice {
+            while index > 0, timeline[index - 1].isMembershipNotice, timeline[index - 1].createdAt > boundary,
+                  Calendar.current.isDate(timeline[index - 1].createdAt, inSameDayAs: timeline[index].createdAt) {
                 index -= 1
             }
         }
-        return roots[index]
+        return timeline[index]
     }
 
     private enum OpeningTarget: Equatable {
@@ -899,8 +892,9 @@ struct ChannelScreen: View {
     }
 
     private func positionOnOpen() async {
-        let rows = timelineCache.roots(in: posts)
-        var anchor = firstUnreadRoot(in: rows, identified: unreadRows.map { Set($0.messages.map(\.id)) })
+        let roots = timelineCache.roots(in: posts)
+        let rows = expandThreads ? posts : roots
+        var anchor = firstUnread(in: rows, activity: unreadRows)
         var fetchedContext: [MMPost] = []
         if let boundary = readBoundary, boundary.timeIntervalSince1970 > 0 {
             let hasOlder = independent ? localCanPage : store.canLoadOlder
@@ -912,8 +906,9 @@ struct ChannelScreen: View {
                     try Task.checkCancellation()
                     guard !positioned, targetPostID == nil, selectedAnchor == nil, store.client === client else { return }
                     opening.record("unread context ready")
-                    let contextIDs = unreadRequest.map { Set(UnreadActivityRows(request: $0, posts: context).messages.map(\.id)) }
-                    if let firstUnread = firstUnreadRoot(in: ThreadSummary.roots(in: context), identified: contextIDs) {
+                    let activity = unreadRequest.map { UnreadActivityRows(request: $0, posts: context) }
+                    let contextRows = expandThreads ? context : ThreadSummary.roots(in: context)
+                    if let firstUnread = firstUnread(in: contextRows, activity: activity) {
                         if !rows.contains(where: { $0.id == firstUnread.id }) {
                             if independent {
                                 independentAnchor = firstUnread.id
@@ -930,9 +925,9 @@ struct ChannelScreen: View {
             }
         }
         guard !Task.isCancelled, !positioned, targetPostID == nil else { return }
-        latestAtOpening = rows.last?.createdAt ?? .distantPast
+        latestAtOpening = roots.last?.createdAt ?? .distantPast
         positioned = true
-        applyOpeningTarget(OpeningTarget(unread: anchor?.id, threads: remainingOpeningThreads(in: unreadRows), roots: rows))
+        applyOpeningTarget(OpeningTarget(unread: anchor?.id, threads: remainingOpeningThreads(in: unreadRows), roots: roots))
         opening.record("final position applied")
         if !fetchedContext.isEmpty { await store.resolveAuthors(fetchedContext) }
     }
@@ -1034,20 +1029,21 @@ struct ChannelScreen: View {
                 Task { await store.reloadPosts() }
             }
         }
-        scrollPosition.bottom()
-        let sent: MMPost
-        if independent {
-            do { sent = try await store.post(text: store.draftText(in: draftKey), channelID: channel.id, stagingKey: draftKey) }
-            catch is BroadcastCancelled { return }
-            catch { presentationError = error.localizedDescription; return }
-        } else {
-            let selection = store.selectionVersion
-            guard let post = await store.send(), selection == store.selectionVersion else { return }
-            sent = post
+        let selection = store.selectionVersion
+        func accepted(_ submission: ChatStore.Submission) {
+            guard active, independent || selection == store.selectionVersion else { return }
+            showNew = false
+            scrollPosition.reveal(submission)
         }
-        showNew = false
-        sentFromComposer = sent.id
-        scrollPosition.bottom()
+        if independent {
+            do {
+                _ = try await store.post(text: store.draftText(in: draftKey), channelID: channel.id,
+                                         stagingKey: draftKey, accepted: accepted)
+            } catch is BroadcastCancelled { return }
+            catch { presentationError = error.localizedDescription }
+        } else {
+            await store.send(accepted: accepted)
+        }
     }
     private func refreshPins() async {
         pinsError = nil
@@ -1082,9 +1078,12 @@ private struct ConversationHeading: View {
     let subtitle: String
 
     var body: some View {
+        let partner = store.user.flatMap { channel.directPartnerID(for: $0.id) }
+        let custom = partner.flatMap { (store.users[$0] ?? store.inbox.authors[$0])?.customStatus }
+        let heading = title + (custom.map { " " + $0.symbol } ?? "")
         if !embedded {
             let status = presence
-            Color.clear.navigationTitle(title)
+            Color.clear.navigationTitle(heading)
                 .navigationSubtitle(status == nil ? subtitle : "")
                 // The native window subtitle discards foreground styles.
                 .toolbar(removing: status == nil ? nil : .title)
@@ -1092,7 +1091,7 @@ private struct ConversationHeading: View {
                     if let status {
                         ToolbarItem(placement: .navigation) {
                             VStack(alignment: .leading, spacing: 0) {
-                                Text(verbatim: title).font(.headline)
+                                Text(verbatim: heading).font(.headline)
                                 HStack(spacing: 4) {
                                     Circle().fill(status.color).frame(width: 9, height: 9)
                                         .accessibilityHidden(true)
@@ -1101,7 +1100,7 @@ private struct ConversationHeading: View {
                                 }
                             }
                             .lineLimit(1)
-                            .help(title)
+                            .help(custom?.summary ?? title)
                         }
                         .sharedBackgroundVisibility(.hidden)
                     }
@@ -1113,5 +1112,29 @@ private struct ConversationHeading: View {
         guard let me = store.user, let partner = channel.directPartnerID(for: me.id),
               let client = store.client, !store.isOffline else { return nil }
         return store.presence.entry(for: partner, using: client).status
+    }
+}
+
+struct TypingIndicator: View {
+    let people: [MMUser]
+
+    var body: some View {
+        // Only the caption determines the bottom inset, even with several long names.
+        Text("typing…").hidden().padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                if !people.isEmpty {
+                    HStack(spacing: 3) {
+                        ForEach(people) { person in
+                            Text(verbatim: person.displayName).authorLink(person.id)
+                            if person.id != people.last?.id { Text(",") }
+                        }
+                        Text("typing…").fixedSize()
+                    }
+                    .padding(.horizontal, 10).frame(maxHeight: .infinity)
+                    .background(.regularMaterial, in: Capsule())
+                }
+            }
+            .font(.caption).lineLimit(1).foregroundStyle(.secondary)
     }
 }

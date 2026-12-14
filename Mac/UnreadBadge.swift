@@ -15,10 +15,12 @@ struct UnreadBadge: View {
 
     private let kind: Kind
     private let count: Int
+    private let subdued: Bool
     private let compact: Bool
     @Environment(\.colorScheme) private var scheme
 
-    init(_ kind: Kind, count: Int, compact: Bool = false) {
+    init(_ kind: Kind, count: Int, compact: Bool = false, subdued: Bool = false) {
+        self.subdued = subdued
         self.kind = kind
         self.count = count
         self.compact = compact
@@ -40,9 +42,9 @@ struct UnreadBadge: View {
             Text(count, format: .number).monospacedDigit()
         }
         .font(.caption2.weight(compact ? .semibold : .bold))
-        .foregroundStyle(ink)
+        .foregroundStyle(subdued ? Color.secondary : ink)
         .padding(.horizontal, compact ? 4 : 6).padding(.vertical, compact ? 0 : 2)
-        .background(tint, in: Capsule())
+        .background(subdued ? Color.secondary.opacity(0.14) : tint, in: Capsule())
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(description)

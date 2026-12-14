@@ -15,6 +15,10 @@ open: generate
 release products_dir="DerivedData/Build/Products/Release": generate
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Release -destination 'generic/platform=macOS' -derivedDataPath DerivedData CONFIGURATION_BUILD_DIR={{quote(absolute_path(products_dir))}} build | xcbeautify
 
+# Test and notarize HEAD, then tag the built version and publish it on GitHub.
+publish-release:
+    python3 Scripts/publish-release.py
+
 # Build the signed Release app, quit MFlow if running, and install it.
 install: release
     if [[ -n "$(lsappinfo find bundleid=com.paulgessinger.MFlow)" ]]; then osascript -e 'tell application id "com.paulgessinger.MFlow" to quit'; fi
@@ -52,6 +56,12 @@ preview-native-scroll: (_benchmark "TranscriptScrollBenchmarkTests/testNativePre
 # Measure just the integrated transcript with anonymized local message layouts.
 benchmark-scroll-production pass="app": (_benchmark \
     ("TranscriptScrollBenchmarkTests/testCachedProduction" \
+    + (if pass == "app" { "" } else if pass == "display" { "Display" } else { error("Choose app or display") })) \
+    "MFLOW_CACHED_SCROLL_BENCHMARK")
+
+# Compare the docked composer with the floating composer on the same native table.
+benchmark-scroll-composer pass="app": (_benchmark \
+    ("TranscriptScrollBenchmarkTests/testCachedComposer" \
     + (if pass == "app" { "" } else if pass == "display" { "Display" } else { error("Choose app or display") })) \
     "MFLOW_CACHED_SCROLL_BENCHMARK")
 

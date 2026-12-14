@@ -219,6 +219,8 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
     func testCachedControlsDisplay() async throws { try await replay([.production, .liveTable], capture: true) }
     func testCachedProductionDisplay() async throws { try await replay([.production], capture: true) }
     func testCachedProduction() async throws { try await replay([.production], capture: false) }
+    func testCachedComposer() async throws { try await replay([.docked, .production], capture: false) }
+    func testCachedComposerDisplay() async throws { try await replay([.production, .docked], capture: true) }
     func testCachedRenderers() async throws { try await replay(ScrollRenderer.comparison, capture: false) }
     func testCachedRenderersReverse() async throws { try await replay(ScrollRenderer.comparison.reversed(), capture: false) }
     func testCachedDisplay() async throws { try await replay(ScrollRenderer.comparison, capture: true) }
@@ -306,6 +308,7 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
         let host = NSHostingController(rootView: ConversationView(store: store)
             .environment(\.transcriptReplacement, replacement)
             .environment(\.benchmarkLiveControls, renderer == .liveTable)
+            .environment(\.benchmarkDockedComposer, renderer == .docked)
             .environment(\.eagerTranscript, renderer == .eager ? true : renderer == .lazy ? false : nil)
             .attachmentPreview(attachments).environment(store.emoji))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1050, height: 650),
@@ -324,7 +327,8 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
             repeat {
                 host.view.layoutSubtreeIfNeeded()
                 if let scroll = transcript(in: host.view), let document = scroll.documentView,
-                   document.bounds.height > distance, document.bounds.height - scroll.contentView.bounds.maxY <= 2 {
+                   document.bounds.height > distance,
+                   document.bounds.height + scroll.contentInsets.bottom - scroll.contentView.bounds.maxY <= 2 {
                     break
                 }
                 try await Task.sleep(for: .milliseconds(5))
@@ -343,11 +347,12 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
         XCTAssertTrue(document.isFlipped)
         XCTAssertEqual(host.view.bounds.width, 1050, accuracy: 1)
         let openDelta = footprintMB() - initialMB
-        // SwiftUI includes the composer safe area in its clip view. AppKit
-        // positions the whole table above it. Restore each view's natural end.
-        let bottomInset = replay == nil ? 0 : max(0, scroll.contentView.bounds.maxY - document.bounds.height)
+        // Native tables use an explicit inset. Other renderers may include
+        // SwiftUI's safe area in their initial scroll offset instead.
+        let bottomInset = renderer == .production || renderer == .liveTable || renderer == .docked
+            ? scroll.contentInsets.bottom : max(0, scroll.contentView.bounds.maxY - document.bounds.height)
         if replay != nil {
-            print("Transcript scroll open renderer=\(renderer.rawValue) ms=\(openMS) deltaMB=\(openDelta) document=\(document.frame.height) viewport=\(scroll.contentView.bounds.size) offset=\(document.bounds.height - scroll.contentView.bounds.maxY)")
+            print("Transcript scroll open renderer=\(renderer.rawValue) ms=\(openMS) deltaMB=\(openDelta) document=\(document.frame.height) viewport=\(scroll.contentView.bounds.size) inset=\(bottomInset) offset=\(document.bounds.height + bottomInset - scroll.contentView.bounds.maxY)")
         }
         let probe = TranscriptFrameProbe(scrolling: true)
         let stream = capture ? try await probe.start(window: window) : nil

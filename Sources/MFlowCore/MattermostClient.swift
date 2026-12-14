@@ -62,6 +62,10 @@ public final class MattermostClient: Sendable {
     }
 
     public func channels(for userID: String, username: String? = nil) async throws -> [MMChannel] {
+        try await channelsWithPartners(for: userID, username: username).channels
+    }
+
+    public func channelsWithPartners(for userID: String, username: String?) async throws -> (channels: [MMChannel], partners: [String: MMUser]) {
         let channels: [MMChannel] = try await get(["users", userID, "channels"])
         let partnerIDs = channels.compactMap { $0.directPartnerID(for: userID) }
         let groupIDs = channels.filter { $0.type == "G" }.map(\.id)
@@ -80,7 +84,7 @@ public final class MattermostClient: Sendable {
         let groupTitles = try await groupDisplayNames(
             channels: channels, groups: groups, partners: partners, userID: userID, username: username
         )
-        return channels.map { channel in
+        let named = channels.map { channel in
             var channel = channel
             let team = teams[channel.teamID]
             channel.teamDisplayName = team?.displayName
@@ -97,6 +101,7 @@ public final class MattermostClient: Sendable {
             if $0.lastPostAt != $1.lastPostAt { return $0.lastPostAt > $1.lastPostAt }
             return $0.id < $1.id
         }
+        return (named, partners)
     }
 
     private func groupDisplayNames(

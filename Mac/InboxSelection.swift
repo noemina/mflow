@@ -40,6 +40,8 @@ struct InboxReplyField: NSViewRepresentable {
     @Binding var text: String
     let store: ChatStore
     let channelID: String
+    var rootID: String? = nil
+    var posts: [MMPost] = []
     let placeholder: String
     let focusRequest: Int?
     let onBegin: () -> Void
@@ -152,7 +154,7 @@ struct InboxReplyField: NSViewRepresentable {
     func updateNSView(_ field: Field, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
-        (field.cell as? ReplyCell)?.editor.configureCompletion(store: store, channelID: channelID)
+        (field.cell as? ReplyCell)?.editor.configureCompletion(store: store, channelID: channelID, rootID: rootID, posts: posts)
         field.placeholderString = placeholder
         field.setAccessibilityLabel(placeholder)
         field.submit = submit

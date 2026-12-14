@@ -607,10 +607,19 @@ final class InboxStore {
             } catch {
                 guard account == generation, !Task.isCancelled else { return }
                 refreshFavorites = true
-                updateLoadIssue(error.localizedDescription)
+                if !Self.isCancellation(error) { updateLoadIssue(error.localizedDescription) }
                 return
             }
         } while refreshAgain && !Task.isCancelled
+    }
+
+    nonisolated static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    private func report(_ error: Error) {
+        guard !Task.isCancelled, !Self.isCancellation(error) else { return }
+        errorMessage = error.localizedDescription
     }
 
     private func updateLoadIssue(_ issue: String?) {
@@ -682,7 +691,7 @@ final class InboxStore {
                 replaceChannelCard(channel, item: item)
                 onChange?()
             } catch {
-                if !Task.isCancelled, self.client === client { errorMessage = error.localizedDescription }
+                if !Task.isCancelled, self.client === client { report(error) }
             }
         }
     }
@@ -755,6 +764,7 @@ final class InboxStore {
             do { teams = Set(try await client.teamIDs(userID: user.id)) }
             catch {
                 try Task.checkCancellation()
+                if isCancellation(error) { throw error }
                 issue = error.localizedDescription
                 teams = Set(previous.threadTeams.values)
             }
@@ -798,7 +808,7 @@ final class InboxStore {
                         state.threadTeams[thread.id] = team
                     }
                 case let .failed(team, error):
-                    if (error as? MattermostError)?.isUnauthorized == true { throw error }
+                    if isCancellation(error) || (error as? MattermostError)?.isUnauthorized == true { throw error }
                     issue = error.localizedDescription
                     if case let MattermostError.http(status, _) = error, [403, 404].contains(status) { deniedTeams.insert(team) }
                 }
@@ -849,7 +859,7 @@ final class InboxStore {
         let cachedFollows = Set(previous.threads.keys)
         if !previous.hasLoadedMemberships { await progress(state, 0, jobs.count) }
         let old = Dictionary(previous.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        await withTaskGroup(of: (Job, InboxItem?, String?).self) { group in
+        try await withThrowingTaskGroup(of: (Job, InboxItem?, String?).self) { group in
             var iterator = jobs.makeIterator()
             func submit(_ job: Job) {
                 group.addTask {
@@ -865,6 +875,7 @@ final class InboxStore {
                             return (job, Self.threadItem(channel: c, thread: t, posts: contents, userID: user.id), nil)
                         }
                     } catch {
+                        if isCancellation(error) { throw error }
                         if case let MattermostError.http(status, _) = error, [403, 404].contains(status) {
                             return (job, nil, error.localizedDescription)
                         }
@@ -888,7 +899,7 @@ final class InboxStore {
             for _ in 0..<min(6, jobs.count) { if let job = iterator.next() { submit(job) } }
             var completed = 0
             var lastPublished = ContinuousClock.now
-            for await (job, item, failure) in group {
+            for try await (job, item, failure) in group {
                 completed += 1
                 if var item {
                     item.sentReplies = old[item.id]?.sentReplies?.filter { $0.createdAt >= item.since }
@@ -974,7 +985,7 @@ final class InboxStore {
             revision += 1
             onChange?()
             if refreshInProgress { refreshAgain = true }
-        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+        } catch { if self.client === client { report(error) } }
     }
 
     func updateKeywords(_ text: String) async {
@@ -986,7 +997,7 @@ final class InboxStore {
             revision += 1
             self.me = updated; keywords = updated.mentionKeys.joined(separator: ", ")
             await refresh(client: client, user: updated, channels: channels)
-        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+        } catch { if self.client === client { report(error) } }
     }
 
     func markRead(_ item: InboxItem, allowUndo: Bool = true) async {
@@ -1061,7 +1072,7 @@ final class InboxStore {
                   }) else { return }
             await viewedLatest(channel: channel, through: unread.last?.createdAt ?? date, visit: visit)
         } catch {
-            if self.client === client, !Task.isCancelled { errorMessage = error.localizedDescription }
+            if self.client === client, !Task.isCancelled { report(error) }
         }
     }
 
@@ -1132,7 +1143,7 @@ final class InboxStore {
             onChange?()
             return .success(())
         } catch {
-            if self.client === client { errorMessage = error.localizedDescription }
+            if self.client === client { report(error) }
             return .failure(error)
         }
     }
@@ -1260,7 +1271,7 @@ final class InboxStore {
             }
             return self.client === client
         } catch {
-            if self.client === client { errorMessage = error.localizedDescription }
+            if self.client === client { report(error) }
             return false
         }
     }
@@ -1273,7 +1284,7 @@ final class InboxStore {
             guard self.client === client else { return }
             snapshot.snoozed[item.id] = date
             onChange?()
-        } catch { if self.client === client { errorMessage = error.localizedDescription } }
+        } catch { if self.client === client { report(error) } }
     }
 
     /// Root posts advance the author's channel read cursor. Thread replies
@@ -1354,7 +1365,7 @@ final class InboxStore {
             if markRead && post.id != post.pendingPostID { await self.markRead(item, allowUndo: false) }
             return true
         } catch is BroadcastCancelled { return false }
-        catch { if generation == account { errorMessage = error.localizedDescription }; return false }
+        catch { if generation == account { report(error) }; return false }
     }
 
     func markAllRead() async {

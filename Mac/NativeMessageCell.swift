@@ -203,6 +203,7 @@ final class NativeMessageCell: NSTableCellView {
     }
 
     private static func inlineText(_ line: String) -> NSMutableAttributedString? {
+        if line.localizedCaseInsensitiveContains(".gif"), !MessageInline.gifURLs(in: line).isEmpty { return nil }
         let text = MessageInline.attributed(line)
         let result = NSMutableAttributedString(string: "")
         for run in text.runs {
@@ -216,6 +217,7 @@ final class NativeMessageCell: NSTableCellView {
             if intent.contains(.emphasized) { face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) }
             var attributes: [NSAttributedString.Key: Any] = [.font: face, .foregroundColor: NSColor.labelColor]
             if let link = run.link {
+                if MessagePermalink.postID(link) != nil { return nil }
                 // Let the selectable field handle web URLs. Workspace references
                 // need the team's navigation context and profile popovers.
                 guard let scheme = link.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) else { return nil }
@@ -298,20 +300,24 @@ final class NativeMessageCell: NSTableCellView {
         timestamp.stringValue = post.createdAt.formatted(date: .omitted, time: .shortened)
         tint = Self.colors[id.utf8.reduce(0) { ($0 + Int($1)) % Self.colors.count }]
         let fallback = "Member " + String(id.prefix(6))
-        updateHeader(name: store.users[id]?.displayName ?? fallback, image: avatars?.userImage(id))
+        updateHeader(name: store.users[id]?.displayName ?? fallback, image: avatars?.userImage(id),
+                     status: store.users[id]?.customStatus)
         // A cell can be recycled while a profile request is still in flight.
         profileTask = Task { [weak self, weak store] in
             let changes = Observations { [weak store] in
-                (store?.users[id]?.displayName ?? fallback, avatars?.userImage(id))
+                (store?.users[id]?.displayName ?? fallback, avatars?.userImage(id), store?.users[id]?.customStatus)
             }
-            for await (name, image) in changes {
+            for await (name, image, status) in changes {
                 guard let self, !Task.isCancelled else { return }
-                self.updateHeader(name: name, image: image)
+                self.updateHeader(name: name, image: image, status: status)
             }
         }
     }
 
-    private func updateHeader(name: String, image: CGImage?) {
+    private func updateHeader(name: String, image: CGImage?, status: MMCustomStatus?) {
+        let plainName = name
+        let name = name + (status.map { " " + $0.symbol } ?? "")
+        author.toolTip = status?.summary
         guard author.title != name || avatar !== image else { return }
         if author.title != name {
             author.title = name
@@ -319,7 +325,7 @@ final class NativeMessageCell: NSTableCellView {
             style.lineBreakMode = .byTruncatingTail
             authorLabel = NSAttributedString(string: name, attributes: [
                 .font: author.font ?? Self.font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
-            let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "," })
+            let words = plainName.split(whereSeparator: { $0.isWhitespace || $0 == "," })
             let letters = words.prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
             initials = NSAttributedString(string: letters.isEmpty ? "?" : letters, attributes: [
                 .font: NSFont.systemFont(ofSize: 30 * 0.37, weight: .semibold), .foregroundColor: NSColor.white])

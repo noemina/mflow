@@ -45,6 +45,7 @@ struct AttachmentThumbnail: View {
     let store: AttachmentStore
     var allowOriginal = true
     var preferPreview = false
+    var fit = true
     @Environment(\.attachmentWindow) private var state
     @Environment(\.inTranscriptTable) private var inTable
     @State private var loading: Task<Void, Never>?
@@ -60,7 +61,7 @@ struct AttachmentThumbnail: View {
         ZStack {
             Rectangle().fill(.background.secondary)
             if let url = store.thumbnailURL(for: file) {
-                AttachmentRaster(url: url, pdf: false)
+                AttachmentRaster(url: url, pdf: false, fit: fit)
             } else {
                 Image(systemName: file.isPDF ? "doc.richtext" : file.isImage ? "photo" : "doc")
                     .font(.title2).foregroundStyle(.secondary)

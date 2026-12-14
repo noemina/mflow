@@ -125,9 +125,6 @@ struct ChannelThread: View {
                         if let openingAnchor { scrollPosition.scrollTo(id: openingAnchor, anchor: .top) }
                         else { scrollPosition.bottom() }
                     }
-                    .onChange(of: queued.last?.id, initial: true) { _, id in
-                        if id != nil, sending { scrollPosition.bottom() }
-                    }
                     .onChange(of: scrollToReplyID) { _, _ in
                         scrollPosition.bottom()
                     }
@@ -152,6 +149,7 @@ struct ChannelThread: View {
                     rememberUnread(in: posts, from: unreadRequest())
                 }
             }
+            .onReceive(store.reactions.confirmed) { change in change.apply(to: &posts) }
             .onReceive(store.sentPosts) { post in
                 guard post.channelID == channel.id, post.rootID == rootID else { return }
                 display(store.merged(posts, [post]))
@@ -171,7 +169,9 @@ struct ChannelThread: View {
     }
     private func transcriptItems(_ transcript: [MMPost], firstUnread: String?, queued: [QueuedMessage]) -> [TranscriptItem] {
         var items: [TranscriptItem] = []
-        for (index, post) in transcript.enumerated() {
+        let reactions = store.reactions.overlay
+        for (index, original) in transcript.enumerated() {
+            let post = reactions.displaying(original)
             let unread = post.id == firstUnread
             if unread { items.append(TranscriptItem(.unread(post.id)) { UnreadMessagesDivider() }) }
             let grouped = !unread && index > 0 && post.groups(with: transcript[index - 1])
@@ -188,7 +188,7 @@ struct ChannelThread: View {
             }
         }
         for entry in queued {
-            items.append(TranscriptItem(.queued(entry.id)) { QueuedTranscriptRow(entry: entry, store: store).padding(10) })
+            items.append(.queued(entry, after: transcript.last, store: store))
         }
         items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 8) })
         return items
@@ -298,12 +298,11 @@ struct ChannelThread: View {
         defer { sending = false }
         positioned = true
         showNewReplies = false
-        scrollPosition.bottom()
         do {
-            let sent = try await store.post(text: text, channelID: channel.id, rootID: rootID, stagingKey: key)
-            showNewReplies = false
-            scrollToReplyID = sent.id
-            scrollPosition.bottom()
+            _ = try await store.post(text: text, channelID: channel.id, rootID: rootID, stagingKey: key) { submission in
+                showNewReplies = false
+                scrollPosition.reveal(submission)
+            }
         } catch is BroadcastCancelled { return }
         catch { errorText = error.localizedDescription }
     }

@@ -1,6 +1,6 @@
 # Distributing MFlow through GitHub Releases
 
-MFlow will ship as a Developer ID–signed, notarized macOS app in a ZIP attached to a GitHub Release. This document describes the planned workflow and its local fallback.
+MFlow will ship as a Developer ID–signed, notarized macOS app in a ZIP attached to a GitHub Release. The local recipe is available now. The GitHub Actions workflow below is planned.
 
 ## Tag-triggered release
 
@@ -11,11 +11,13 @@ A version tag such as `v0.1.0` identifies the source commit to release. Check th
 
 Use a temporary keychain for the macOS job’s Developer ID certificate and private key. Supply the Ubuntu job with an App Store Connect API key for notarization and a GitHub token with release write access. For the first release, download the published asset on a Mac and run `xcrun stapler validate MFlow.app` and `syspolicy_check distribution MFlow.app` on the extracted app. This checks the Linux packaging step without adding a recurring macOS job.
 
-## Local fallback
+## Local release
 
-Provide a single justfile entry point, proposed as `just publish-release v0.1.0`, for use when Actions is unavailable. The existing `just release` recipe builds the Release app and is also used by `just install`.
+Run `just publish-release` from a clean checkout on a Mac. It tests and builds a temporary snapshot of HEAD, reads the marketing version from the built app and checks that the corresponding tag (for example, `v0.1.0`) is unused locally and on origin. The recipe signs the embedded components and app, submits the ZIP to Apple and waits for acceptance. It staples the ticket, packages the app again and checks the extracted signature, ticket and Gatekeeper assessment.
 
-The fallback should build from the specified tag, run the same tests, sign and verify the app and its embedded components, submit the ZIP to Apple, and wait locally. After acceptance, staple the app, create the final ZIP, extract it for ticket and Gatekeeper checks, and publish it to the GitHub Release for that tag using the authenticated `gh` CLI. All processing runs on the developer’s Mac, with network access to Apple and GitHub. Use the local signing identity and notarization credentials. Share the build, signing, and release conventions with CI so either path produces the same kind of downloadable artifact.
+Only after those checks pass does the recipe tag the built commit, push the tag to origin and create a GitHub Release with generated notes. Pushing the tag also publishes any local commits it references. If GitHub publishing fails, the verified ZIP remains in `DerivedData/Releases`. Check the local and remote tag before retrying publication. The recipe never replaces an existing tag.
+
+Use the usual MFlow build tools plus Python 3, authenticated GitHub CLI and Git access to origin, a Developer ID Application identity for team `ZHKJ4NHK6F`, and the `asc` and `op` CLIs. The 1Password item `Private/App Store Connect` must provide `key-id`, `issuer-id` and `private-key`. The PEM may use real line breaks or literal `\n`. The recipe passes these credentials only to `asc` and disables its Keychain fallback.
 
 ## Tool references
 

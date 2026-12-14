@@ -17,6 +17,33 @@ extension ChatStore {
     }
 }
 
+extension MMCustomStatus {
+    var symbol: String {
+        if emoji.isEmpty { return "💬" }
+        if emoji.count == 1 { return emoji }
+        return EmojiSearch.unicode(for: emoji) ?? ":\(emoji):"
+    }
+    var summary: String { text.isEmpty ? symbol : symbol + " " + text }
+}
+
+struct CustomStatusBadge: View {
+    let person: MMUser?
+    @Environment(EmojiStore.self) private var emoji: EmojiStore?
+
+    var body: some View {
+        if let status = person?.customStatus {
+            Group {
+                if status.symbol.hasPrefix(":"), let artwork = emoji?.artwork(named: status.emoji) {
+                    EmojiImage(artwork: artwork).frame(width: 15, height: 15)
+                } else {
+                    Text(verbatim: status.symbol).lineLimit(1).font(.callout)
+                }
+            }
+            .help(status.summary).accessibilityLabel(status.summary)
+        }
+    }
+}
+
 private struct ProfileCard: View {
     let person: MMUser
 
@@ -29,6 +56,7 @@ private struct ProfileCard: View {
                     Text(verbatim: "@" + person.username).foregroundStyle(.secondary)
                 }
             }
+            if let status = person.customStatus { Text(verbatim: status.summary) }
             if person.isBot == true { Label("Bot", systemImage: "cpu") }
             else if person.roles?.contains("system_admin") == true { Label("System admin", systemImage: "person.badge.key") }
             else if person.roles?.contains("system_guest") == true { Label("Guest", systemImage: "person") }

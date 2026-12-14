@@ -149,19 +149,13 @@ struct AttachmentLibrary: View {
                 LazyVStack(spacing: 0) {
                     ForEach(entries) { entry in
                         HStack(spacing: 10) {
-                            if isPicture(entry.file) {
-                                thumbnail(entry).aspectRatio(store.info(for: entry.file)?.aspect ?? 4.0 / 3.0, contentMode: .fit)
-                                    .frame(maxWidth: 200, maxHeight: 100, alignment: .leading)
-                                Spacer()
-                            } else {
-                                thumbnail(entry).frame(width: 60, height: 44)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(verbatim: entry.file.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                                    attribution(entry)
-                                }
-                                Spacer()
-                                Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
+                            thumbnail(entry).frame(width: 48, height: 36)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: entry.file.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                                attribution(entry)
                             }
+                            Spacer()
+                            Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         .padding(.horizontal, 12).padding(.vertical, 5)
                         .background(selection == entry.id ? Color.accentColor.opacity(0.12) : .clear)
@@ -174,29 +168,29 @@ struct AttachmentLibrary: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: 300), spacing: 12)], alignment: .leading, spacing: 14) {
                     ForEach(entries) { entry in
-                        VStack(alignment: .leading, spacing: 0) {
-                            if isPicture(entry.file) {
-                                thumbnail(entry)
-                                    .aspectRatio(store.info(for: entry.file)?.aspect ?? 4.0 / 3.0, contentMode: .fit)
-                                    .frame(maxWidth: .infinity, maxHeight: 300)
-                            } else {
-                                thumbnail(entry).frame(maxWidth: .infinity).frame(height: 114)
-                                Divider()
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(verbatim: entry.file.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
-                                    Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
-                                    attribution(entry)
-                                }.padding(8)
+                        Color.clear
+                            .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                            .overlay {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    thumbnail(entry)
+                                    if !isPicture(entry.file) {
+                                        Divider()
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(verbatim: entry.file.name).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
+                                            Text(fileSummary(entry)).font(.caption).foregroundStyle(.secondary)
+                                            attribution(entry)
+                                        }.padding(8).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
                             }
-                        }
-                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 11))
-                        .clipShape(RoundedRectangle(cornerRadius: 11))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 11).strokeBorder(selection == entry.id ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.separator),
-                                                                          lineWidth: selection == entry.id ? 1.5 : 0.6)
-                        }
-                        .onAppear { loadMoreIfNeeded(entry) }
-                        .modifier(interaction(entry, files: files))
+                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 11))
+                            .clipShape(RoundedRectangle(cornerRadius: 11))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 11).strokeBorder(selection == entry.id ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.separator),
+                                                                              lineWidth: selection == entry.id ? 1.5 : 0.6)
+                            }
+                            .onAppear { loadMoreIfNeeded(entry) }
+                            .modifier(interaction(entry, files: files))
                     }
                 }.padding(16)
             }
@@ -330,7 +324,7 @@ struct AttachmentLibrary: View {
         }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
     }
     private func thumbnail(_ entry: AttachmentRecord) -> some View {
-        AttachmentThumbnail(file: entry.file, store: store, allowOriginal: false)
+        AttachmentThumbnail(file: entry.file, store: store, allowOriginal: false, fit: false)
     }
 
     private func fileSummary(_ entry: AttachmentRecord) -> String {
@@ -340,7 +334,8 @@ struct AttachmentLibrary: View {
     private func detail(_ entry: AttachmentRecord) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                thumbnail(entry).frame(maxWidth: .infinity).frame(height: 165)
+                AttachmentThumbnail(file: entry.file, store: store, allowOriginal: false)
+                    .frame(maxWidth: .infinity).frame(height: 165)
                     .clipShape(RoundedRectangle(cornerRadius: 9))
                 Text(verbatim: entry.file.name).font(.headline).textSelection(.enabled)
                 Text(fileSummary(entry)).foregroundStyle(.secondary)

@@ -13,11 +13,13 @@ struct ChannelComposer: View {
     let send: () async -> Void
     var autofocus = true
     var latestPosts: [MMPost] = []
+    var mentionPosts: [MMPost]? = nil
     @Environment(\.messageEdit) private var transcriptEdit
     @State private var localEdit = ComposerMessageEdit()
     private var edit: ComposerMessageEdit { transcriptEdit ?? localEdit }
     @State private var editRequest: UUID?
     @State private var choosingEmoji = false
+    @State private var previewing = false
     @State private var emojiInsertion: ComposerInsertion?
 
     var body: some View {
@@ -44,23 +46,29 @@ struct ChannelComposer: View {
                     Button { store.attachments.pickFiles(for: key) } label: {
                         Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
                             .frame(width: 28, height: 28).background(.quaternary, in: Circle()).contentShape(Circle())
-                    }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files").help("Attach files")
+                    }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach files").help("Attach files").disabled(previewing)
                 }
                 ZStack(alignment: .topLeading) {
-                    if input.wrappedValue.isEmpty { Text(prompt).foregroundStyle(.secondary).lineLimit(1).padding(.top, 3).allowsHitTesting(false) }
-                    ComposerEditor(store: store, channelID: channelID, text: input.wrappedValue, textChanged: { input.wrappedValue = $0 },
-                                   accessibleName: prompt, autofocus: autofocus || editing, insertion: $emojiInsertion,
+                    if previewing { ComposerPreview(text: input.wrappedValue) }
+                    else if input.wrappedValue.isEmpty { Text(prompt).foregroundStyle(.secondary).lineLimit(1).padding(.top, 3).allowsHitTesting(false) }
+                    ComposerEditor(store: store, channelID: channelID, rootID: rootID, posts: mentionPosts ?? latestPosts,
+                                   text: input.wrappedValue, textChanged: { input.wrappedValue = $0 },
+                                   accessibleName: prompt, autofocus: !previewing && (autofocus || editing), insertion: $emojiInsertion,
                                    editingPostID: edit.post?.id, cancelEdit: { edit.cancel() }, editLast: {
                         if !isSending && !editing { editRequest = UUID() }
                     }, submit: {
                         if canSend { submit() }
                     }, pasteFiles: { if !editing { store.attachments.pasteFiles(for: key) } })
+                    // Keep the native editor alive so preview preserves selection and undo history.
                     .frame(maxWidth: .infinity)
+                    .frame(height: previewing ? 0 : nil)
+                    .opacity(previewing ? 0 : 1)
+                    .disabled(previewing).allowsHitTesting(!previewing).accessibilityHidden(previewing)
                 }.padding(.vertical, 3)
-                ComposerPreviewButton(text: input.wrappedValue)
+                ComposerPreviewButton(text: input.wrappedValue, previewing: $previewing)
                 Button { choosingEmoji = true } label: {
                     Image(systemName: "face.smiling").font(.system(size: 15)).frame(width: 28, height: 28).contentShape(Rectangle())
-                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Insert emoji").help("Insert emoji")
+                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Insert emoji").help("Insert emoji").disabled(previewing)
                     .popover(isPresented: $choosingEmoji) {
                         VStack {
                             EmojiChooser { name in
@@ -85,6 +93,9 @@ struct ChannelComposer: View {
             }
         }.disabled(edit.saving).padding(.horizontal, 8).padding(.vertical, 7)
             .glassEffect(.regular, in: .rect(cornerRadius: 21))
+            .onChange(of: key) { previewing = false }
+            .onChange(of: edit.post?.id) { previewing = false }
+            .onChange(of: input.wrappedValue.isEmpty) { if input.wrappedValue.isEmpty { previewing = false } }
             .onChange(of: text) { _, value in
                 if !value.isEmpty {
                     editRequest = nil
@@ -95,32 +106,53 @@ struct ChannelComposer: View {
                                       request: $editRequest, edit: edit))
     }
     private var canSend: Bool {
+        guard !previewing else { return false }
         if edit.post != nil { return edit.canSave }
         return !isSending && !store.draftRequiresMattermost(in: key) && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.attachments.staged(for: key).isEmpty || !store.draftFileIDs(in: key).isEmpty)
     }
     private func submit() {
-        if edit.post != nil { Task { await edit.save(in: store) } }
-        else { Task { await send() } }
+        guard canSend else { return }
+        if edit.post != nil {
+            edit.text = ComposerToken.finishingSmiley(in: edit.text)
+            Task { await edit.save(in: store) }
+        }
+        else {
+            let finished = ComposerToken.finishingSmiley(in: text)
+            if finished != text { text = finished }
+            Task { await send() }
+        }
+    }
+}
+
+struct ComposerPreview: View {
+    let text: String
+    @State private var contentHeight: CGFloat = 22
+
+    var body: some View {
+        ScrollView {
+            ChannelMarkdown(text: ComposerToken.finishingSmiley(in: text))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 3)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: min(160, max(22, contentHeight)))
     }
 }
 
 struct ComposerPreviewButton: View {
     let text: String
-    @State private var showing = false
-    @State private var contentHeight: CGFloat = 60
+    @Binding var previewing: Bool
 
     var body: some View {
-        Button { showing.toggle() } label: {
-            Image(systemName: "eye").font(.system(size: 15)).frame(width: 28, height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Preview message")
-            .help("Preview message").disabled(text.isEmpty)
-            .popover(isPresented: $showing, arrowEdge: .top) {
-                ScrollView {
-                    ChannelMarkdown(text: text).frame(maxWidth: .infinity, alignment: .leading).padding()
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-                }
-                .frame(width: 340, height: min(300, max(44, contentHeight)))
-            }
+        Button { previewing.toggle() } label: {
+            Image(systemName: previewing ? "eye.fill" : "eye")
+                .font(.system(size: 15)).frame(width: 28, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(previewing ? Color.accentColor : .secondary)
+        .accessibilityLabel(previewing ? "Return to editing" : "Preview message")
+        .help(previewing ? "Return to editing" : "Preview message")
+        .disabled(!previewing && text.isEmpty)
     }
 }
 
@@ -239,6 +271,8 @@ private struct ComposerInsertion {
 private struct ComposerEditor: NSViewRepresentable {
     let store: ChatStore
     let channelID: String
+    let rootID: String?
+    let posts: [MMPost]
     let text: String
     let textChanged: (String) -> Void
     let accessibleName: String
@@ -341,7 +375,7 @@ private struct ComposerEditor: NSViewRepresentable {
         guard let editor = scroll.documentView as? Editor else { return }
         let changedMode = context.coordinator.parent.editingPostID != editingPostID
         context.coordinator.parent = self
-        editor.configureCompletion(store: store, channelID: channelID)
+        editor.configureCompletion(store: store, channelID: channelID, rootID: rootID, posts: posts)
         if editor.wantsFocus != autofocus || changedMode {
             editor.wantsFocus = autofocus
             editor.needsFocus = autofocus
@@ -350,6 +384,9 @@ private struct ComposerEditor: NSViewRepresentable {
         editor.cancelEdit = editingPostID == nil ? nil : cancelEdit
         editor.submit = submit
         editor.pasteFiles = pasteFiles
+        if !context.environment.isEnabled, let window = editor.window, window.firstResponder === editor {
+            window.makeFirstResponder(nil)
+        }
         if editor.isEditable != context.environment.isEnabled { editor.isEditable = context.environment.isEnabled }
         editor.focusWhenAttached()
         editor.setAccessibilityLabel(accessibleName)

@@ -6,7 +6,7 @@ import SwiftUI
 
 enum ScrollRenderer: String {
     case lazy, eager, hosted, native, production
-    case empty, liveDocument, tiles, liveTable
+    case empty, liveDocument, tiles, liveTable, docked
     static let comparison: [Self] = [.lazy, .eager, .hosted, .native, .production]
 }
 

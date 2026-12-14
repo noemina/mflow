@@ -1110,8 +1110,9 @@ final class WorkspacePresentationTests: XCTestCase {
                   let row = find(NSView.self, in: document, matching: {
                       ($0.accessibilityValue() as? NSAttributedString)?.string == text || $0.accessibilityValue() as? String == text
                   }) else { return false }
-            return scroll.documentVisibleRect.intersects(document.convert(row.bounds, from: row))
-                && scroll.documentVisibleRect.maxY >= document.frame.height - 12
+            let visible = scroll.contentView.bounds.maxY - scroll.contentInsets.bottom
+            let message = document.convert(row.bounds, from: row)
+            return scroll.contentInsets.bottom > 0 && message.maxY <= visible + 1 && visible >= document.frame.height - 12
         }
         try await wait { sentRowIsVisible() }
         XCTAssertTrue(sentRowIsVisible())
@@ -1401,6 +1402,51 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertTrue(JumpQuery("> files").commandsOnly)
         XCTAssertEqual(ChannelMarkdown.blocks("# Title\n> prior\n- test\n~~~swift\nprint(42)\n~~~"),
                        [.heading(1, "Title"), .quote("prior"), .paragraph("•  test"), .code("print(42)")])
+    }
+
+    func testInlineComposerPreviewDisablesSendingAndRestoresSelection() async throws {
+        let store = ChatStore()
+        let draft = "A **formatted** message"
+        var sends = 0
+        let composer = ChannelComposer(store: store, key: "tracking", channelID: "tracking", rootID: nil,
+                                       placeholder: "Message", text: .constant(draft), isSending: false, send: { sends += 1 })
+        let controller = NSHostingController(rootView: composer.frame(width: 500).environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func click(_ point: NSPoint) async throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                NSApp.postEvent(event, atStart: false)
+            }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let selection = NSRange(location: 4, length: 9)
+        editor.setSelectedRange(selection)
+        let field = try XCTUnwrap(editor.enclosingScrollView)
+        let bounds = field.convert(field.bounds, to: nil)
+        let preview = NSPoint(x: bounds.maxX + 6 + 14, y: bounds.midY)
+        let send = NSPoint(x: preview.x + 2 * (28 + 6), y: bounds.midY)
+        try await click(preview)
+        XCTAssertFalse(editor.isEditable)
+        try await click(send)
+        XCTAssertTrue(window.childWindows?.isEmpty ?? true)
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 36))
+        window.sendEvent(enter)
+        try await click(preview)
+        XCTAssertEqual(sends, 0)
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.string, draft)
+        XCTAssertEqual(editor.selectedRange(), selection)
+        try await click(send)
+        XCTAssertEqual(sends, 1)
     }
 
     func testComposerReturnAndShiftReturn() async throws {
@@ -1898,6 +1944,14 @@ final class PresentationProtocol: URLProtocol {
             client?.urlProtocol(self, didLoad: pixel)
             client?.urlProtocolDidFinishLoading(self)
             return
+        #if MFLOW_TRANSCRIPT_BENCHMARK
+        // Either synthetic author can pass under the pointer as scrolling stops.
+        case "/api/v4/users/ids":
+            payload = [PresentationFixture.person("sam", "Sam Martin"), PresentationFixture.person("alex", "Alex Chen")]
+        case "/api/v4/users/sam/image", "/api/v4/users/alex/image":
+            status = 404
+            payload = ["message": "No profile image"]
+        #endif
         case "/api/v4/users/sam/teams/physics/threads/handbook":
             Self.handbookDetailRequests.withLock { $0 += 1 }
             payload = PresentationFixture.followed("handbook", in: "tracking").merging(["reply_count": 2]) { _, new in new }
