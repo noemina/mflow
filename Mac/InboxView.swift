@@ -294,7 +294,8 @@ struct InboxView: View {
     }
 
     private func card(_ conversation: InboxConversation, item: InboxItem, focused: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let singleDM = headerMessage(item)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 lead(item)
                 VStack(alignment: .leading, spacing: 1) {
@@ -322,7 +323,11 @@ struct InboxView: View {
                     }
                 }
                 Spacer(minLength: 8)
-                if let last = item.posts.last { Text(last.createdAt, style: .time).font(.caption).foregroundStyle(.secondary) }
+                if let singleDM {
+                    messageActions(singleDM, item: item)
+                } else if let last = item.posts.last {
+                    Text(last.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
+                }
                 InboxExplanation(store: store, item: item)
                 Button("Remind me in an hour", systemImage: "clock") { Task { await inbox.remind(item) } }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("Remind me in an hour (H)")
@@ -353,7 +358,7 @@ struct InboxView: View {
                         .font(.caption).foregroundStyle(.secondary).padding(.leading, 56)
                 }
             }
-            transcript(item)
+            transcript(item, headerPostID: singleDM?.id)
             if focused { replyField(item, focused: true) }
             else {
                 Button("Reply", systemImage: "arrowshape.turn.up.left") { beginEditing(item) }
@@ -377,7 +382,7 @@ struct InboxView: View {
         .accessibilityAddTraits(focused ? .isSelected : [])
     }
 
-    private func transcript(_ item: InboxItem) -> some View {
+    private func transcript(_ item: InboxItem, headerPostID: String?) -> some View {
         let collapsed = inbox.settings.collapseThreshold > 0 && item.posts.count > inbox.settings.collapseThreshold && !expanded.contains(item.id)
         let posts = item.transcript()
         let context = (item.root.map { [$0] } ?? []) + posts
@@ -401,7 +406,7 @@ struct InboxView: View {
                     if item.root != nil { UnreadMessagesDivider() }
                     ForEach(rows) { row in
                         let post = visible[row.index]
-                        let grouped = row.index > 0 && post.groups(with: visible[row.index - 1])
+                        let grouped = post.id == headerPostID || (row.index > 0 && post.groups(with: visible[row.index - 1]))
                         TimelinePostContent(row: row, expandedIDs: $expandedMembershipIDs) {
                             message(post, context: context, item: item, grouped: grouped)
                                 .padding(.top, grouped ? 0 : 6)
@@ -410,6 +415,28 @@ struct InboxView: View {
                     ForEach(queued) { reply in QueuedTranscriptRow(entry: reply, store: store).id(reply.id) }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func headerMessage(_ item: InboxItem) -> MMPost? {
+        guard item.kind == .direct, item.root == nil, item.posts.count == 1,
+              let post = item.posts.first, let me = store.user,
+              item.channel.directPartnerID(for: me.id) == post.userID else { return nil }
+        return post
+    }
+
+    @ViewBuilder private func messageActions(_ post: MMPost, item: InboxItem) -> some View {
+        Button { open(.message(channelID: post.channelID, postID: post.id)) } label: {
+            Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open message from \(author(post)) in context")
+        .help("Open this message in context")
+        if item.root == nil {
+            Button("Reply in thread", systemImage: "bubble.left.and.bubble.right") {
+                replyInThread(to: post, item: item)
+            }.labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
+                .help("Reply to this message in a thread")
+        }
     }
 
     private func message(_ post: MMPost, context: [MMPost], item: InboxItem, grouped: Bool = false) -> some View {
@@ -421,18 +448,7 @@ struct InboxView: View {
                 if !grouped {
                     HStack(alignment: .firstTextBaseline) {
                         Text(verbatim: username).fontWeight(.semibold).authorLink(post.userID)
-                        Button { open(.message(channelID: post.channelID, postID: post.id)) } label: {
-                            Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Open message from \(username) in context")
-                        .help("Open this message in context")
-                        if item.root == nil {
-                            Button("Reply in thread", systemImage: "bubble.left.and.bubble.right") {
-                                replyInThread(to: post, item: item)
-                            }.labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
-                                .help("Reply to this message in a thread")
-                        }
+                        messageActions(post, item: item)
                     }
                 }
                 if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
