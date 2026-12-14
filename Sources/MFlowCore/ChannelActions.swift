@@ -162,7 +162,21 @@ extension MattermostClient {
     }
 
     public func openDirectMessage(with otherUserID: String, userID: String) async throws -> MMChannel {
-        let data = try await request(["channels", "direct"], method: "POST", body: JSONEncoder().encode([userID, otherUserID]))
+        try await openDirectMessage(with: [otherUserID], userID: userID)
+    }
+
+    public func openDirectMessage(with recipients: [String], userID: String) async throws -> MMChannel {
+        guard (1...7).contains(recipients.count), Set(recipients).count == recipients.count,
+              recipients.count == 1 || !recipients.contains(userID) else { throw MattermostError.invalidIdentifier }
+        let endpoint = recipients.count == 1 ? "direct" : "group"
+        let data = try await request(["channels", endpoint], method: "POST",
+                                     body: JSONEncoder().encode([userID] + recipients))
+        return try decode(MMChannel.self, from: data)
+    }
+
+    public func createChannel(teamID: String, displayName: String, name: String, isPrivate: Bool) async throws -> MMChannel {
+        let fields = ["team_id": teamID, "display_name": displayName, "name": name, "type": isPrivate ? "P" : "O"]
+        let data = try await request(["channels"], method: "POST", body: JSONEncoder().encode(fields))
         return try decode(MMChannel.self, from: data)
     }
 }

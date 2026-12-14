@@ -304,6 +304,7 @@ struct ConversationView: View {
     @Environment(\.attachmentWindow) private var attachmentWindow
     @State private var palette = false
     @State private var composing = false
+    @State private var creatingChannel = false
     @State private var confirmSignOut = false
     @State private var beside: JumpRoute?
     private let initialFileID: String?
@@ -389,6 +390,13 @@ struct ConversationView: View {
         } message: {
             Text("Signing out removes " + (store.unsentSummary ?? "your unsent work") + " from this Mac.")
         }
+        .sheet(isPresented: $creatingChannel) {
+            NewChannel(store: store, currentTeam: teamID) { channel in
+                if !teamID.isEmpty { teamID = channel.teamID }
+                open(.channel(channel.id), .current)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mflowNewChannel)) { _ in creatingChannel = true }
         .sheet(isPresented: $composing) { NewDirectMessage(store: store) { id in open(.channel(id), .current) } }
         .sheet(item: Binding(get: { store.teamReadRequest }, set: { store.teamReadRequest = $0 })) { scope in
             ReadConfirmation(store: store, scope: scope)
@@ -470,6 +478,8 @@ struct ConversationView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     teamButton(currentTeam)
+                    Button("New channel", systemImage: "plus") { creatingChannel = true }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("New channel")
                     Button("New direct message", systemImage: "square.and.pencil") { composing = true }
                         .labelStyle(.iconOnly).buttonStyle(.borderless).keyboardShortcut("n", modifiers: [.command, .shift])
                         .help("New direct message")

@@ -308,47 +308,169 @@ private struct SavedMessageRow: View {
     }
 }
 
+private struct ConversationCreation<Content: View>: View {
+    let store: ChatStore
+    let title: String
+    let action: String
+    let valid: Bool
+    let create: (MattermostClient, MMUser) async throws -> MMChannel
+    let open: (MMChannel) -> Void
+    @ViewBuilder let content: () -> Content
+    @Environment(\.dismiss) private var dismiss
+    @State private var busy = false
+    @State private var created: MMChannel?
+    @State private var errorText: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.title2.bold())
+            content().disabled(busy || created != nil)
+            if let errorText { Text(errorText).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
+                Button(created == nil ? action : "Retry Refresh") {
+                    busy = true
+                    Task { await submit() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(busy || (!valid && created == nil) || store.client == nil || store.user == nil)
+            }
+        }.padding(18).frame(width: 450).interactiveDismissDisabled(busy)
+    }
+
+    private func submit() async {
+        defer { busy = false }
+        errorText = nil
+        guard let client = store.client, let user = store.user else { return }
+        do {
+            // A failed directory refresh must never repeat a successful channel creation.
+            if created == nil { created = try await create(client, user) }
+            guard store.client === client, let created else { dismiss(); return }
+            await store.reloadChannels()
+            guard store.client === client else { dismiss(); return }
+            guard let channel = store.channel(withID: created.id) else {
+                errorText = "The conversation exists, but the sidebar hasn’t refreshed yet. Try refreshing again."
+                return
+            }
+            open(channel)
+            dismiss()
+        } catch { errorText = error.localizedDescription }
+    }
+}
+
+struct NewChannel: View {
+    let store: ChatStore
+    let currentTeam: String
+    let open: (MMChannel) -> Void
+    @State private var teamID = ""
+    @State private var displayName = ""
+    @State private var customName: String?
+    @State private var isPrivate = false
+
+    private var title: String { displayName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var name: String {
+        customName ?? String(title.folding(options: .diacriticInsensitive, locale: nil).lowercased()
+            .split { !$0.isASCII || !($0.isLetter || $0.isNumber) }.joined(separator: "-").prefix(64))
+    }
+    private var validName: Bool {
+        name.wholeMatch(of: /[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]/) != nil && !name.contains("__")
+    }
+
+    var body: some View {
+        let teams = store.workspaceTeams
+        ConversationCreation(store: store, title: "New channel", action: "Create Channel",
+                             valid: teams.contains { $0.id == teamID } && (1...64).contains(title.count) && validName,
+                             create: { client, _ in
+            try await client.createChannel(teamID: teamID, displayName: title, name: name, isPrivate: isPrivate)
+        }, open: open) {
+            if teams.isEmpty {
+                Text("No teams available. Refresh your workspace and try again.")
+            } else {
+                Picker("Team", selection: $teamID) {
+                    Text("Choose a team").tag("")
+                    ForEach(teams) { Text(verbatim: $0.name).tag($0.id) }
+                }
+            }
+            TextField("Channel name", text: $displayName).textFieldStyle(.roundedBorder)
+            if title.count > 64 { Text("Use at most 64 characters.").foregroundStyle(.red) }
+            HStack {
+                Text("/channels/").foregroundStyle(.secondary)
+                TextField("Channel URL", text: Binding(get: { name }, set: { customName = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                if customName != nil { Button("Reset") { customName = nil } }
+            }
+            if !validName && (!title.isEmpty || customName != nil) {
+                Text("Use 2–64 lowercase letters (a–z) or digits, with hyphens or single underscores between them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Picker("Visibility", selection: $isPrivate) {
+                Text("Public").tag(false)
+                Text("Private").tag(true)
+            }.pickerStyle(.segmented)
+            Text(isPrivate ? "Only invited members can join." : "Anyone on this team can find and join the channel.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .onAppear {
+            if teams.contains(where: { $0.id == currentTeam }) { teamID = currentTeam }
+            else if teams.count == 1 { teamID = teams[0].id }
+        }
+    }
+}
+
 struct NewDirectMessage: View {
     let store: ChatStore
     let open: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var people: [MMUser] = []
+    @State private var selected: [MMUser] = []
     @State private var loading = false
     @State private var errorText: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("New direct message").font(.title2.bold())
-            TextField("Find someone by name or username", text: $query).textFieldStyle(.roundedBorder)
-            if let errorText { Text(errorText).foregroundStyle(.secondary) }
-            if loading { ProgressView().controlSize(.small) }
-            List(people) { user in
-                Button {
-                    Task {
-                        guard let client = store.client, let me = store.user else { return }
-                        do {
-                            let channel = try await client.openDirectMessage(with: user.id, userID: me.id)
-                            await store.reloadChannels()
-                            open(channel.id)
-                            dismiss()
-                        } catch { errorText = error.localizedDescription }
+        ConversationCreation(store: store, title: "New direct message", action: "Open",
+                             valid: !selected.isEmpty, create: { client, me in
+            try await client.openDirectMessage(with: selected.map(\.id), userID: me.id)
+        }, open: { open($0.id) }) {
+            Text("Choose up to 7 people").font(.callout).foregroundStyle(.secondary)
+            if !selected.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack {
+                        ForEach(selected) { user in
+                            Button { selected.removeAll { $0.id == user.id } } label: {
+                                HStack {
+                                    Text(verbatim: "@\(user.username)")
+                                    Image(systemName: "xmark.circle.fill")
+                                }
+                            }.help("Remove @\(user.username)")
+                        }
                     }
+                }.fixedSize(horizontal: false, vertical: true)
+            }
+            TextField("Find someone by name or username", text: $query).textFieldStyle(.roundedBorder)
+                .overlay(alignment: .trailing) { if loading { ProgressView().controlSize(.small) } }
+            if let errorText { Text(errorText).foregroundStyle(.secondary) }
+            List(people) { user in
+                let checked = selected.contains { $0.id == user.id }
+                Button {
+                    if checked { selected.removeAll { $0.id == user.id } }
+                    else { selected.append(user); query = "" }
                 } label: {
                     HStack {
+                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(checked ? Color.accentColor : Color.secondary)
                         WorkspaceAvatar(name: user.displayName, id: user.id, size: 28, user: user.id)
-                        HStack {
-                            Text(verbatim: user.displayName).fontWeight(.medium)
-                            Text("@\(user.username)").foregroundStyle(.secondary)
-                        }.authorLink(user.id)
-                    }
+                        Text(verbatim: user.displayName).fontWeight(.medium)
+                        Text("@\(user.username)").foregroundStyle(.secondary)
+                        Spacer()
+                    }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
-            }
-            HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.padding(18).frame(minWidth: 380, minHeight: 310)
-            .messageReferenceNavigation(store: store) { route in
-                if case .channel(let id) = route { open(id); dismiss() }
-            }
+                    .disabled(!checked && (selected.count >= 7 || (!selected.isEmpty &&
+                        (user.id == store.user?.id || selected.first?.id == store.user?.id))))
+                    .accessibilityAddTraits(checked ? .isSelected : [])
+            }.frame(height: 250)
+        }
             .task(id: query) {
                 let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
                 people = store.users.values.filter { term.isEmpty || $0.username.localizedCaseInsensitiveContains(term) || $0.displayName.localizedCaseInsensitiveContains(term) }

@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 
 extension Notification.Name {
     static let mflowShowJumpPalette = Notification.Name("MFlow.showJumpPalette")
+    static let mflowNewChannel = Notification.Name("MFlow.newChannel")
     static let mflowCompose = Notification.Name("MFlow.compose")
     static let mflowSignOut = Notification.Name("MFlow.signOut")
 }

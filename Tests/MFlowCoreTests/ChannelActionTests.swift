@@ -9,6 +9,25 @@ final class ChannelActionTests: XCTestCase {
         return try MattermostClient(server: URL(string: "https://fixture.invalid")!, token: "fixture", configuration: configuration)
     }
 
+    func testCreateConversations() async throws {
+        let client = try client()
+        for privacy in [false, true] {
+            let channel = try await client.createChannel(teamID: "team", displayName: "Project A",
+                                                         name: "project-a", isPrivate: privacy)
+            XCTAssertEqual(channel.type, privacy ? "P" : "O")
+        }
+        let direct = try await client.openDirectMessage(with: ["alice"], userID: "reader")
+        XCTAssertEqual(direct.type, "D")
+        let group = try await client.openDirectMessage(with: ["alice", "bob"], userID: "reader")
+        XCTAssertEqual(group.type, "G")
+        for invalid in [[], ["alice", "alice"], ["reader", "bob"], (1...8).map(String.init)] {
+            do {
+                _ = try await client.openDirectMessage(with: invalid, userID: "reader")
+                XCTFail("Invalid group accepted")
+            } catch MattermostError.invalidIdentifier {}
+        }
+    }
+
     func testJumpCombinesOrderedPageWindowsAndChecksChannel() async throws {
         let client = try client()
         let posts = try await client.context(around: "anchor", in: "tracking")
@@ -58,6 +77,19 @@ private final class ChannelActionFixture: URLProtocol {
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
             let payload: Any
             switch (request.httpMethod, url.path) {
+            case ("POST", "/api/v4/channels"):
+                let fields = try JSONDecoder().decode([String: String].self, from: body())
+                XCTAssertEqual(fields["team_id"], "team")
+                XCTAssertEqual(fields["display_name"], "Project A")
+                XCTAssertEqual(fields["name"], "project-a")
+                payload = ["id": "new", "team_id": "team", "display_name": "Project A", "name": "project-a",
+                           "type": try XCTUnwrap(fields["type"]), "last_post_at": 0] as [String: Any]
+            case ("POST", "/api/v4/channels/direct"), ("POST", "/api/v4/channels/group"):
+                let group = url.lastPathComponent == "group"
+                XCTAssertEqual(try JSONDecoder().decode([String].self, from: body()),
+                               group ? ["reader", "alice", "bob"] : ["reader", "alice"])
+                payload = ["id": "dm", "team_id": "", "display_name": "", "name": "dm",
+                           "type": group ? "G" : "D", "last_post_at": 0] as [String: Any]
             case ("GET", "/api/v4/users/reader/teams/empty/drafts"):
                 payload = NSNull()
             case ("GET", "/api/v4/users/reader/teams/team/drafts"):

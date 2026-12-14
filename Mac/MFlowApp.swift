@@ -18,6 +18,11 @@ struct MFlowApp: App {
                         openWindow(id: "inbox")
                         NotificationCenter.default.post(name: .mflowCompose, object: nil)
                     }.keyboardShortcut("n")
+                    .disabled(store.user == nil)
+                    Button("New Channel…") {
+                        openWindow(id: "inbox")
+                        NotificationCenter.default.post(name: .mflowNewChannel, object: nil)
+                    }.disabled(store.user == nil)
                     Button("New Conversation Window…") {
                         openWindow(id: "conversation")
                     }
