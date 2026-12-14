@@ -7,6 +7,27 @@ final class TranscriptHoverRegion {
     fileprivate(set) var containsPointer = false
     fileprivate(set) var frameInWindow = NSRect.zero
     @ObservationIgnored fileprivate weak var view: TranscriptViewportView?
+    private(set) var scrolling = false
+    @ObservationIgnored private var idleAt = ContinuousClock.now
+
+    // Wheel scrolling and direct clip-view updates don't always change the SwiftUI
+    // scroll phase. Share one wake-up across the transcript, including momentum.
+    fileprivate func didScroll() {
+        idleAt = .now + .milliseconds(80)
+        guard !scrolling else { return }
+        scrolling = true
+        Task { [weak self] in
+            while let deadline = self?.idleAt, deadline > .now {
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { break }
+            }
+            self?.scrolling = false
+        }
+    }
+
+    func acceptsHover(duringScroll: Bool) -> Bool {
+        containsPointer && (duringScroll || !scrolling)
+    }
 
     func visibleRect(in target: NSView) -> NSRect {
         guard let view, let window = view.window, window === target.window else { return .zero }
@@ -20,8 +41,8 @@ extension EnvironmentValues {
 
 extension View {
     func transcriptHoverViewport(active: Bool = true) -> some View { modifier(TranscriptViewport(active: active)) }
-    func onTranscriptHover(_ changed: @escaping (Bool) -> Void) -> some View {
-        modifier(TranscriptHover(changed: changed))
+    func onTranscriptHover(duringScroll: Bool = true, _ changed: @escaping (Bool) -> Void) -> some View {
+        modifier(TranscriptHover(duringScroll: duringScroll, changed: changed))
     }
 }
 
@@ -31,6 +52,9 @@ private struct TranscriptViewport: ViewModifier {
 
     func body(content: Content) -> some View {
         content.environment(\.transcriptHoverRegion, region)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
+                region.didScroll()
+            }
             .background {
                 GeometryReader { _ in
                     TranscriptViewportProbe(region: region, active: active)
@@ -43,11 +67,12 @@ private struct TranscriptViewport: ViewModifier {
 private struct TranscriptHover: ViewModifier {
     @Environment(\.transcriptHoverRegion) private var region
     @State private var inside = false
+    let duringScroll: Bool
     let changed: (Bool) -> Void
 
     func body(content: Content) -> some View {
         content.onHover { inside = $0 }
-            .onChange(of: inside && (region?.containsPointer ?? true)) { _, active in changed(active) }
+            .onChange(of: inside && (region?.acceptsHover(duringScroll: duringScroll) ?? true)) { _, active in changed(active) }
             .onDisappear { if inside { inside = false; changed(false) } }
     }
 }

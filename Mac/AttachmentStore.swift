@@ -388,6 +388,10 @@ final class AttachmentStore {
 
     func files(for post: MMPost) -> [MMFile] {
         guard !post.fileIDs.isEmpty || !post.files.isEmpty else { return [] }
+        // Hovering an attachment builds the Quick Look order for the whole conversation.
+        if post.files.count == 1, post.fileIDs.isEmpty || (post.fileIDs.count == 1 && post.fileIDs[0] == post.files[0].id) {
+            return post.files
+        }
         let known = Dictionary(post.files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var seen: Set<String> = []
         return (post.fileIDs + post.files.map(\.id)).compactMap { id in
@@ -514,11 +518,7 @@ final class AttachmentStore {
         guard let entry = try await cache.acquire(kind, file: file) else { return nil }
         let result = lease(entry, in: cache)
         try check(cache, file: file)
-        switch kind {
-        case .original: localFiles[file.id] = entry.url
-        case .preview: previewURLs[file.id] = entry.url
-        case .thumbnail: thumbnailURLs[file.id] = entry.url
-        }
+        publish(entry.url, for: file.id, kind: kind)
         return result
     }
 
@@ -528,12 +528,18 @@ final class AttachmentStore {
         let entry = try await cache.store(kind, file: file, copying: source)
         let result = lease(entry, in: cache)
         try check(cache, file: file)
-        switch kind {
-        case .original: localFiles[file.id] = entry.url
-        case .preview: previewURLs[file.id] = entry.url
-        case .thumbnail: thumbnailURLs[file.id] = entry.url
-        }
+        publish(entry.url, for: file.id, kind: kind)
         return result
+    }
+
+    // Dictionary subscript writes invalidate every view observing the dictionary,
+    // even when a new display lease points to the exact same file.
+    private func publish(_ url: URL, for id: String, kind: AttachmentCache.Kind) {
+        switch kind {
+        case .original: if localFiles[id] != url { localFiles[id] = url }
+        case .preview: if previewURLs[id] != url { previewURLs[id] = url }
+        case .thumbnail: if thumbnailURLs[id] != url { thumbnailURLs[id] = url }
+        }
     }
 
     /// A shared temporary original stays alive through rasterization or promotion to the original cache.
@@ -684,6 +690,13 @@ final class AttachmentStore {
 
     func acquireVisibleThumbnail(_ file: MMFile, allowOriginal: Bool, preferPreview: Bool) async -> AttachmentOriginalLease? {
         guard let cache else { return nil }
+        // A known preview already satisfies every image request. Still acquire a
+        // checked lease so eviction, revocation and account changes are respected.
+        if file.isImage, previewURLs[file.id] != nil {
+            await maintenance?.value
+            if let preview = try? await cached(.preview, file: file, cache: cache) { return preview }
+            guard self.cache === cache else { return nil }
+        }
         await prepare(file, allowOriginal: allowOriginal, preferPreview: preferPreview)
         return try? await cachedPicture(file, cache: cache)
     }

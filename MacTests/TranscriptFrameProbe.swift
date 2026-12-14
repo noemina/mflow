@@ -3,10 +3,22 @@ import AppKit
 import ScreenCaptureKit
 import Synchronization
 
-/// Inspect only the synthetic test window. Keep the first WindowServer timestamp
-/// for each alternating last-row marker. No image data leaves the callback.
+/// Inspect only the synthetic test window. No image data leaves the callback.
 final class TranscriptFrameProbe: NSObject, SCStreamOutput, Sendable {
     private let latest = Mutex<(dm: Bool, time: UInt64)?>(nil)
+    private let scrolling: Bool
+    private let changes = Mutex((digest: Optional<Int>.none, frames: [ScrollFrame]()))
+
+    struct ScrollFrame {
+        let time: UInt64
+        let showsPreview: Bool
+    }
+
+    init(scrolling: Bool = false) { self.scrolling = scrolling }
+
+    func scrollFrames(from start: UInt64, through end: UInt64) -> [ScrollFrame] {
+        changes.withLock { $0.frames.filter { (start...end).contains($0.time) } }
+    }
 
     private let paused = Mutex(false)
     var suspended: Bool { paused.withLock { $0 } }
@@ -48,6 +60,28 @@ final class TranscriptFrameProbe: NSObject, SCStreamOutput, Sendable {
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        if scrolling {
+            // Sample inside the conversation, away from the sidebar, toolbar, scrollbar
+            // and blinking composer caret. Ignore duplicate frames and verify that the
+            // orange bands of the fixture actually reached the display.
+            var digest = Hasher()
+            var orange = 0
+            for y in stride(from: height / 5, to: height * 3 / 4, by: 5) {
+                let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt8.self)
+                for x in stride(from: width * 2 / 5, to: width * 3 / 4, by: 7) {
+                    let pixel = row.advanced(by: 4 * x)
+                    digest.combine(UnsafeRawPointer(pixel).load(as: UInt32.self))
+                    if pixel[2] > 220, (65...150).contains(pixel[1]), pixel[0] < 50 { orange += 1 }
+                }
+            }
+            let hash = digest.finalize()
+            changes.withLock {
+                guard $0.digest != hash else { return }
+                $0.digest = hash
+                $0.frames.append(ScrollFrame(time: time, showsPreview: orange > 50))
+            }
+            return
+        }
         var cyan = 0, magenta = 0
         for y in stride(from: height / 2, to: height, by: 2) {
             let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt8.self)

@@ -38,8 +38,13 @@ test: generate
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Debug -destination 'platform=macOS' test | xcbeautify
 
 # Measure first displayed frames for synthetic switches on an unlocked Mac.
-benchmark-transcript: generate
+benchmark-transcript: (_benchmark "TranscriptBenchmarkTests")
+
+# Measure scrolling on an unlocked Mac, optionally rerunning one round (1–4).
+benchmark-scroll round="": (_benchmark (if round == "" { "TranscriptScrollBenchmarkTests" } else { "TranscriptScrollBenchmarkTests/testRound" + round }))
+
+_benchmark suite: generate
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Release -destination 'platform=macOS' \
         ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=YES \
         SWIFT_COMPILATION_MODE=incremental 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) MFLOW_TRANSCRIPT_BENCHMARK' \
-        -only-testing:MFlowMacTests/TranscriptBenchmarkTests test | grep -E 'Transcript benchmark|Test skipped|: error:|TEST (SUCCEEDED|FAILED)'
+        -only-testing:MFlowMacTests/{{quote(suite)}} test | grep -E 'Transcript (benchmark|scroll)|Test skipped|: error:|TEST (SUCCEEDED|FAILED)'

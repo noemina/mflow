@@ -242,7 +242,7 @@ struct ChannelMessageRow: View {
             if hasHovered || emojiPicker { actionBar }
         }
         .contentShape(Rectangle())
-        .onTranscriptHover { inside in
+        .onTranscriptHover(duringScroll: false) { inside in
             hovered = inside
             if inside { hasHovered = true }
         }

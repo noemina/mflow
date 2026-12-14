@@ -25,15 +25,18 @@ final class AttachmentTransferPolicyTests: XCTestCase {
         let server = PreviewProtocol.Server(pdf: try Data(contentsOf: pdf), holdOriginal: holdOriginal)
         let host = UUID().uuidString.lowercased() + ".invalid"
         PreviewProtocol.servers.withLock { $0[host] = server }
+        let disk = WorkspaceDisk(root: root.appending(path: "support/.workspaces"))
         addTeardownBlock {
             server.releaseOriginal.signal()
             PreviewProtocol.servers.withLock { $0[host] = nil }
+            try disk.remove("me")
             try? FileManager.default.removeItem(at: root)
         }
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [PreviewProtocol.self]
         let client = try MattermostClient(server: XCTUnwrap(URL(string: "https://" + host)), token: "fixture", configuration: session)
         let store = AttachmentStore(cacheRoot: root.appending(component: "cache"), supportRoot: root.appending(component: "support"))
+        store.useWorkspaceDisk(disk)
         store.configure(client: client, accountID: "me")
         return Fixture(store: store, directory: root, network: server)
     }
@@ -163,6 +166,27 @@ final class AttachmentTransferPolicyTests: XCTestCase {
         await fixture.store.prepare(fixture.image, preferPreview: true)
         XCTAssertNotNil(fixture.store.thumbnailURL(for: fixture.image))
         XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/image/preview"])
+    }
+
+    func testRevisitingPreviewDoesNotInvalidateThumbnails() async throws {
+        let fixture = try fixture()
+        let store = fixture.store
+        await store.prepare(fixture.image, preferPreview: true)
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        let url = withObservationTracking {
+            store.thumbnailURL(for: fixture.image)
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        let first = try XCTUnwrap(url)
+        let lease = await store.acquireVisibleThumbnail(fixture.image, allowOriginal: true, preferPreview: true)
+        XCTAssertEqual(lease?.url, first)
+        XCTAssertFalse(changed.withLock { $0 })
+        lease?.release()
+        XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/image/preview"])
+        store.configure(client: nil, accountID: nil)
+        XCTAssertTrue(changed.withLock { $0 })
+        XCTAssertNil(store.thumbnailURL(for: fixture.image))
     }
 
     func testInlineImageUpgradesCachedThumbnailAndReusesPreview() async throws {

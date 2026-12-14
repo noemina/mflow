@@ -54,12 +54,28 @@ final class MessageLinkTests: XCTestCase {
         while !descendants(in: controller.view).contains(where: { ($0 as? MessageLinkTrackingView)?.regions.isEmpty == false }),
               ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
         let scroll = try XCTUnwrap(descendants(in: controller.view).compactMap { $0 as? NSScrollView }.first)
+        let region = try XCTUnwrap(viewport)
+        let windowBounds = controller.view.convert(controller.view.bounds, to: nil)
+        func move(to y: CGFloat) async throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: windowBounds.midX, y: y),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+            NSApp.postEvent(event, atStart: false)
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try await move(to: window.contentLayoutRect.midY)
         scroll.contentView.scroll(to: .init(x: 0, y: 300))
         scroll.reflectScrolledClipView(scroll.contentView)
-        try await Task.sleep(for: .milliseconds(80))
+        let scrollingDeadline = ContinuousClock.now + .seconds(1)
+        while !region.scrolling, ContinuousClock.now < scrollingDeadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(region.scrolling)
+        XCTAssertFalse(region.acceptsHover(duringScroll: false), "Direct clip movement should suppress message actions")
+        XCTAssertTrue(region.acceptsHover(duringScroll: true), "Quick Look should keep tracking the pointer")
+        let idleDeadline = ContinuousClock.now + .seconds(1)
+        while region.scrolling, ContinuousClock.now < idleDeadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(region.acceptsHover(duringScroll: false), "Actions should resume without a mouse move")
 
         let bounds = window.contentLayoutRect
-        let windowBounds = controller.view.convert(controller.view.bounds, to: nil)
         let links = descendants(in: controller.view).compactMap { view -> (MessageLinkTrackingView, CGPoint)? in
             guard let link = view as? MessageLinkTrackingView, let rect = link.regions.first?.rect else { return nil }
             let local = CGPoint(x: rect.midX, y: rect.midY)
@@ -77,15 +93,7 @@ final class MessageLinkTests: XCTestCase {
             let hit = link.hitTest(try XCTUnwrap(link.superview).convert(point, from: nil))
             XCTAssertEqual(hit === link, exposed, "Click at \(point)")
         }
-        let region = try XCTUnwrap(viewport)
         let barFrame = bar.convert(bar.bounds, to: nil)
-        func move(to y: CGFloat) async throws {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: windowBounds.midX, y: y),
-                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
-            NSApp.postEvent(event, atStart: false)
-            try await Task.sleep(for: .milliseconds(30))
-        }
         try await move(to: bounds.maxY - 20)
         XCTAssertTrue(region.containsPointer, "The partially covered row receives hover below the titlebar")
         try await move(to: (bounds.maxY + windowBounds.maxY) / 2)
