@@ -1132,6 +1132,33 @@ final class InboxStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCaughtUpInboxStaysVisibleDuringRefresh() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let gate = DispatchGroup()
+        gate.enter()
+        InboxTransport.state.withLock { $0[host, default: .init()].followingGate = gate }
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let chat = ChatStore()
+        let view = InboxView(store: chat, open: { _ in })
+        let me = try user()
+        let channels = [try channel("following")]
+        XCTAssertEqual(view.displayState, .loading)
+        await chat.inbox.refresh(client: client, user: me, channels: [])
+        XCTAssertEqual(view.displayState, .caughtUp)
+        async let refresh: Void = chat.inbox.refresh(client: client, user: me, channels: channels)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !chat.inbox.busy, ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertTrue(chat.inbox.busy)
+        XCTAssertEqual(view.displayState, .caughtUp)
+        gate.leave()
+        await refresh
+        XCTAssertEqual(view.displayState, .feed)
+    }
+
+    @MainActor
     func testColdInboxShowsCompletedConversationWhileAnotherIsLoading() async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"
         let gate = DispatchGroup()

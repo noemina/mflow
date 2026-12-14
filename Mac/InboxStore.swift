@@ -186,7 +186,7 @@ struct InboxSnapshot: Codable, Sendable {
 @MainActor
 @Observable
 final class InboxStore {
-    private static let log = Logger(subsystem: "com.paulgessinger.MFlow", category: "Inbox")
+    nonisolated private static let log = Logger(subsystem: "com.paulgessinger.MFlow", category: "Inbox")
     private struct ReadUndo {
         let order: Int
         let item: InboxItem
@@ -728,9 +728,20 @@ final class InboxStore {
     private nonisolated static func load(client: MattermostClient, user: MMUser, channels: [MMChannel],
                                           previous: InboxSnapshot, keywords: String, rules: [String: InboxRule], refreshFavorites: Bool,
                                           progress: @MainActor @Sendable (InboxSnapshot, Int, Int) -> Void) async throws -> LoadResult {
+        // Log only slow stages, without channel names, account IDs or message content.
+        var stageStart = ContinuousClock.now
+        func finished(_ stage: String) {
+            let now = ContinuousClock.now
+            let elapsed = stageStart.duration(to: now)
+            if elapsed >= .seconds(2) {
+                log.info("Slow inbox stage \(stage, privacy: .public) took \(String(describing: elapsed), privacy: .public)")
+            }
+            stageStart = now
+        }
         async let preferences = try? client.collapsedThreadsEnabled(userID: user.id)
         let members = try await client.memberships(userID: user.id)
         let collapsed = await preferences ?? previous.collapsed
+        finished("memberships and preferences")
         let byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var state = previous
         state.collapsed = collapsed
@@ -810,7 +821,9 @@ final class InboxStore {
         }
         state.threads.merge(unreadThreads) { _, fresh in fresh }
 
+        finished("unread threads")
         let (directory, partialFavorites) = await stars
+        finished("remaining favorites wait")
         state.favorites = directory
         @Sendable func favorite(_ channel: MMChannel) -> Bool {
             directory.byTeam[channel.teamID]?.contains(channel.id) == true
@@ -895,10 +908,12 @@ final class InboxStore {
                 }
             }
         }
+        finished("unread conversations")
         state.skim.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
         let missing = Set(state.items.flatMap { $0.posts.map(\.userID) } + state.items.compactMap { $0.root?.userID })
             .subtracting(state.authors.keys)
         if !missing.isEmpty, let names = try? await client.users(ids: Array(missing)) { state.authors.merge(names) { _, new in new } }
+        finished("authors")
         state.hasLoadedMemberships = true
         return LoadResult(snapshot: state, issue: issue, partialFavorites: partialFavorites)
     }

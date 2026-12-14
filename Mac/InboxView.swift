@@ -52,21 +52,52 @@ struct InboxView: View {
         guard let id = active?.id else { return nil }
         return conversations.first { $0.contains(id) }
     }
-    private var loading: Bool {
-        inbox.busy || (!inbox.snapshot.hasLoadedMemberships && !store.isOffline && inbox.errorMessage == nil && store.errorMessage == nil)
+    enum DisplayState { case feed, caughtUp, loading, unavailable }
+
+    var displayState: DisplayState {
+        if !inbox.items.isEmpty { return .feed }
+        // A completed empty inbox is just as useful during a refresh as a populated one.
+        if inbox.snapshot.hasLoadedMemberships { return .caughtUp }
+        if inbox.busy || (!store.isOffline && inbox.errorMessage == nil && store.errorMessage == nil) { return .loading }
+        return .unavailable
     }
 
-    @ViewBuilder private var loadingState: some View {
-        if let progress = inbox.loadProgress, progress.total > 0 {
-            ProgressView(value: Double(progress.completed), total: Double(progress.total)) {
-                Text("Checking unread conversations")
-            } currentValueLabel: {
-                Text("\(progress.completed) of \(progress.total)")
-            }
-            .frame(maxWidth: 240)
-        } else {
-            ProgressView("Checking for unread conversations…")
+    private var subtitle: Text {
+        switch displayState {
+        case .loading: Text("Checking for unread messages…")
+        case .unavailable: Text("Unavailable")
+        case .caughtUp: Text("Nothing unread")
+        case .feed: Text("^[\(inbox.totalUnread) unread message](inflect: true) in ^[\(inbox.conversationCount) conversation](inflect: true)")
         }
+    }
+
+    private var loadingState: some View {
+        let progress = inbox.loadProgress
+        return VStack(spacing: 10) {
+            Image(systemName: "tray")
+                .font(.system(size: 26, weight: .medium)).foregroundStyle(Color.accentColor)
+                .frame(width: 64, height: 64).background(Color.accentColor.opacity(0.12), in: Circle())
+                .accessibilityHidden(true)
+            Text("Checking your inbox").font(.title2.bold()).padding(.top, 4)
+            Group {
+                if let progress, progress.total > 0 {
+                    Text("Checked \(progress.completed) of \(progress.total) conversations").monospacedDigit()
+                } else if progress != nil {
+                    Text("Finishing up…")
+                } else {
+                    Text("Looking for unread channels and threads…")
+                }
+            }.foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Group {
+                if let progress, progress.total > 0 {
+                    ProgressView(value: Double(progress.completed), total: Double(progress.total))
+                        .accessibilityLabel("Conversations checked")
+                } else {
+                    ProgressView().accessibilityLabel("Checking inbox")
+                }
+            }.progressViewStyle(.linear).controlSize(.small).frame(maxWidth: 200).padding(.top, 8)
+        }
+        .padding(.horizontal, 24).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var layout: some View {
@@ -90,16 +121,13 @@ struct InboxView: View {
                     .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 9))
                     .padding(.horizontal, 12).padding(.vertical, 6)
                 }
-                if inbox.items.isEmpty {
-                    if loading { loadingState.frame(maxWidth: .infinity, maxHeight: .infinity) }
-                    else if !inbox.snapshot.hasLoadedMemberships {
-                        ContentUnavailableView("Inbox unavailable", systemImage: "tray",
-                                               description: Text("Refresh when connected to Mattermost."))
-                    }
-                    else { caughtUp }
-                } else {
-                    feed
-                        .transition(.opacity)
+                switch displayState {
+                case .loading: loadingState
+                case .unavailable:
+                    ContentUnavailableView("Inbox unavailable", systemImage: "tray",
+                                           description: Text("Refresh when connected to Mattermost."))
+                case .caughtUp: caughtUp
+                case .feed: feed.transition(.opacity)
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: inbox.lastReadItem?.id)
@@ -145,8 +173,7 @@ struct InboxView: View {
         }
         .onChange(of: inbox.focusedItemID) { _, _ in consumeExternalFocus() }
         .navigationTitle("Inbox")
-        .navigationSubtitle(inbox.items.isEmpty ? Text("Nothing unread")
-                            : Text("^[\(inbox.totalUnread) unread message](inflect: true) in ^[\(inbox.conversationCount) conversation](inflect: true)"))
+        .navigationSubtitle(subtitle)
     }
 
     // MARK: List
