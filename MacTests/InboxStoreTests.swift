@@ -627,6 +627,58 @@ final class InboxStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testUnauthorizedThreadRequestDiscardsPartialRefreshAndAllowsRetry() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let store = InboxStore()
+        let me = try user(), room = try channel("following")
+        InboxTransport.state.withLock { $0[host, default: .init()].unauthorizedThreads = true }
+        await store.refresh(client: client, user: me, channels: [room])
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertFalse(store.snapshot.hasLoadedMemberships)
+        XCTAssertTrue(store.snapshot.memberships.isEmpty)
+
+        InboxTransport.state.withLock { $0[host]?.unauthorizedThreads = false }
+        await store.refresh(client: client, user: me, channels: [room])
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(store.snapshot.hasLoadedMemberships)
+        XCTAssertNotNil(store.snapshot.memberships[room.id])
+    }
+
+    @MainActor
+    func testWarmRefreshReconcilesCachedThreadsAndFavoritesAcrossTeams() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let channels = try (0..<8).map { i in
+            try decode(MMChannel.self, ["id": "c\(i)", "name": "c\(i)", "display_name": "Room", "type": "O",
+                                        "team_id": "t\(i)", "last_post_at": 9000, "total_msg_count": 14])
+        }
+        var snapshot = InboxSnapshot(userID: "self")
+        for i in 0..<4096 {
+            let id = "root\(i)"
+            let room = channels[i % channels.count]
+            snapshot.threads[id] = try decode(MMFollowedThread.self, ["id": id, "last_viewed_at": 2000,
+                "last_reply_at": 7000, "unread_replies": 1,
+                "post": ["id": id, "channel_id": room.id, "user_id": "peer", "create_at": 1000, "message": "Root"]])
+            snapshot.threadTeams[id] = room.teamID
+        }
+        let store = InboxStore()
+        store.restore(snapshot)
+        await store.refresh(client: client, user: try user(), channels: channels)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.snapshot.threads.count, snapshot.threads.count)
+        XCTAssertTrue(store.snapshot.threads.values.allSatisfy { $0.unreadReplies == 0 })
+        XCTAssertEqual(store.favorites.byTeam["team"], ["following"])
+        XCTAssertTrue(Set(channels.map(\.teamID)).isSubset(of: store.favorites.byTeam.keys))
+    }
+
+    @MainActor
     func testAlreadyReadFollowedThreadAndOwnReplyDoNotKeepChannelBold() throws {
         let room = try channel("c")
         let followed = try decode(MMFollowedThread.self, ["id": "root", "last_viewed_at": 2000,
@@ -1120,6 +1172,7 @@ final class InboxTransport: URLProtocol {
         var favoriteWrites: [[String]] = []
         var unreadLoads: [String] = []
         var hasUndoFixture = false
+        var unauthorizedThreads = false
         var failUnread = false
         var unreadPaths: [String] = []
         var viewedByPosting = false
@@ -1235,6 +1288,11 @@ final class InboxTransport: URLProtocol {
                 }
             case "preferences": json = []
             case "threads":
+                if Self.state.withLock({ $0[url.host!]?.unauthorizedThreads == true }) {
+                    status = 401
+                    json = ["message": "Session expired"]
+                    break
+                }
                 let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
                 XCTAssertEqual(query?.first { $0.name == "unread" }?.value, "true", "Inbox must not page through already-read followed threads")
                 let root: [String: Any] = ["id": "root", "channel_id": "following", "user_id": "peer", "create_at": 1000, "message": "Root"]

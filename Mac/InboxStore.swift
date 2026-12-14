@@ -743,29 +743,36 @@ final class InboxStore {
         var successfulTeams = Set<String>()
         var deniedTeams = Set<String>()
         var directTeam: String?
-        try await withThrowingTaskGroup(of: (String, Result<[MMFollowedThread], Error>).self) { group in
+        // With Swift 6.4.2 in Release, a (String, Result<[MMFollowedThread], Error>)
+        // group element lost responses and could abort in AsyncTask::completeFuture.
+        enum TeamResponse: Sendable {
+            case loaded(String, [MMFollowedThread])
+            case failed(String, Error)
+        }
+        try await withThrowingTaskGroup(of: TeamResponse.self) { group in
             var iterator = teams.sorted().makeIterator()
             func submit(_ team: String) {
                 let excludeDirect = directTeam != nil
                 group.addTask {
                     do {
-                        return (team, .success(try await client.followedThreads(userID: user.id, teamID: team,
-                                                                               unreadOnly: true, excludeDirect: excludeDirect)))
-                    } catch { return (team, .failure(error)) }
+                        let threads = try await client.followedThreads(userID: user.id, teamID: team,
+                                                                       unreadOnly: true, excludeDirect: excludeDirect)
+                        return .loaded(team, threads)
+                    } catch { return .failed(team, error) }
                 }
             }
             for _ in 0..<min(4, teams.count) { if let team = iterator.next() { submit(team) } }
-            for try await (team, result) in group {
+            for try await result in group {
                 try Task.checkCancellation()
                 switch result {
-                case let .success(threads):
+                case let .loaded(team, threads):
                     successfulTeams.insert(team)
                     if directTeam == nil { directTeam = team }
                     for thread in threads where byID[thread.post.channelID] != nil {
                         unreadThreads[thread.id] = thread
                         state.threadTeams[thread.id] = team
                     }
-                case let .failure(error):
+                case let .failed(team, error):
                     if (error as? MattermostError)?.isUnauthorized == true { throw error }
                     issue = error.localizedDescription
                     if case let MattermostError.http(status, _) = error, [403, 404].contains(status) { deniedTeams.insert(team) }
