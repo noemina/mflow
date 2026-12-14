@@ -1,76 +1,243 @@
 import MFlowCore
 import SwiftUI
 
+private enum ShelfScope {
+    case all, direct, channels
+
+    func includes(_ channel: MMChannel?) -> Bool {
+        switch self {
+        case .all: true
+        case .direct: channel?.isDM == true
+        case .channels: channel?.isDM == false
+        }
+    }
+}
+
+private struct ShelfFilters: View {
+    @Binding var scope: ShelfScope
+    let total: Int
+    let direct: Int
+    let channels: Int
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 6) {
+                WorkspaceFilterPill(title: String(localized: "All"), count: total, selected: scope == .all) { scope = .all }
+                WorkspaceFilterPill(title: String(localized: "Direct"), count: direct, selected: scope == .direct) { scope = .direct }
+                WorkspaceFilterPill(title: String(localized: "Channels"), count: channels, selected: scope == .channels) { scope = .channels }
+            }
+        }.scrollIndicators(.hidden)
+    }
+}
+
+private struct ShelfCard: ViewModifier {
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12)
+        content
+            .background(.quaternary.opacity(hovered ? 0.6 : 0.35), in: shape)
+            .overlay { shape.strokeBorder(.quaternary) }
+            .contentShape(shape)
+            .onTranscriptHover { hovered = $0 }
+    }
+}
+
 struct DraftsShelf: View {
     let store: ChatStore
+    var embedded = false
+    let open: (JumpRoute) -> Void
+    @State private var scope = ShelfScope.all
+    @State private var query = ""
+
+    var body: some View {
+        let queued = store.queuedMessages.map { DraftPreview(store: store, queued: $0) }
+        let drafts = store.draftChannelIDs.map { DraftPreview(store: store, key: $0) }
+        let all = queued + drafts
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(spacing: 0) {
+            if let error = store.draftSyncError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.secondary).padding(10)
+            }
+            if all.isEmpty {
+                ContentUnavailableView("No drafts", systemImage: "square.and.pencil", description: Text("Unsent messages will appear here."))
+            } else {
+                messages(queued: queued.filter { $0.matches(scope, text) }, drafts: drafts.filter { $0.matches(scope, text) })
+                    .safeAreaBar(edge: .top, spacing: 0) {
+                        ShelfFilters(scope: $scope, total: all.count,
+                                     direct: all.count { $0.channel?.isDM == true },
+                                     channels: all.count { $0.channel?.isDM == false })
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                    }
+            }
+        }
+        .navigationTitle("Drafts")
+        .navigationSubtitle(all.isEmpty ? Text("All Teams") : Text("^[\(all.count) message](inflect: true) · All Teams"))
+        .workspaceFilter("Filter drafts and outbox", id: "drafts.filter", text: $query, embedded: embedded)
+    }
+
+    private func messages(queued: [DraftPreview], drafts: [DraftPreview]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                section("Outbox", queued)
+                section("Unsent drafts", drafts)
+            }.padding(.horizontal, 14).padding(.bottom, 12)
+        }
+        .overlay {
+            if queued.isEmpty && drafts.isEmpty {
+                ContentUnavailableView("No matching messages", systemImage: "line.3.horizontal.decrease")
+            }
+        }
+        .transcriptHoverViewport()
+    }
+
+    @ViewBuilder private func section(_ title: LocalizedStringKey, _ items: [DraftPreview]) -> some View {
+        if !items.isEmpty {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.horizontal, 10).padding(.top, 10).accessibilityAddTraits(.isHeader)
+            ForEach(items) { item in
+                DraftMessageRow(store: store, item: item, open: open)
+            }
+        }
+    }
+}
+
+private struct DraftPreview: Identifiable {
+    let id: String
+    let channel: MMChannel?
+    let route: JumpRoute
+    let text: String
+    let files: [String]
+    let remoteCount: Int
+    let queued: QueuedMessage?
+
+    @MainActor init(store: ChatStore, key: String) {
+        let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+        let channelID = parts.first ?? key
+        id = key
+        channel = store.channel(withID: channelID)
+        route = parts.count == 2 ? .thread(channelID: channelID, rootID: parts[1]) : .channel(channelID)
+        text = store.draftText(in: key)
+        files = store.attachments.staged(for: key).map(\.name)
+        remoteCount = store.draftFileIDs(in: key).count
+        queued = nil
+    }
+
+    @MainActor init(store: ChatStore, queued: QueuedMessage) {
+        id = queued.id
+        channel = store.channel(withID: queued.channelID)
+        route = queued.rootID.map { .thread(channelID: queued.channelID, rootID: $0) } ?? .channel(queued.channelID)
+        text = queued.text
+        files = queued.files.map(\.name)
+        remoteCount = queued.remoteFileIDs.count
+        self.queued = queued
+    }
+
+    func matches(_ scope: ShelfScope, _ query: String) -> Bool {
+        guard scope.includes(channel) else { return false }
+        return query.isEmpty || text.localizedCaseInsensitiveContains(query)
+            || channel?.workspaceTitle.localizedCaseInsensitiveContains(query) == true
+            || channel?.teamDisplayName?.localizedCaseInsensitiveContains(query) == true
+            || files.contains { $0.localizedCaseInsensitiveContains(query) }
+    }
+}
+
+private struct DraftMessageRow: View {
+    let store: ChatStore
+    let item: DraftPreview
     let open: (JumpRoute) -> Void
 
     var body: some View {
-        Group {
-            if store.draftChannelIDs.isEmpty && store.queuedMessages.isEmpty {
-                ContentUnavailableView("No drafts", systemImage: "square.and.pencil", description: Text("Unsent messages will appear here."))
+        VStack(alignment: .leading, spacing: 0) {
+            if let queued = item.queued {
+                preview
+                outboxActions(queued)
             } else {
-                List {
-                    if let error = store.draftSyncError {
-                        Text(error).font(.caption).foregroundStyle(.secondary)
+                Button { open(item.route) } label: { preview }
+                    .buttonStyle(.plain).accessibilityHint("Continue editing this draft")
+                    .contextMenu {
+                        Button("Continue Editing") { open(item.route) }
+                        OpenConversationWindowButton(route: item.route)
                     }
-                    if !store.queuedMessages.isEmpty {
-                        Section("Outbox") {
-                            ForEach(store.queuedMessages) { item in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(title(item.channelID)).fontWeight(.semibold)
-                                        Text(verbatim: item.text.isEmpty ? item.files.map(\.name).joined(separator: ", ") : item.text).lineLimit(3)
-                                        Text(item.failure ?? "Waiting to send").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if item.failure != nil { Button("Retry") { Task { await store.retryQueued(item.id) } } }
-                                    Button("Discard", role: .destructive) { store.discardQueued(item.id) }
-                                }.padding(.vertical, 3)
-                            }
-                        }
-                    }
-                    if !store.draftChannelIDs.isEmpty {
-                        Section("Unsent drafts") {
-                            ForEach(store.draftChannelIDs, id: \.self) { id in
-                                let pieces = id.split(separator: ":", maxSplits: 1).map(String.init)
-                                let channelID = pieces.first ?? id
-                                let isThread = pieces.count == 2
-                                let staged = store.attachments.staged(for: id)
-                                Button {
-                                    open(isThread ? .thread(channelID: channelID, rootID: pieces[1]) : .channel(channelID))
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text((isThread ? "Thread in " : "") + title(channelID)).fontWeight(.semibold)
-                                        if !store.draftText(in: id).isEmpty {
-                                            Text(verbatim: store.draftText(in: id)).lineLimit(3).foregroundStyle(.secondary)
-                                        }
-                                        if !store.draftFileIDs(in: id).isEmpty {
-                                            Label("\(store.draftFileIDs(in: id).count) attached from Mattermost", systemImage: "paperclip").font(.caption)
-                                        }
-                                        if !staged.isEmpty { Label(staged.map(\.name).joined(separator: ", "), systemImage: "paperclip").font(.caption) }
-                                    }.padding(.vertical, 3)
-                                }.buttonStyle(.plain)
-                                if let conflict = store.draftConflicts[id] {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(conflict.remote == nil ? "This draft was deleted on Mattermost." : "This draft also changed on Mattermost.")
-                                        if let remote = conflict.remote {
-                                            Text(verbatim: remote.message).foregroundStyle(.secondary).lineLimit(3)
-                                        }
-                                        HStack {
-                                            Button("Keep Mac version") { store.resolveDraftConflict(in: id, keepLocal: true) }
-                                            Button("Use Mattermost version") { store.resolveDraftConflict(in: id, keepLocal: false) }
-                                        }
-                                    }.font(.caption)
-                                }
-                            }
-                        }
+                if let conflict = store.draftConflicts[item.id] { resolution(conflict) }
+            }
+        }
+        .modifier(ShelfCard())
+        .environment(\.messageTeamID, item.channel?.teamID ?? "")
+    }
+
+    private var preview: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if let channel = item.channel, channel.isDM {
+                WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 36,
+                                user: store.user.flatMap { channel.directPartnerID(for: $0.id) })
+            } else {
+                Image(systemName: item.channel?.channelSymbol ?? "bubble.left")
+                    .font(.title3.weight(.medium)).foregroundStyle(Color.accentColor)
+                    .frame(width: 36, height: 36).background(Color.accentColor.opacity(0.12), in: Circle())
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    if let channel = item.channel {
+                        Text(verbatim: channel.workspaceTitle).fontWeight(.semibold).lineLimit(1)
+                        ChannelTeamTag(store: store, channel: channel, alwaysShowTeam: true).layoutPriority(-1)
+                    } else { Text("Conversation").fontWeight(.semibold) }
+                    Spacer(minLength: 0)
+                    if item.queued == nil {
+                        Image(systemName: "square.and.pencil").foregroundStyle(Color.accentColor).accessibilityHidden(true)
                     }
                 }
+                if !item.text.isEmpty {
+                    MessageText(source: item.text).lineLimit(3).multilineTextAlignment(.leading)
+                }
+                if case .thread = item.route {
+                    Label("Thread reply", systemImage: UnreadBadge.Kind.reply.symbol).font(.caption).foregroundStyle(.secondary)
+                }
+                Group {
+                    if !item.files.isEmpty {
+                        Label(item.files.joined(separator: ", "), systemImage: "paperclip").lineLimit(1).truncationMode(.middle)
+                    }
+                    if item.remoteCount > 0 {
+                        Label("\(item.remoteCount) attached from Mattermost", systemImage: "paperclip")
+                    }
+                }
+                .font(item.text.isEmpty ? .body : .caption)
+                .foregroundStyle(item.text.isEmpty ? .primary : .secondary)
             }
-        }.navigationTitle("Drafts")
+            .labelStyle(.titleAndIcon)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }
-    private func title(_ id: String) -> String { store.channels.first { $0.id == id }?.workspaceTitle ?? "Conversation" }
+
+    private func outboxActions(_ queued: QueuedMessage) -> some View {
+        HStack {
+            if let failure = queued.failure {
+                Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            } else {
+                Label("Waiting to send", systemImage: "clock").foregroundStyle(.secondary)
+            }
+            Spacer()
+            if queued.failure != nil { Button("Retry") { Task { await store.retryQueued(queued.id) } } }
+            Button("Discard", role: .destructive) { store.discardQueued(queued.id) }
+        }.font(.caption).controlSize(.small).padding(.horizontal, 14).padding(.bottom, 12)
+    }
+
+    private func resolution(_ conflict: DraftConflict) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            Label(conflict.remote == nil ? "This draft was deleted on Mattermost." : "This draft also changed on Mattermost.",
+                  systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            if let remote = conflict.remote {
+                Text(verbatim: remote.message).foregroundStyle(.secondary).lineLimit(3)
+            }
+            HStack {
+                Button("Keep Mac version") { store.resolveDraftConflict(in: item.id, keepLocal: true) }
+                Button("Use Mattermost version") { store.resolveDraftConflict(in: item.id, keepLocal: false) }
+            }
+        }.font(.caption).controlSize(.small).padding(.horizontal, 14).padding(.bottom, 12)
+    }
 }
 
 struct SavedShelf: View {
@@ -81,15 +248,12 @@ struct SavedShelf: View {
     @State private var reload = 0
     @State private var loading = true
     @State private var errorText: String?
-    @State private var scope = Scope.all
+    @State private var scope = ShelfScope.all
     @State private var query = ""
-
-    private enum Scope { case all, direct, channels }
 
     private func matches(_ post: MMPost, text: String) -> Bool {
         let channel = store.channel(withID: post.channelID)
-        if scope == .direct && channel?.isDM != true { return false }
-        if scope == .channels && channel?.isDM != false { return false }
+        guard scope.includes(channel) else { return false }
         if text.isEmpty { return true }
         let author = store.users[post.userID] ?? store.inbox.authors[post.userID]
         return post.message.localizedCaseInsensitiveContains(text)
@@ -134,13 +298,8 @@ struct SavedShelf: View {
     private var filters: some View {
         let direct = posts.count { store.channel(withID: $0.channelID)?.isDM == true }
         let channels = posts.count { store.channel(withID: $0.channelID)?.isDM == false }
-        let pills = HStack(spacing: 6) {
-            WorkspaceFilterPill(title: String(localized: "All"), count: posts.count, selected: scope == .all) { scope = .all }
-            WorkspaceFilterPill(title: String(localized: "Direct"), count: direct, selected: scope == .direct) { scope = .direct }
-            WorkspaceFilterPill(title: String(localized: "Channels"), count: channels, selected: scope == .channels) { scope = .channels }
-        }
         return HStack {
-            ScrollView(.horizontal) { pills }.scrollIndicators(.hidden)
+            ShelfFilters(scope: $scope, total: posts.count, direct: direct, channels: channels)
             if loading { ProgressView("Loading more saved messages…").labelsHidden().controlSize(.small) }
         }.padding(.horizontal, 16).padding(.vertical, 8)
     }
@@ -223,7 +382,6 @@ private struct SavedMessageRow: View {
     let post: MMPost
     let open: () -> Void
     let remove: () -> Void
-    @State private var hovered = false
 
     private var name: String {
         store.users[post.userID]?.displayName ?? store.inbox.authors[post.userID]?.displayName ?? String(localized: "Member")
@@ -231,7 +389,6 @@ private struct SavedMessageRow: View {
 
     var body: some View {
         let channel = store.channel(withID: post.channelID)
-        let shape = RoundedRectangle(cornerRadius: 12)
         HStack(alignment: .top, spacing: 0) {
             Button(action: open) {
                 HStack(alignment: .top, spacing: 10) {
@@ -255,10 +412,7 @@ private struct SavedMessageRow: View {
                 .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(Color.accentColor)
                 .help("Remove from Saved").padding(.horizontal, 12).padding(.top, 12)
         }
-        .background(.quaternary.opacity(hovered ? 0.6 : 0.35), in: shape)
-        .overlay { shape.strokeBorder(.quaternary) }
-        .contentShape(shape)
-        .onTranscriptHover { hovered = $0 }
+        .modifier(ShelfCard())
         .environment(\.messageTeamID, channel?.teamID ?? "")
         .contextMenu {
             Button("Open Message in Context", action: open)
@@ -613,7 +767,7 @@ struct WorkspaceSecondaryView: View {
                                   backToChannel: scopedFiles.map { id in { navigate(.channel(id)) } },
                                   jump: { navigate(.message(channelID: $0, postID: $1)) }, forward: { forwarding = ForwardFile(lease: $0) })
                     .id(scopedFiles)
-            case .drafts: DraftsShelf(store: store, open: navigate)
+            case .drafts: DraftsShelf(store: store, embedded: embedded, open: navigate)
             case .saved: SavedShelf(store: store, embedded: embedded) { navigate(.message(channelID: $0.channelID, postID: $0.id)) }
             case let .channel(id): channelScreen(id, post: nil)
             case let .message(id, post): channelScreen(id, post: post)

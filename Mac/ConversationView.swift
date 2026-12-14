@@ -449,10 +449,8 @@ struct ConversationView: View {
                 shortcut("Files", "doc.on.doc", .files)
                 shortcut("Saved", "bookmark", .saved)
                     .help("Show saved messages from all teams (⌘4)")
-                // Drafts earn a row only while there is something in them.
-                if !store.draftChannelIDs.isEmpty || store.navigation == .drafts {
-                    shortcut("Drafts", "square.and.pencil", .drafts, store.draftChannelIDs.count)
-                }
+                shortcut("Drafts", "square.and.pencil", .drafts)
+                    .help("Show drafts from all teams (⌘5)")
             }
             if store.inbox.favoritesIncomplete {
                 Button("Refresh Favorites", systemImage: "exclamationmark.triangle") {
