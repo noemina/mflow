@@ -2,16 +2,6 @@ import AppKit
 import MFlowCore
 import SwiftUI
 
-/// Tracks the last 85 points of the transcript without observing every scroll offset.
-struct ConversationBottomProximity: View {
-    let changed: (Bool) -> Void
-
-    var body: some View {
-        Color.clear.frame(height: 85).allowsHitTesting(false).accessibilityHidden(true)
-            .onScrollVisibilityChange(threshold: 0.01, changed)
-    }
-}
-
 struct UnreadMessagesDivider: View {
     static func firstUnread(in posts: [MMPost], after boundary: Date?, excluding rootID: String? = nil) -> MMPost? {
         // A never-opened channel starts at the bottom. A known unread thread with a zero
@@ -81,11 +71,11 @@ struct QueuedTranscriptRow: View {
     }
 }
 
-private enum PostAction {
+enum PostAction {
     case react(String, add: Bool), save, pin, edit, delete
 }
 
-private struct PostActions {
+struct PostActions {
     let savedIDs: Set<String>
     let active: Bool
     let perform: @MainActor (PostAction, MMPost) -> Void
@@ -107,7 +97,7 @@ struct TranscriptAccessory<Content: View>: View {
     }
 }
 
-private extension EnvironmentValues {
+extension EnvironmentValues {
     @Entry var postActions: PostActions? = nil
 }
 
@@ -183,13 +173,15 @@ struct ChannelMessageRow: View {
     var threadOpen = false
     var openThread: (() -> Void)? = nil
     @Environment(\.postActions) private var actions
-    @Environment(\.messageEdit) private var edit
     private var saved: Bool { actions?.savedIDs.contains(post.id) == true }
     private func perform(_ action: PostAction) { actions?.perform(action, post) }
     @Environment(EmojiStore.self) private var emoji: EmojiStore?
     @State private var hovered = false
     @State private var hasHovered = false
     @State private var emojiPicker = false
+    private var controls: MessageControls {
+        MessageControls(post: post, channel: channel, store: store, grouped: grouped, openThread: openThread)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -238,14 +230,17 @@ struct ChannelMessageRow: View {
                     in: RoundedRectangle(cornerRadius: 12))
         .frame(minHeight: 23)
         .overlay(alignment: .topTrailing) {
-            if hasHovered || emojiPicker { actionBar }
+            // Keep the menu anchor mounted when the pointer leaves for a menu.
+            if hasHovered || emojiPicker {
+                controls.bar(hovered: $hovered, emojiPicker: $emojiPicker)
+            }
         }
         .contentShape(Rectangle())
         .onTranscriptHover(duringScroll: false) { inside in
             hovered = inside
             if inside { hasHovered = true }
         }
-        .contextMenu { messageActions }
+        .contextMenu { controls.menu { emojiPicker = true } }
         #if MFLOW_TRANSCRIPT_BENCHMARK
         .overlay(alignment: .trailing) {
             if post.id == context.last?.id {
@@ -254,35 +249,6 @@ struct ChannelMessageRow: View {
         }
         #endif
     }
-    // Mount the controls on first use. Keeping the anchor alive lets its menu outlive a hover.
-    private var actionBar: some View {
-        HStack(spacing: 6) {
-            Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
-            if let openThread {
-                Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
-            }
-            Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark") { perform(.save) }
-                .help(saved ? "Remove from Saved" : "Save message")
-            Menu { messageActions } label: { Label("Message actions", systemImage: "ellipsis") }
-                .menuStyle(.borderlessButton).fixedSize().help("More actions")
-        }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, grouped ? 3 : 5)
-            .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
-            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-            .padding(.trailing, 8)
-            .opacity(hovered || emojiPicker ? 1 : 0)
-            .disabled(!hovered && !emojiPicker)
-            .allowsHitTesting(hovered || emojiPicker)
-            .accessibilityHidden(!hovered && !emojiPicker)
-            .onChange(of: actions?.active) { _, active in
-                if active == false { hovered = false; emojiPicker = false }
-            }
-            .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
-                emojiPicker = false
-                let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }
-                perform(.react(name, add: !selected))
-            } }
-    }
-
     private var author: String { store.users[post.userID]?.displayName ?? (post.userID.isEmpty ? "System" : "Member " + String(post.userID.prefix(6))) }
     @ViewBuilder private var reactionButtons: some View {
         let groups = Dictionary(grouping: post.reactions, by: \.emojiName)
@@ -311,12 +277,81 @@ struct ChannelMessageRow: View {
                 .help(([":\(name):"] + names).joined(separator: "\n"))
         }
     }
-    @ViewBuilder private var messageActions: some View {
-        if let openThread {
+}
+
+/// Reuse the same menu contents and emoji picker in a SwiftUI row and a native table cell.
+@MainActor
+struct MessageControls {
+    let post: MMPost
+    let channel: MMChannel
+    let store: ChatStore
+    let grouped: Bool
+    let openThread: (() -> Void)?
+
+    func bar(hovered: Binding<Bool>, emojiPicker: Binding<Bool>) -> some View {
+        MessageActionBar(controls: self, hovered: hovered, emojiPicker: emojiPicker)
+    }
+
+    func menu(_ showPicker: @escaping () -> Void) -> some View {
+        MessageActionMenu(controls: self, showPicker: showPicker)
+    }
+}
+
+private struct MessageActionBar: View {
+    let controls: MessageControls
+    @Binding var hovered: Bool
+    @Binding var emojiPicker: Bool
+    @Environment(\.postActions) private var actions
+
+    var body: some View {
+        let post = controls.post
+        let saved = actions?.savedIDs.contains(post.id) == true
+        HStack(spacing: 6) {
+            Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")
+            if let openThread = controls.openThread {
+                Button("Reply in thread", systemImage: "arrowshape.turn.up.left", action: openThread).help("Reply in thread")
+            }
+            Button(saved ? "Remove from Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark") { actions?.perform(.save, post) }
+                .help(saved ? "Remove from Saved" : "Save message")
+            Menu { controls.menu { emojiPicker = true } } label: { Label("Message actions", systemImage: "ellipsis") }
+                .menuStyle(.borderlessButton).fixedSize().help("More actions")
+        }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 9).padding(.vertical, controls.grouped ? 3 : 5)
+            .background(.regularMaterial, in: Capsule()).overlay { Capsule().stroke(.quaternary) }
+            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+            .padding(.trailing, 8)
+            .opacity(hovered || emojiPicker ? 1 : 0)
+            .disabled(!hovered && !emojiPicker)
+            .allowsHitTesting(hovered || emojiPicker)
+            .accessibilityHidden(!hovered && !emojiPicker)
+            .onChange(of: actions?.active) { _, active in
+                if active == false { hovered = false; emojiPicker = false }
+            }
+            .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
+                emojiPicker = false
+                let selected = post.reactions.contains { $0.emojiName == name && $0.userID == controls.store.user?.id }
+                actions?.perform(.react(name, add: !selected), post)
+            } }
+    }
+}
+
+private struct MessageActionMenu: View {
+    let controls: MessageControls
+    let showPicker: () -> Void
+    @Environment(\.postActions) private var actions
+    @Environment(\.messageEdit) private var edit
+
+    private func perform(_ action: PostAction) { actions?.perform(action, controls.post) }
+
+    var body: some View {
+        let post = controls.post
+        let store = controls.store
+        let channel = controls.channel
+        let saved = actions?.savedIDs.contains(post.id) == true
+        if let openThread = controls.openThread {
             Button("Reply in Thread", systemImage: "bubble.left.and.bubble.right", action: openThread)
             OpenConversationWindowButton(route: .thread(containing: post))
         }
-        Button("Add Reaction", systemImage: "face.smiling") { emojiPicker = true }
+        Button("Add Reaction", systemImage: "face.smiling", action: showPicker)
         MarkMessageUnreadButton(store: store, channel: channel, post: post)
         MarkConversationReadButton(store: store, channel: channel, thread: store.inbox.snapshot.threads[post.rootID])
         Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark") { perform(.save) }

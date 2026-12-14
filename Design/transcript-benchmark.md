@@ -82,9 +82,11 @@ I also ran the same capture on commit `513bffe` at 60 Hz. Two attempts failed th
 
 For manual scrolling, run `just preview-native-scroll`. The Release test host opens **MFlow — Native AppKit Preview** with the image-heavy sample selected. Switch to **Mixed** to try mostly text. Closing the preview ends the session. This mode uses the same anonymized layouts and generated images as the measurements below, without automated scrolling or screen capture.
 
-These commands opt in to reading cached message layouts in the MFlow test host. The standard synthetic benchmarks and ordinary builds exclude this reader. Run on an unlocked Mac, leave the pointer outside the transcript and keep each test window uncovered. Each command takes about 80 seconds after compilation.
+These commands opt in to reading cached message layouts in the MFlow test host. The standard synthetic benchmarks and ordinary builds exclude this reader. Run on an unlocked Mac, leave the pointer outside the transcript and keep each test window uncovered. The full comparison takes about 100 seconds after compilation. The production-only commands each take about 20 seconds.
 
 ```sh
+just benchmark-scroll-production app
+just benchmark-scroll-production display
 just benchmark-scroll-cached app
 just benchmark-scroll-cached app reverse
 just benchmark-scroll-cached display
@@ -101,7 +103,9 @@ Each fixture combines the last 25 eligible posts from four conversations. The mi
 
 ### What gets measured
 
-All four paths open the same workspace shell with 100 messages. The SwiftUI paths use the normal channel timeline with either a lazy or an eager vertical stack. Both AppKit tables cache row heights at the current width and reuse cells. One rebinds the SwiftUI message row inside an `NSHostingView`. The other uses native text fields, attributed text, initials avatars and image views. The native prototype supports the sampled content, with no production message actions, full Markdown rendering, editing or live history updates. Native text layout also produces slightly different row heights.
+The comparison opens the same workspace shell with 100 messages per renderer. The SwiftUI baselines lay out the channel rows in a lazy or eager vertical stack. Both prototype AppKit tables cache row heights at the current width and reuse cells. One rebinds the SwiftUI message row inside an `NSHostingView`. The other uses native text fields, attributed text, initials avatars and image views. The native prototype supports the sampled content, with no production message actions, full Markdown rendering, editing or live history updates. Native text layout also produces slightly different row heights.
+
+The fifth renderer, `production`, uses the actual channel screen. Channels, DMs and threads share a native table. It reuses AppKit cells for ordinary text, web links, inline formatting and single images. SwiftUI cells handle workspace references, emoji shortcodes, equations, code blocks, thread chips, reactions, saved or pinned status, galleries and other files. The table measures rows at the available width and tracks the top visible row and offset through changes. The main channel still opens a recent slice first and includes older cached messages when scrolling reaches the top.
 
 Every pass applies 3,600 points of input over three seconds, starting at the bottom. The first pass loads new previews. The repeat checks for zero new previews. The driver verifies the input distance separately from the final distance to the bottom. A lazy stack can revise its estimated height, so the latter can change without an equivalent visible jump. The display runs check for actual preview bands in the window and time changes using the same frame probe as the synthetic benchmark.
 
@@ -141,7 +145,27 @@ The separate display comparison includes two complete, visible runs in opposite 
 
 Native AppKit was the strongest overall candidate. It used 55% less main-thread CPU than the lazy stack on the image-heavy sample and 43% less on the mixed sample. It also delivered the most captured changes in each workload and had no captured gaps over 50 ms. Hosting SwiftUI in reusable cells had the fewest image-heavy gaps over 25 ms, but one third of those exceeded 50 ms. Eager SwiftUI helped the mixed sample and struggled with images even after all previews were cached.
 
-These are two short samples from one machine at 60 Hz. The native prototype still showed uneven intervals. A production decision should include measuring the cost of restoring message interactions, accessibility, rich content, paging and live updates, and repeating the test at 120 Hz.
+These prototype measurements predate production integration and cover two short samples from one machine at 60 Hz. Even the fastest renderer showed some uneven intervals.
+
+### Integrated AppKit transcript on 14 December 2026
+
+The production renderer ran on the same 60 Hz Mac and matched the earlier sample counts for messages, images, grouping and multiline text. Two Release runs each replayed both fixtures, first with new previews and then with cached previews. Each row below covers four three-second scrolls. One image-heavy repeat was occluded during CPU measurement. The SwiftUI and prototype columns use the earlier runs above, so differences also include run-to-run variation.
+
+| Sample | Lazy SwiftUI CPU | Prototype CPU | Integrated CPU | Integrated open, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed | 4.82 s | 2.73 s | 2.93 s | 344 / 402 |
+| Image-heavy | 3.48 s | 1.57 s | 1.60 s | 228 / 238 |
+
+Main-thread CPU fell by 39% on mixed messages and 54% on image-heavy messages relative to the earlier lazy stack. Every integrated pass moved 3,600 points without a measured offset correction. First passes loaded three new previews on mixed messages and ten on image-heavy messages. Repeats loaded none.
+
+One separate display run completed with both windows visible. Two interrupted attempts were discarded. Each row covers six seconds of scrolling. The gap counts overlap. No 120 Hz display run was available.
+
+| Sample | Captured changes | Gaps over 25 ms | Gaps over 50 ms | First / repeat p95, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed | 325 | 34 | 0 | 33.6 / 32.9 |
+| Image-heavy | 349 | 9 | 0 | 22.7 / 18.5 |
+
+The mixed sample still showed uneven delivery. These fixtures exercise generated previews, ordinary text, links and grouping. They do not predict the cost of a conversation full of equations, reactions, or other hosted content.
 
 ## Warm channel switching
 
@@ -155,7 +179,7 @@ Reuse requires the same posts and read cursor. Unread activity, history navigati
 
 ### What the test measures
 
-`testWarmSwitches` alternates between a DM and a public channel. It compares rebuilding the screen (`swiftUI`) with the app's two-screen cache (`cached`). `testRotatingChannels` cycles through two DMs and two public channels so every switch misses the view cache. Both assert whether the app actually reused a transcript on every measured selection. `testRendererExperiments` runs the alternative implementations separately.
+`testWarmSwitches` alternates between a DM and a public channel. It compares rebuilding the screen (historically labeled `swiftUI`) with the app's two-screen cache (`cached`). Both now use the production table. `testRotatingChannels` cycles through two DMs and two public channels so every switch misses the view cache. Both assert whether the app actually reused a transcript on every measured selection. `testRendererExperiments` runs the alternative implementations separately.
 
 Each conversation has 80 decoded posts with alternating authors and a second line every fourth message. The timeline starts with the latest 40 rows. There are no attachments, unread jumps, network waits for the latest page or live edits. Each window discards four warmup selections and measures 20. Repeating the run in reverse order gives 40 timings per configuration.
 

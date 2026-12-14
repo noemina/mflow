@@ -60,7 +60,14 @@ enum MessageInline {
         return cache
     }()
 
-    static func clearCache() { prepared.removeAllObjects() }
+    static func clearCache() {
+        prepared.removeAllObjects()
+        NativeMessageCell.clearCache()
+    }
+
+    static func containsShortcode(_ source: String) -> Bool {
+        source.contains(":") && shortcodes.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)) != nil
+    }
 
     static func text(_ source: String, size: CGFloat = NSFont.systemFontSize, emoji: EmojiStore? = nil) -> Text {
         render(source, size: size, emoji: emoji).text
@@ -99,9 +106,7 @@ enum MessageInline {
         var marker = "\u{fffc}"
         while source.contains(marker) { marker += "\u{fffc}" }
         let (markdown, formulas) = prepare(source, marker: marker)
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        var formatted = (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
-        addLinks(to: &formatted)
+        let formatted = attributed(markdown)
         let hasLinks = formatted.runs.contains { $0.link != nil }
         var remaining = formatted[formatted.startIndex..<formatted.endIndex]
         var pieces: [Piece] = []
@@ -122,6 +127,13 @@ enum MessageInline {
         let result = Prepared(pieces: pieces, hasLinks: hasLinks)
         prepared.setObject(result, forKey: key, cost: source.utf8.count + 128 * pieces.count)
         return result
+    }
+
+    static func attributed(_ markdown: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        var formatted = (try? AttributedString(markdown: markdown, options: options)) ?? AttributedString(markdown)
+        addLinks(to: &formatted)
+        return formatted
     }
 
     static func addLinks(to text: inout AttributedString) {

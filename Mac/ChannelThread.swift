@@ -22,7 +22,7 @@ struct ChannelThread: View {
     @State private var loading = true
     @State private var loadedLatest = false
     @State private var positioned = false
-    @State private var scrollPosition = ScrollPosition(idType: String.self)
+    @State private var scrollPosition = TranscriptPosition()
     @State private var checkedMembership = false
     @State private var openingUnread: ChannelUnreadRequest?
     @State private var readVisit = InboxReadVisit()
@@ -96,37 +96,14 @@ struct ChannelThread: View {
             if let errorText { Text(errorText).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 6) }
             if loading && posts.isEmpty && queued.isEmpty { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(transcript.enumerated(), id: \.element.id) { index, post in
-                                VStack(alignment: .leading, spacing: 0) {
-                                    let startsUnread = post.id == firstUnreadID
-                                    if startsUnread { UnreadMessagesDivider() }
-                                    let grouped = !startsUnread && index > 0 && post.groups(with: transcript[index - 1])
-                                    ChannelMessageRow(post: post, channel: channel, context: transcript, store: store, grouped: grouped)
-                                    if post.id == rootID {
-                                        HStack(spacing: 8) {
-                                            Text("^[\(max(0, transcript.count - 1)) reply](inflect: true)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                            Rectangle().fill(.quaternary).frame(height: 1)
-                                        }.padding(.horizontal, 10).padding(.vertical, 7)
-                                    }
-                                }.id(post.id)
-                            }
-                            ForEach(queued) { entry in QueuedTranscriptRow(entry: entry, store: store).padding(10) }
-                            Color.clear.frame(height: 8).id("thread-bottom")
-                                .onScrollVisibilityChange { bottomVisible = $0 }
-                        }.scrollTargetLayout().padding(.horizontal, 6)
-                            .overlay(alignment: .bottom) {
-                                ConversationBottomProximity { near in
-                                    nearBottom = near
-                                    if near { showNewReplies = false }
-                                }
-                            }
-                    }
-                    .transcriptHoverViewport()
-                    .scrollPosition($scrollPosition)
-                    .defaultScrollAnchor(.bottom, for: .initialOffset)
+                NativeTranscript(store: store, channel: channel, posts: transcript,
+                                 items: transcriptItems(transcript, firstUnread: firstUnreadID, queued: queued),
+                                 request: scrollPosition, interacted: { positioned = true }) { viewport in
+                    bottomVisible = viewport.atBottom
+                    nearBottom = viewport.nearBottom
+                    if viewport.nearBottom { showNewReplies = false }
+                }
+                    .transcriptHoverViewport(native: true)
                     .onChange(of: posts.first { $0.id == targetReplyID }?.id, initial: true) { _, id in
                         guard let id else { return }
                         positioned = true
@@ -140,28 +117,26 @@ struct ChannelThread: View {
                     .onChange(of: openingAnchor, initial: true) { _, id in
                         guard !readyToPosition, !positioned, targetReplyID == nil else { return }
                         if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
-                        else { scrollPosition.scrollTo(edge: .bottom) }
+                        else { scrollPosition.bottom() }
                     }
                     .onChange(of: readyToPosition, initial: true) { _, ready in
                         guard ready, !positioned, !posts.isEmpty, !posts.contains(where: { $0.id == targetReplyID }) else { return }
                         positioned = true
                         if let openingAnchor { scrollPosition.scrollTo(id: openingAnchor, anchor: .top) }
-                        else { scrollPosition.scrollTo(edge: .bottom) }
+                        else { scrollPosition.bottom() }
                     }
-                    .onScrollPhaseChange { _, phase in if phase == .interacting { positioned = true } }
                     .onChange(of: queued.last?.id, initial: true) { _, id in
-                        if id != nil, sending { proxy.scrollTo("thread-bottom", anchor: .bottom) }
+                        if id != nil, sending { scrollPosition.bottom() }
                     }
                     .onChange(of: scrollToReplyID) { _, _ in
-                        proxy.scrollTo("thread-bottom", anchor: .bottom)
+                        scrollPosition.bottom()
                     }
                     .overlay(alignment: .bottom) {
                         if showNewReplies {
-                            Button("New replies ↓") { proxy.scrollTo("thread-bottom", anchor: .bottom) }
+                            Button("New replies ↓") { scrollPosition.bottom() }
                                 .buttonStyle(.borderedProminent).padding(8)
                         }
                     }
-                }
             }
         }
             .safeAreaInset(edge: .bottom, spacing: 0) { composer }
@@ -194,6 +169,31 @@ struct ChannelThread: View {
             }
             .attachmentDropTarget(store: store.attachments, key: key)
     }
+    private func transcriptItems(_ transcript: [MMPost], firstUnread: String?, queued: [QueuedMessage]) -> [TranscriptItem] {
+        var items: [TranscriptItem] = []
+        for (index, post) in transcript.enumerated() {
+            let unread = post.id == firstUnread
+            if unread { items.append(TranscriptItem(.unread(post.id)) { UnreadMessagesDivider() }) }
+            let grouped = !unread && index > 0 && post.groups(with: transcript[index - 1])
+            items.append(TranscriptItem(.message(post.id), post: post, grouped: grouped, candidate: true) {
+                ChannelMessageRow(post: post, channel: channel, context: transcript, store: store, grouped: grouped)
+            })
+            if post.id == rootID {
+                items.append(TranscriptItem(.replies) {
+                    HStack(spacing: 8) {
+                        Text("^[\(max(0, transcript.count - 1)) reply](inflect: true)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Rectangle().fill(.quaternary).frame(height: 1)
+                    }.padding(.horizontal, 10).padding(.vertical, 7)
+                })
+            }
+        }
+        for entry in queued {
+            items.append(TranscriptItem(.queued(entry.id)) { QueuedTranscriptRow(entry: entry, store: store).padding(10) })
+        }
+        items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 8) })
+        return items
+    }
+
     private var composer: some View {
         ChannelComposer(store: store, key: key, channelID: channel.id, rootID: rootID, placeholder: "Reply in thread…",
                         text: Binding(get: { store.draftText(in: key) }, set: { store.setDraftText($0, in: key) }),
@@ -298,12 +298,12 @@ struct ChannelThread: View {
         defer { sending = false }
         positioned = true
         showNewReplies = false
-        scrollPosition.scrollTo(edge: .bottom)
+        scrollPosition.bottom()
         do {
             let sent = try await store.post(text: text, channelID: channel.id, rootID: rootID, stagingKey: key)
             showNewReplies = false
             scrollToReplyID = sent.id
-            scrollPosition.scrollTo(edge: .bottom)
+            scrollPosition.bottom()
         } catch is BroadcastCancelled { return }
         catch { errorText = error.localizedDescription }
     }

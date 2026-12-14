@@ -46,6 +46,7 @@ struct AttachmentThumbnail: View {
     var allowOriginal = true
     var preferPreview = false
     @Environment(\.attachmentWindow) private var state
+    @Environment(\.inTranscriptTable) private var inTable
     @State private var loading: Task<Void, Never>?
     @State private var displayLease: AttachmentOriginalLease?
 
@@ -68,8 +69,11 @@ struct AttachmentThumbnail: View {
                 AttachmentPreviewProgress()
             }
         }
+        .background {
+            if inTable { ThumbnailVisibility(changed: setVisible) }
+        }
         .onScrollVisibilityChange(threshold: 0.01) { visible in
-            if visible != (loading != nil) { setVisible(visible) }
+            if !inTable, visible != (loading != nil) { setVisible(visible) }
         }
         .onChange(of: Request(file: file, allowOriginal: allowOriginal, preferPreview: preferPreview)) {
             if loading != nil { setVisible(true) }
@@ -345,4 +349,60 @@ struct StagedAttachmentStrip: View {
             }.scrollIndicators(.hidden)
         }
     }
+}
+
+extension EnvironmentValues {
+    @Entry var inTranscriptTable = false
+}
+
+/// A hosting view inside an NSTableView has no enclosing SwiftUI scroll view.
+/// Check each thumbnail separately, including in galleries taller than the clip.
+private struct ThumbnailVisibility: NSViewRepresentable {
+    let changed: (Bool) -> Void
+
+    final class Probe: NSView {
+        var changed: ((Bool) -> Void)?
+        private var visible = false
+        private var scheduled = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
+            if window != nil, let clip = enclosingScrollView?.contentView {
+                NotificationCenter.default.addObserver(self, selector: #selector(check),
+                                                       name: NSView.boundsDidChangeNotification, object: clip)
+            }
+            check()
+        }
+
+        override func layout() {
+            super.layout()
+            check()
+        }
+
+        private var exposed: Bool {
+            guard window != nil, !isHiddenOrHasHiddenAncestor, let clip = enclosingScrollView?.contentView else { return false }
+            // A hosting view can report a full visibleRect even outside the clip.
+            return clip.bounds.intersects(convert(bounds, to: clip))
+        }
+
+        @objc func check() {
+            guard !scheduled, exposed != visible else { return }
+            scheduled = true
+            // During measurement a hosting view can temporarily have a window
+            // or a provisional frame. Recheck after AppKit positions the row.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                scheduled = false
+                guard visible != exposed else { return }
+                visible = exposed
+                changed?(visible)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.changed = changed; view.check() }
 }

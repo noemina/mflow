@@ -175,6 +175,47 @@ final class AttachmentTransferPolicyTests: XCTestCase {
         XCTAssertNil(fixture.store.localFiles[fixture.pdf.id])
     }
 
+    func testNativeTableLoadsOnlyTheExposedPartOfATallGallery() async throws {
+        let fixture = try fixture()
+        let store = ChatStore(attachments: fixture.store)
+        let channel = try XCTUnwrap(PresentationFixture.snapshot().channels.first { $0.id == "dm" })
+        let gallery = TranscriptItem(.message("gallery")) {
+            VStack(spacing: 0) {
+                AttachmentThumbnail(file: fixture.image, store: fixture.store).frame(height: 100)
+                Color.clear.frame(height: 900)
+                AttachmentThumbnail(file: fixture.pdf, store: fixture.store).frame(height: 100)
+            }
+        }
+        var request = TranscriptPosition()
+        request.scrollTo(id: "gallery", anchor: .top)
+        let transcript = NativeTranscript(store: store, channel: channel, posts: [], items: [gallery],
+                                          request: request, interacted: {}, viewport: { _ in })
+        let window = NSWindow(contentViewController: NSHostingController(rootView: transcript))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 350, height: 200))
+        window.orderFront(nil)
+        defer { window.close() }
+
+        func waitForThumbnail(_ file: MMFile) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while fixture.store.thumbnailURLs[file.id] == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNotNil(fixture.store.thumbnailURLs[file.id])
+        }
+        try await waitForThumbnail(fixture.image)
+        XCTAssertEqual(fixture.network.requests.withLock { $0 }, ["/api/v4/files/image/thumbnail"])
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        let scroll = try XCTUnwrap(scrollView(in: XCTUnwrap(window.contentView)))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await waitForThumbnail(fixture.pdf)
+        XCTAssertNil(fixture.store.localFiles[fixture.pdf.id])
+    }
+
     func testVisibleImageUsesOnlyServerThumbnail() async throws {
         let fixture = try fixture()
         await fixture.store.prepare(fixture.image)

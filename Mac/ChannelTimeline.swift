@@ -174,8 +174,7 @@ extension ChannelTimelineRow {
     static func openingRows(_ rows: [Self], unread: String?, threads: [String: Int],
                             keeping first: String? = nil) -> ArraySlice<Self> {
         let start = max(0, rows.count - 40)
-        // Position older unread anchors in the full transcript. Prepending rows while
-        // SwiftUI aligns the divider would change the measured offset beneath it.
+        // Include older unread anchors before the table resolves the initial scroll target.
         if rows.prefix(start + 1).contains(where: { $0.id == unread || (threads[$0.id] ?? 0) > 0 }) {
             return rows[...]
         }

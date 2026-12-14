@@ -6,7 +6,7 @@ import SwiftUI
 typealias TranscriptReplacement = @MainActor (MMChannel, [MMPost]) -> AnyView
 extension EnvironmentValues {
     @Entry var transcriptReplacement: TranscriptReplacement? = nil
-    @Entry var eagerTranscript = false
+    @Entry var eagerTranscript: Bool? = nil
 }
 #endif
 
@@ -143,11 +143,10 @@ struct ChannelScreen: View {
         let replyID: String?
     }
     @State private var unreadThreadTarget: UnreadThreadTarget?
-    @State private var openingMarkerID: String?
     @State private var positioned = false
     @State private var latestAtOpening: Date?
     @State private var additionalUnreadIDs: Set<String> = []
-    @State private var scrollPosition = ScrollPosition(idType: String.self)
+    @State private var scrollPosition = TranscriptPosition()
     @State private var reachedHistoryEnd = false
     @State private var loadingNewer = false
     @State private var nearBottom = true
@@ -187,7 +186,7 @@ struct ChannelScreen: View {
               targetPostID == nil, selectedAnchor == nil, expandedMembershipIDs.isEmpty,
               thread.wrappedValue == nil, !showPins, !search, searchTerm.isEmpty,
               !sending, presentationError == nil, !store.isLoadingOlder, !showNew,
-              unreadRequest == nil, additionalUnreadIDs.isEmpty, openingMarkerID == nil,
+              unreadRequest == nil, additionalUnreadIDs.isEmpty,
               let boundary = readBoundary, let latest = posts.last, latest.createdAt <= boundary,
               posts.count <= 400
         else { return nil }
@@ -305,7 +304,7 @@ struct ChannelScreen: View {
             if visible {
                 mount?.snapshot = reusableSnapshot
                 readVisit = InboxReadVisit()
-                scrollPosition.scrollTo(edge: .bottom)
+                scrollPosition.bottom()
                 opening.record("reused transcript")
             } else {
                 positioned = false
@@ -409,17 +408,24 @@ struct ChannelScreen: View {
     }
     #endif
 
-    @ViewBuilder private func timelineStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    @ViewBuilder private func transcript(_ table: NativeTranscript) -> some View {
         #if MFLOW_TRANSCRIPT_BENCHMARK
-        if eagerTranscript { VStack(alignment: .leading, spacing: 0, content: content) }
-        else { LazyVStack(alignment: .leading, spacing: 0, content: content) }
+        if let eagerTranscript {
+            let content = ForEach(table.items) { item in item.content() }
+            ScrollView {
+                Group {
+                    if eagerTranscript { VStack(alignment: .leading, spacing: 0) { content } }
+                    else { LazyVStack(alignment: .leading, spacing: 0) { content } }
+                }.padding(.horizontal, 8)
+            }.defaultScrollAnchor(.bottom, for: .initialOffset).transcriptHoverViewport(active: active)
+        } else { table.transcriptHoverViewport(active: active, native: true) }
         #else
-        LazyVStack(alignment: .leading, spacing: 0, content: content)
+        table.transcriptHoverViewport(active: active, native: true)
         #endif
     }
 
     @ViewBuilder private func timeline(unreadRows: UnreadActivityRows?, openingThreads: [ChannelThreadActivity]) -> some View {
-        // Lazy rows can outlive a refresh. Keep their offsets and neighbors in the same snapshot.
+        // Keep row offsets and neighbors in the same snapshot as their content.
         let allPosts = posts
         let _ = opening.record("timeline preparation started")
         let roots = timelineCache.roots(in: allPosts)
@@ -451,107 +457,35 @@ struct ChannelScreen: View {
                                    systemImage: "bubble.left.and.bubble.right")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollViewReader { reader in
-                ScrollView {
-                    timelineStack {
-                        if rows.startIndex == 0 && canLoadOlder {
-                            Button("Load older messages") {
-                                openingMarkerID = nil
-                                let anchor = timelinePosts.first
-                                Task {
-                                    if independent { await olderIndependent() } else { await store.loadOlder() }
-                                    if let anchor { reader.scrollTo(pagingAnchor(for: anchor), anchor: .top) }
-                                }
-                            }.buttonStyle(.borderless).frame(maxWidth: .infinity).padding(.vertical, 12)
-                        }
-                        ForEach(rows) { row in
-                            let index = row.index
-                            let post = timelinePosts[index]
-                            let prior = index > 0 && row.id != rows.first?.id ? timelinePosts[index - 1] : nil
-                            VStack(alignment: .leading, spacing: 0) {
-                                let unread = post.id == firstUnreadID
-                                let day = prior.map { !Calendar.current.isDate($0.createdAt, inSameDayAs: post.createdAt) } ?? true
-                                if unread {
-                                    UnreadMessagesDivider().background {
-                                        if openingMarkerID == post.id {
-                                            GeometryReader { geometry in
-                                                let y = geometry.frame(in: .named("channel-timeline")).minY
-                                                Color.clear.task(id: y) {
-                                                    guard !Task.isCancelled, openingMarkerID == post.id else { return }
-                                                    scrollPosition.scrollTo(y: y)
-                                                    // Lazy row heights can settle over several layout passes.
-                                                    // Release the position once its measured offset stops changing.
-                                                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                                                    if openingMarkerID == post.id { openingMarkerID = nil }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if day { dayPill(post.createdAt) }
-                                TimelinePostContent(row: row, expandedIDs: $expandedMembershipIDs) {
-                                    let grouped = !unread && post.groups(with: prior)
-                                    messageRow(post, context: allPosts, threads: threads, grouped: grouped)
-                                }
-                            }
-                            .id(post.id)
-                            .onAppear { opening.record("first row appeared") }
-                        }
-                        ForEach(queued) { entry in QueuedTranscriptRow(entry: entry, store: store).padding(10) }
-                        Color.clear.frame(height: 8).id("timeline-bottom")
-                            .onScrollVisibilityChange { visible in
-                                bottomVisible = visible
-                                if visible { opening.record("bottom visible") }
-                            }
-                        if viewingHistory && !reachedHistoryEnd {
-                            Button("Load newer messages") {
-                                openingMarkerID = nil
-                                Task { await loadNewer() }
-                            }
-                                .buttonStyle(.borderless).disabled(loadingNewer).padding(.bottom, 8)
-                        }
-                    }.scrollTargetLayout().coordinateSpace(name: "channel-timeline").padding(.horizontal, 8)
-                        .overlay(alignment: .bottom) {
-                            ConversationBottomProximity { near in nearBottom = near; if near { showNew = false } }
-                        }
+            let items = transcriptItems(rows, posts: timelinePosts, context: allPosts, threads: threads,
+                                        firstUnread: firstUnreadID, queued: queued)
+            transcript(NativeTranscript(store: store, channel: channel, posts: allPosts, items: items,
+                                        request: scrollPosition, active: active, openThread: openThread,
+                                        interacted: { positioned = true }) { viewport in
+                opening.record("first transcript layout")
+                bottomVisible = viewport.atBottom
+                nearBottom = viewport.nearBottom
+                if viewport.atBottom { opening.record("bottom visible") }
+                if viewport.nearBottom { showNew = false }
+                if active, viewport.atTop, rows.startIndex > 0, !showFullTimeline, let first = rows.first {
+                    showFullTimeline = true
+                    scrollPosition.scrollTo(id: first.id, anchor: .top)
                 }
-                .transcriptHoverViewport(active: active)
-                .scrollPosition($scrollPosition)
+            })
                 .onChange(of: expandThreads) {
                     if positioned, nearBottom, !viewingHistory {
-                        reader.scrollTo("timeline-bottom", anchor: .bottom)
+                        scrollPosition.bottom()
                     }
                 }
                 .onChange(of: rows.first?.id, initial: true) { _, id in
                     if !showFullTimeline { firstPresentedID = id }
                 }
-                .onScrollGeometryChange(for: Bool.self) { geometry in
-                    geometry.containerSize.height > 0 && geometry.contentSize.height > 0 && !rows.isEmpty
-                } action: { _, visible in
-                    if visible { opening.record("first transcript layout") }
-                }
-                .onScrollGeometryChange(for: Bool.self) { geometry in
-                    rows.startIndex > 0 && geometry.containerSize.height > 0 && geometry.visibleRect.minY <= 2
-                } action: { _, atTop in
-                    guard active, atTop, !showFullTimeline, let first = rows.first else { return }
-                    showFullTimeline = true
-                    scrollPosition.scrollTo(id: first.id, anchor: .top)
-                }
-                // Start layout at the nearer end before aligning the unread row precisely.
-                .defaultScrollAnchor(rows.startIndex == 0 && firstUnread.map { $0.createdAt <= timelinePosts[timelinePosts.count / 2].createdAt } == true
-                                     ? .top : .bottom, for: .initialOffset)
                 .onChange(of: cachedTarget, initial: true) { previous, target in
                     guard active, !readyToPosition, !positioned, targetPostID == nil else { return }
                     // The initial bottom anchor already handles a read channel. A cached thread
                     // or divider can be targeted immediately, before the latest page arrives.
                     if target != .bottom || previous != .bottom { applyOpeningTarget(target) }
                     opening.record("cached position applied")
-                }
-                .onScrollPhaseChange { _, phase in
-                    if phase == .interacting {
-                        positioned = true
-                        openingMarkerID = nil
-                    }
                 }
                 .task(id: readyToPosition && targetPostID == nil) {
                     guard readyToPosition, !positioned, targetPostID == nil else { return }
@@ -560,17 +494,16 @@ struct ChannelScreen: View {
                 }
                 .onChange(of: posts.last?.id, initial: true) { old, new in
                     guard new != nil else { return }
-                    if old != nil, old != new, positioned { openingMarkerID = nil }
                     guard selectedAnchor == nil else { return }
                     if old != new, positioned, !viewingHistory, nearBottom || new == sentFromComposer {
-                        reader.scrollTo("timeline-bottom", anchor: .bottom)
+                        scrollPosition.bottom()
                     } else if old != new, positioned, !viewingHistory { showNew = true }
                 }
                 .onChange(of: queued.last?.id, initial: true) { _, id in
-                    if id != nil, sending { reader.scrollTo("timeline-bottom", anchor: .bottom) }
+                    if id != nil, sending { scrollPosition.bottom() }
                 }
                 .onChange(of: sentFromComposer) { _, id in
-                    if id != nil { reader.scrollTo("timeline-bottom", anchor: .bottom) }
+                    if id != nil { scrollPosition.bottom() }
                 }
                 .onChange(of: target?.rootID, initial: true) { _, root in
                     guard !expandThreads, let root, !root.isEmpty else { return }
@@ -579,7 +512,6 @@ struct ChannelScreen: View {
                 }
                 .onChange(of: targetRow?.id, initial: true) { _, id in
                     guard let id else { return }
-                    openingMarkerID = nil
                     showFullTimeline = true
                     if targetRow?.isMembershipNotice == true { expandedMembershipIDs.insert(id) }
                     scrollPosition.scrollTo(id: id, anchor: .center)
@@ -588,24 +520,73 @@ struct ChannelScreen: View {
                 .overlay(alignment: .bottom) {
                     if showNew {
                         Button("New messages ↓") {
-                            openingMarkerID = nil
-                            reader.scrollTo("timeline-bottom", anchor: .bottom)
+                            scrollPosition.bottom()
                         }.buttonStyle(.borderedProminent).padding(8)
                     }
                 }
-            }
         }
     }
+
+    private func transcriptItems(_ rows: ArraySlice<ChannelTimelineRow>, posts: [MMPost], context: [MMPost],
+                                 threads: [String: ThreadSummary], firstUnread: String?,
+                                 queued: [QueuedMessage]) -> [TranscriptItem] {
+        var items: [TranscriptItem] = []
+        if rows.startIndex == 0 && canLoadOlder {
+            items.append(TranscriptItem(.older) {
+                Button("Load older messages") {
+                    let anchor = posts.first
+                    Task {
+                        if independent { await olderIndependent() } else { await store.loadOlder() }
+                        if let anchor { scrollPosition.scrollTo(id: pagingAnchor(for: anchor), anchor: .top) }
+                    }
+                }.buttonStyle(.borderless).frame(maxWidth: .infinity).padding(.vertical, 12)
+            })
+        }
+        let selected = thread.wrappedValue
+        for row in rows {
+            let post = posts[row.index]
+            let prior = row.index > 0 && row.id != rows.first?.id ? posts[row.index - 1] : nil
+            let unread = post.id == firstUnread
+            if unread { items.append(TranscriptItem(.unread(post.id)) { UnreadMessagesDivider() }) }
+            if prior.map({ !Calendar.current.isDate($0.createdAt, inSameDayAs: post.createdAt) }) ?? true {
+                items.append(TranscriptItem(.day(post.id)) { dayPill(post.createdAt) })
+            }
+            let grouped = !unread && post.groups(with: prior)
+            let candidate: Bool
+            if case .message = row.content {
+                candidate = post.rootID.isEmpty && threads[post.id] == nil && selected != post.id
+            } else { candidate = false }
+            items.append(TranscriptItem(.message(post.id), post: post, grouped: grouped, candidate: candidate) {
+                TimelinePostContent(row: row, expandedIDs: $expandedMembershipIDs) {
+                    messageRow(post, context: context, threads: threads, grouped: grouped)
+                }
+            })
+        }
+        for entry in queued {
+            items.append(TranscriptItem(.queued(entry.id)) { QueuedTranscriptRow(entry: entry, store: store).padding(10) })
+        }
+        items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 8) })
+        if viewingHistory && !reachedHistoryEnd {
+            items.append(TranscriptItem(.newer) {
+                Button("Load newer messages") { Task { await loadNewer() } }
+                    .buttonStyle(.borderless).disabled(loadingNewer).padding(.bottom, 8)
+            })
+        }
+        return items
+    }
+
+    private func openThread(_ rootID: String) {
+        panels.wrappedValue.pinnedChannel = nil
+        unreadThreadTarget = nil
+        thread.wrappedValue = rootID
+    }
+
     private func messageRow(_ post: MMPost, context: [MMPost], threads: [String: ThreadSummary], grouped: Bool) -> some View {
         let rootID = post.rootID.isEmpty ? post.id : post.rootID
         return ChannelMessageRow(post: post, channel: channel, context: context, store: store, grouped: grouped,
                                  thread: threads[post.id], replyParent: threads[post.rootID]?.root,
                                  threadOpen: thread.wrappedValue == rootID,
-                                 openThread: {
-                                     panels.wrappedValue.pinnedChannel = nil
-                                     unreadThreadTarget = nil
-                                     thread.wrappedValue = rootID
-                                 })
+                                 openThread: { openThread(rootID) })
             .padding(.leading, post.rootID.isEmpty ? 0 : 24)
     }
 
@@ -666,7 +647,6 @@ struct ChannelScreen: View {
             if viewingHistory {
                 HStack { Image(systemName: "clock.arrow.circlepath"); Text("Message history"); Spacer()
                     Button("Back to latest") {
-                        openingMarkerID = nil
                         Task {
                             positioned = true
                             reachedHistoryEnd = false
@@ -876,14 +856,11 @@ struct ChannelScreen: View {
     private func applyOpeningTarget(_ target: OpeningTarget) {
         switch target {
         case .divider(let id):
-            openingMarkerID = id
             scrollPosition.scrollTo(id: id, anchor: .top)
         case .thread(let id):
-            openingMarkerID = nil
             scrollPosition.scrollTo(id: id, anchor: .center)
         case .bottom:
-            openingMarkerID = nil
-            scrollPosition.scrollTo(edge: .bottom)
+            scrollPosition.bottom()
         }
     }
 
@@ -943,7 +920,6 @@ struct ChannelScreen: View {
     }
 
     private func navigateToPost(_ id: String) async {
-        openingMarkerID = nil
         reachedHistoryEnd = false
         if posts.contains(where: { $0.id == id }) { selectedAnchor = id; return }
         if !independent { store.jump(channelID: channel.id, postID: id); return }
@@ -1008,7 +984,6 @@ struct ChannelScreen: View {
         sending = true
         defer { sending = false }
         positioned = true
-        openingMarkerID = nil
         selectedAnchor = nil
         showNew = false
         if viewingHistory {
@@ -1025,7 +1000,7 @@ struct ChannelScreen: View {
                 Task { await store.reloadPosts() }
             }
         }
-        scrollPosition.scrollTo(edge: .bottom)
+        scrollPosition.bottom()
         let sent: MMPost
         if independent {
             do { sent = try await store.post(text: store.draftText(in: draftKey), channelID: channel.id, stagingKey: draftKey) }
@@ -1038,7 +1013,7 @@ struct ChannelScreen: View {
         }
         showNew = false
         sentFromComposer = sent.id
-        scrollPosition.scrollTo(edge: .bottom)
+        scrollPosition.bottom()
     }
     private func refreshPins() async {
         pinsError = nil

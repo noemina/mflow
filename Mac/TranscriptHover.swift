@@ -9,20 +9,28 @@ final class TranscriptHoverRegion {
     @ObservationIgnored fileprivate weak var view: TranscriptViewportView?
     private(set) var scrolling = false
     @ObservationIgnored private var idleAt = ContinuousClock.now
+    @ObservationIgnored var pointerChanged: ((NSPoint?) -> Void)?
 
     // Wheel scrolling and direct clip-view updates don't always change the SwiftUI
     // scroll phase. Share one wake-up across the transcript, including momentum.
-    fileprivate func didScroll() {
+    func didScroll() {
         idleAt = .now + .milliseconds(80)
         guard !scrolling else { return }
         scrolling = true
+        pointerChanged?(nil)
         Task { [weak self] in
             while let deadline = self?.idleAt, deadline > .now {
                 do { try await Task.sleep(until: deadline, clock: .continuous) }
                 catch { break }
             }
             self?.scrolling = false
+            self?.refreshPointer()
         }
+    }
+
+    func refreshPointer() {
+        guard !scrolling else { return }
+        view?.refreshPointer()
     }
 
     func acceptsHover(duringScroll: Bool) -> Bool {
@@ -40,7 +48,9 @@ extension EnvironmentValues {
 }
 
 extension View {
-    func transcriptHoverViewport(active: Bool = true) -> some View { modifier(TranscriptViewport(active: active)) }
+    func transcriptHoverViewport(active: Bool = true, native: Bool = false) -> some View {
+        modifier(TranscriptViewport(active: active, native: native))
+    }
     func onTranscriptHover(duringScroll: Bool = true, _ changed: @escaping (Bool) -> Void) -> some View {
         modifier(TranscriptHover(duringScroll: duringScroll, changed: changed))
     }
@@ -48,13 +58,19 @@ extension View {
 
 private struct TranscriptViewport: ViewModifier {
     let active: Bool
+    let native: Bool
     @State private var region = TranscriptHoverRegion()
 
     func body(content: Content) -> some View {
-        content.environment(\.transcriptHoverRegion, region)
-            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
-                region.didScroll()
+        Group {
+            if native { content }
+            else {
+                content.onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in
+                    region.didScroll()
+                }
             }
+        }
+            .environment(\.transcriptHoverRegion, region)
             .background {
                 GeometryReader { _ in
                     TranscriptViewportProbe(region: region, active: active)
@@ -111,6 +127,13 @@ private final class TranscriptViewportView: WindowPointerRegionView {
         guard let region else { return }
         let inside = point.map { interactionRect.contains(convert($0, from: nil)) } ?? false
         if region.containsPointer != inside { region.containsPointer = inside }
+        if !region.scrolling { region.pointerChanged?(inside ? point : nil) }
+    }
+
+    func refreshPointer() {
+        guard let window, let region, !region.scrolling else { return }
+        let point = pointerOnScreen.map(window.convertPoint(fromScreen:))
+        region.pointerChanged?(point.flatMap { interactionRect.contains(convert($0, from: nil)) ? $0 : nil })
     }
 
     override func viewDidMoveToWindow() {
@@ -140,8 +163,8 @@ private final class TranscriptViewportView: WindowPointerRegionView {
             if let window {
                 let point = pointerOnScreen.map(window.convertPoint(fromScreen:))
                     ?? (window.isKeyWindow ? window.mouseLocationOutsideOfEventStream : nil)
-                region.containsPointer = point.map { rect.contains(convert($0, from: nil)) } ?? false
-            } else { region.containsPointer = false }
+                windowPointerMoved(to: point)
+            } else { windowPointerMoved(to: nil) }
         }
     }
 }

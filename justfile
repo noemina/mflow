@@ -49,6 +49,12 @@ benchmark-scroll-layout: (_benchmark "TranscriptScrollBenchmarkTests/testLayoutP
 # Scroll the native prototype manually with anonymized layouts. Close its window to finish.
 preview-native-scroll: (_benchmark "TranscriptScrollBenchmarkTests/testNativePreview" "MFLOW_CACHED_SCROLL_BENCHMARK MFLOW_NATIVE_SCROLL_PREVIEW")
 
+# Measure just the integrated transcript with anonymized local message layouts.
+benchmark-scroll-production pass="app": (_benchmark \
+    ("TranscriptScrollBenchmarkTests/testCachedProduction" \
+    + (if pass == "app" { "" } else if pass == "display" { "Display" } else { error("Choose app or display") })) \
+    "MFLOW_CACHED_SCROLL_BENCHMARK")
+
 # Opt in to deriving anonymous message shapes from MFlow's local SQLite cache.
 benchmark-scroll-cached pass="app" order="forward": (_benchmark \
     ("TranscriptScrollBenchmarkTests/testCached" \

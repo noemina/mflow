@@ -213,6 +213,8 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
     }
     #endif
 
+    func testCachedProductionDisplay() async throws { try await replay([.production], capture: true) }
+    func testCachedProduction() async throws { try await replay([.production], capture: false) }
     func testCachedRenderers() async throws { try await replay(ScrollRenderer.allCases, capture: false) }
     func testCachedRenderersReverse() async throws { try await replay(ScrollRenderer.allCases.reversed(), capture: false) }
     func testCachedDisplay() async throws { try await replay(ScrollRenderer.allCases, capture: true) }
@@ -243,7 +245,7 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
         return result == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : -1
     }
 
-    private func measure(_ content: Content, capture: Bool = true, renderer: ScrollRenderer = .lazy,
+    private func measure(_ content: Content, capture: Bool = true, renderer: ScrollRenderer = .production,
                          replay: [MMPost]? = nil) async throws -> [String] {
         let distance: CGFloat = replay == nil ? 5400 : 3600
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
@@ -293,7 +295,7 @@ final class TranscriptScrollBenchmarkTests: XCTestCase {
         if let table { replacement = { _, _ in AnyView(ScrollTable.Pane(controller: table)) } }
         let host = NSHostingController(rootView: ConversationView(store: store)
             .environment(\.transcriptReplacement, replacement)
-            .environment(\.eagerTranscript, renderer == .eager)
+            .environment(\.eagerTranscript, renderer == .eager ? true : renderer == .lazy ? false : nil)
             .attachmentPreview(attachments).environment(store.emoji))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1050, height: 650),
                               styleMask: [.titled, .resizable, .closable], backing: .buffered, defer: false)

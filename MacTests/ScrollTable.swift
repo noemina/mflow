@@ -5,7 +5,7 @@ import SwiftUI
 @testable import MFlowCore
 
 enum ScrollRenderer: String, CaseIterable {
-    case lazy, eager, hosted, native
+    case lazy, eager, hosted, native, production
 }
 
 /// Both table variants use the same viewport, posts, height cache and reuse policy.
