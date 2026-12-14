@@ -110,7 +110,13 @@ struct InboxExplanation: View {
     @State private var open = false
 
     var body: some View {
-        Button("Why is this in my Inbox?", systemImage: "info.circle") { open.toggle() }
+        Menu {
+            Button("Why is this in my Inbox?", systemImage: "info.circle") { open = true }
+            Button("Mark unread") { Task { await store.inbox.keepUnread(item) } }
+        } label: {
+            Label("More actions", systemImage: "ellipsis")
+        }
+            .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
             .labelStyle(.iconOnly).buttonStyle(.borderless)
             .help(item.explanations.map(\.explanation).joined(separator: "\n"))
             .popover(isPresented: $open) {

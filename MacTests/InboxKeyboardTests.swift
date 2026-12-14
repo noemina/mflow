@@ -45,18 +45,7 @@ final class InboxKeyboardTests: XCTestCase {
         press("z", 6, modifiers: .command, in: window)
         for _ in 0..<100 where store.inbox.lastReadItem != nil || store.inbox.busy { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertNil(store.inbox.lastReadItem)
-        // The store finishes refreshing before SwiftUI installs the restored row’s key handler.
-        let restored = try XCTUnwrap(store.inbox.items.first { $0.id == "direct" })
-        func hasRestoredComposer(_ view: NSView) -> Bool {
-            if let field = view as? InboxReplyField.Field, field.placeholderString == "Reply to " + restored.title + "…" {
-                return !field.isHiddenOrHasHiddenAncestor
-            }
-            return view.subviews.contains { hasRestoredComposer($0) }
-        }
-        let content = try XCTUnwrap(window.contentView)
-        let deadline = ContinuousClock.now + .seconds(2)
-        while !hasRestoredComposer(content), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertTrue(hasRestoredComposer(content))
+        try await Task.sleep(for: .milliseconds(150))
         press("\u{f703}", 124, in: window)
         XCTAssertEqual(opened, .message(channelID: "direct", postID: "p6000"))
     }
@@ -105,6 +94,9 @@ final class InboxKeyboardTests: XCTestCase {
         let ready = ContinuousClock.now + .seconds(3)
         while !paneShows(incoming), ContinuousClock.now < ready { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertTrue(paneShows(incoming))
+        XCTAssertFalse(descendants(content).contains { $0 is InboxReplyField.Field })
+        press("r", 15, in: window)
+        try await Task.sleep(for: .milliseconds(100))
         let field = try XCTUnwrap(descendants(content).compactMap { $0 as? InboxReplyField.Field }.first)
         XCTAssertTrue(window.makeFirstResponder(field))
         let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
@@ -126,6 +118,42 @@ final class InboxKeyboardTests: XCTestCase {
         XCTAssertEqual(selected.posts, original.posts)
         XCTAssertEqual(store.inbox.totalUnread, unread)
         XCTAssertNil(store.inbox.errorMessage)
+    }
+
+    @MainActor
+    func testReplyTargetsSelectedThreadInSameDM() async throws {
+        let store = ChatStore()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let channel = try decoder.decode(MMChannel.self, from: Data(
+            #"{"id":"dm","team_id":"","name":"me__peer","display_name":"Peer","type":"D","last_post_at":1000}"#.utf8))
+        var snapshot = InboxSnapshot()
+        snapshot.userID = "me"
+        for id in ["one", "two"] {
+            let root = MMPost(pendingID: id, channelID: "dm", userID: "peer", message: id, rootID: nil, createdAt: .now)
+            let post = MMPost(pendingID: "reply-" + id, channelID: "dm", userID: "peer", message: "Reply", rootID: id, createdAt: .now)
+            snapshot.items.append(InboxItem(channel: channel, kind: .thread, posts: [post], root: root, omittedCount: 0))
+        }
+        store.inbox.restore(snapshot)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: InboxView(store: store, open: { _ in })))
+        window.setContentSize(.init(width: 800, height: 680))
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        press("j", 38, in: window)
+        try await Task.sleep(for: .milliseconds(80))
+        press("r", 15, in: window)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(window.firstResponder is NSTextView), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(window.firstResponder is NSTextView)
+        press("x", 7, in: window)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(store.draftText(in: "dm:two"), "x")
+        XCTAssertEqual(store.draftText(in: "dm:one"), "")
+        XCTAssertEqual(store.draftText(in: "dm"), "")
     }
 
     @MainActor
@@ -186,7 +214,11 @@ final class InboxKeyboardTests: XCTestCase {
             if let field = view as? InboxReplyField.Field, !field.isHiddenOrHasHiddenAncestor { return field }
             return view.subviews.lazy.compactMap { replyField(in: $0) }.first
         }
-        let field = try XCTUnwrap(replyField(in: try XCTUnwrap(window.contentView)))
+        let content = try XCTUnwrap(window.contentView)
+        XCTAssertNil(replyField(in: content))
+        press("r", 15)
+        try await Task.sleep(for: .milliseconds(100))
+        let field = try XCTUnwrap(replyField(in: content))
         XCTAssertTrue(window.makeFirstResponder(field))
         press("k", 40)
         press("j", 38)
@@ -195,6 +227,7 @@ final class InboxKeyboardTests: XCTestCase {
         store.setDraftText("", in: "alpha")
         press("\u{1b}", 53)
         try await Task.sleep(for: .milliseconds(60))
+        XCTAssertNil(replyField(in: content))
         press("r", 15)
         try await Task.sleep(for: .milliseconds(90))
         press("j", 38)

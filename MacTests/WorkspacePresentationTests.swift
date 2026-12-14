@@ -365,6 +365,9 @@ final class WorkspacePresentationTests: XCTestCase {
                 windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
             window.sendEvent(event)
         }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(replyField(in: controller.view))
+        try press(15, "r")
         try await wait { replyField(in: controller.view) != nil }
         XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(replyField(in: controller.view))))
         try press(126, "\u{f700}")
