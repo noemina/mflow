@@ -294,6 +294,11 @@ private struct PaneResizeHandle: NSViewRepresentable {
 }
 
 struct ConversationView: View {
+    #if MFLOW_TRANSCRIPT_BENCHMARK
+    var benchmarkChannel: (@MainActor (String) -> AnyView)?
+    var benchmarkNativeToolbar = false
+    var benchmarkSingleScreen = false
+    #endif
     let store: ChatStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.attachmentWindow) private var attachmentWindow
@@ -320,7 +325,7 @@ struct ConversationView: View {
         _requestedRoute = requestedRoute
     }
 
-    var body: some View {
+    private var splitView: some View {
         NavigationSplitView {
             sidebar
                 .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 320)
@@ -345,6 +350,10 @@ struct ConversationView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .messageReferenceNavigation(store: store) { open($0, .current) }
+    }
+
+    private var workspace: some View {
+        splitView
         .modifier(ConversationToolbar(store: store, route: currentPlace.route, thread: $inspectedThread,
                                       sidebarTeam: store.workspaceTeams.first { $0.id == teamID }?.id,
                                       offersNewWindow: true, showFiles: { id in scopedFiles = id; store.navigate(.files) },
@@ -354,6 +363,19 @@ struct ConversationView: View {
             scopedFiles = place.filesChannelID
             inspectedThread = place.inspectedThread
         }
+    }
+
+    @ViewBuilder private var content: some View {
+        #if MFLOW_TRANSCRIPT_BENCHMARK
+        if benchmarkNativeToolbar { splitView }
+        else { workspace }
+        #else
+        workspace
+        #endif
+    }
+
+    var body: some View {
+        content
         .resetAttachmentFocus(onChangeOf: store.navigation)
         .disabled(palette)
         .overlay {
@@ -663,11 +685,20 @@ struct ConversationView: View {
             DraftsShelf(store: store) { open($0, .current) }
         case .saved:
             SavedShelf(store: store) { open(.message(channelID: $0.channelID, postID: $0.id), .current) }
-        case let .channel(id):
+        #if MFLOW_TRANSCRIPT_BENCHMARK
+        case let .channel(id) where benchmarkChannel != nil:
+            benchmarkChannel?(id)
+        case let .channel(id) where benchmarkSingleScreen:
             if let channel = store.channel(withID: id) {
                 ChannelScreen(store: store, channel: channel, independent: false, targetPostID: store.jumpPostID,
-                              inspectedThread: $inspectedThread)
-                    .id(id)
+                              inspectedThread: $inspectedThread).id(id)
+            }
+        #endif
+        case let .channel(id):
+            if let channel = store.channel(withID: id) {
+                RecentChannelScreens(store: store, selected: channel, inspectedThread: $inspectedThread)
+                    .id(store.client.map(ObjectIdentifier.init))
+                    .id(store.user?.id)
                     .task(id: fileToPreview?.id) {
                         guard let request = fileToPreview, case let .file(channelID, _, fileID) = request.route,
                               channelID == channel.id else { return }

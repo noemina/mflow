@@ -742,7 +742,11 @@ final class WorkspacePresentationTests: XCTestCase {
         window.setContentSize(.init(width: 1320, height: 610))
         window.makeKeyAndOrderFront(nil)
         defer { HeldTranscriptProtocol.finish(); window.close() }
-        let chatActions = ["Pinned Messages", "Search", "Files", "Read Status", "Open in New Window"]
+        func hoverSurface(in view: NSView) -> ConversationHoverSurface? {
+            if let surface = view as? ConversationHoverSurface { return surface }
+            return view.subviews.lazy.compactMap { hoverSurface(in: $0) }.first
+        }
+        let chatActions = ["Inbox", "Pinned Messages", "Search", "Files", "Read Status", "Open in New Window"]
         for route: WorkspaceDestination in [.inbox, .channel("direct"), .channel("software"), .channel("dm"), .inbox, .channel("direct")] {
             store.navigate(route)
             let reload = Task { if case .channel = route { await store.reloadPosts() } }
@@ -760,6 +764,9 @@ final class WorkspacePresentationTests: XCTestCase {
             XCTAssertEqual(labels.filter { $0 == "Mark Inbox as Read" }.count, inbox ? 1 : 0)
             if case let .channel(id) = route, let channel = store.channel(withID: id) {
                 XCTAssertEqual(window.title, (channel.isDM ? "" : "# ") + channel.workspaceTitle)
+                let inboxView = try XCTUnwrap(window.toolbar?.items.first { $0.label == "Inbox" }?.view)
+                let surface = try XCTUnwrap(hoverSurface(in: inboxView))
+                XCTAssertEqual(surface.enabled, !channel.isDM, "Inbox rules should be editable only for channels")
             }
             for action in chatActions {
                 XCTAssertEqual(labels.filter { $0 == action }.count, inbox ? 0 : 1, "Unexpected toolbar on \(route): \(labels)")
@@ -1495,6 +1502,95 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual(original.string, "Keep this draft")
     }
 
+    func testSwitchingChatsReusesRecentTranscriptAndRestoresOnlyTheActiveComposer() async throws {
+        let store = ChatStore()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        var snapshot = try PresentationFixture.snapshot()
+        snapshot.inbox?.items = []
+        snapshot.inbox?.skim = []
+        for (id, post, author, text) in [("dm", "dmhello", "alex", "Private message"),
+                                        ("software", "supportroot", "sam", "Software support"),
+                                        ("direct", "privatehello", "lina", "Another conversation")] {
+            snapshot.history[id] = try PresentationFixture.decode([PresentationFixture.post(post, author, text, 1, in: id)])
+            snapshot.inbox?.memberships[id]?.lastViewedAt = .distantFuture
+            snapshot.inbox?.memberships[id]?.msgCount = 64
+        }
+        store.apply(snapshot, client: client)
+        let controller = NSHostingController(rootView: ConversationView(store: store).environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 950, height: 640))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+        func wait(line: UInt = #line, until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(condition(), line: line)
+        }
+        func visit(_ id: String, _ title: String, draft: String = "", line: UInt = #line) async throws -> NSView {
+            if store.selectedID != id { store.select(id) }
+            let text = try XCTUnwrap(snapshot.history[id]?.first?.message)
+            func row() -> NSView? {
+                descendants(controller.view).first {
+                    !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty &&
+                        ($0.accessibilityLabel() == text || $0.accessibilityValue() as? String == text ||
+                         ($0.accessibilityValue() as? NSAttributedString)?.string == text)
+                }
+            }
+            try await wait(line: line) {
+                guard window.title == title, let editor = window.firstResponder as? NSTextView,
+                      editor.accessibilityLabel() == "Message \(title)", editor.string == draft else { return false }
+                let editable = descendants(controller.view).compactMap { $0 as? NSTextView }.filter { $0.isEditable && !$0.isFieldEditor }
+                return editable.count == 1 && editable.first === editor && row() != nil
+            }
+            return try XCTUnwrap(row(), "Missing visible message for \(id)", line: line)
+        }
+
+        // Leave the latest page unfetched. Both visits should display the same cached row.
+        let first = try await visit("dm", "Alex Chen")
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("Unsent reply", replacementRange: editor.selectedRange())
+        let software = try await visit("software", "# software-support")
+        let returned = try await visit("dm", "Alex Chen", draft: "Unsent reply")
+        XCTAssertTrue(first === returned)
+
+        // Opening a third conversation should evict the least recently used transcript.
+        _ = try await visit("direct", "Lina Rossi")
+        let reopened = try await visit("software", "# software-support")
+        XCTAssertFalse(software === reopened)
+
+        let up = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}",
+            isARepeat: false, keyCode: 126))
+        window.sendEvent(up)
+        try await wait {
+            let editor = window.firstResponder as? NSTextView
+            return editor?.accessibilityLabel() == "Edit message" && editor?.string == "Software support"
+        }
+        let direct = try await visit("direct", "Lina Rossi")
+        store.setDraftText("Draft from another window", in: "software")
+        let beforeUpdate = try await visit("software", "# software-support", draft: "Draft from another window")
+        XCTAssertEqual(store.draftText(in: "dm"), "Unsent reply")
+
+        NotificationCenter.default.post(name: .mflowDiscardTimelines, object: nil)
+        let fresh = try await visit("direct", "Lina Rossi")
+        XCTAssertFalse(direct === fresh)
+
+        // A background update can change the message while preserving its ID and read cursor.
+        snapshot.history["software"] = try PresentationFixture.decode([
+            PresentationFixture.post("supportroot", "sam", "Updated support", 1, in: "software")
+        ])
+        store.apply(snapshot, client: client)
+        let updated = try await visit("software", "# software-support")
+        XCTAssertFalse(updated === beforeUpdate)
+    }
+
     func testSwitchingChatsMeasuresDraftBeforeDisplayingComposer() async throws {
         let store = ChatStore()
         let config = URLSessionConfiguration.ephemeral
@@ -1869,7 +1965,7 @@ final class PresentationProtocol: URLProtocol {
             payload = PresentationFixture.page([PresentationFixture.post("privatehello", "lina", "Hello", 2, in: "direct")])
         case "/api/v4/channels/dm/posts":
             payload = PresentationFixture.page([PresentationFixture.post("dmhello", "alex", "Hello", 1, in: "dm")])
-        case "/api/v4/channels/software/stats": payload = ["member_count": 4]
+        case "/api/v4/channels/software/stats", "/api/v4/channels/general/stats": payload = ["member_count": 4]
         case "/api/v4/files/search": payload = ["order": [], "file_infos": [:]] as [String: Any]
         case "/api/v4/channels/tracking/stats": payload = ["member_count": 86]
         case "/api/v4/users/sam/preferences": payload = []

@@ -9,6 +9,82 @@ extension EnvironmentValues {
 }
 #endif
 
+/// A mount lives for as long as SwiftUI can reuse its rows. Only the foreground
+/// screen writes its snapshot. Switching the store's selection replaces store.posts.
+@MainActor final class ChannelMount: Identifiable {
+    let id: Int
+    let channelID: String
+    struct Snapshot: Equatable {
+        let posts: [MMPost]
+        let boundary: Date
+        let canLoadOlder: Bool
+    }
+    var snapshot: Snapshot?
+
+    init(channelID: String, version: Int) {
+        self.channelID = channelID
+        id = version
+    }
+
+    func reusable(in store: ChatStore, channel: MMChannel) -> Bool {
+        guard let snapshot, channel.id == channelID,
+              store.inbox.memberships[channelID]?.lastViewedAt == snapshot.boundary,
+              store.inbox.unread(in: channel) == 0, store.inbox.mentions(in: channel) == 0,
+              store.inbox.unreadThreadReplies(in: channel) == 0,
+              store.queuedPosts(in: channelID, rootID: nil, excluding: snapshot.posts).isEmpty else { return false }
+        return store.openingTimeline(in: channelID) == snapshot.posts
+    }
+}
+
+/// The main window keeps one previous transcript. Check eligibility at channel
+/// boundaries only. A live refresh must never replace the current editor or read visit.
+struct RecentChannelScreens: View {
+    let store: ChatStore
+    let selected: MMChannel
+    @Binding var inspectedThread: String?
+    @State private var mounted: [ChannelMount] = []
+
+    private var screens: [ChannelMount] {
+        let current = mounted.first
+        if current?.channelID == selected.id {
+            return mounted.filter { store.channel(withID: $0.channelID) != nil }
+        }
+        let cached = mounted.last.flatMap { previous in
+            store.jumpPostID == nil && inspectedThread == nil && !store.isViewingHistory &&
+                previous.reusable(in: store, channel: selected) ? previous : nil
+        }
+        var next = [cached ?? ChannelMount(channelID: selected.id, version: store.selectionVersion)]
+        if let current, let channel = store.channel(withID: current.channelID),
+           current.reusable(in: store, channel: channel) {
+            next.append(current)
+        }
+        return next
+    }
+
+    var body: some View {
+        let next = screens
+        ZStack {
+            // Keep the stacking order stable when the two screens trade places.
+            ForEach(next.sorted { $0.id < $1.id }) { mount in
+                if let channel = store.channel(withID: mount.channelID) {
+                    let active = channel.id == selected.id
+                    ChannelScreen(store: store, channel: channel, independent: false,
+                                  targetPostID: active ? store.jumpPostID : nil,
+                                  inspectedThread: active ? $inspectedThread : .constant(nil), mount: mount)
+                        .opacity(active ? 1 : 0)
+                        .allowsHitTesting(active)
+                        .disabled(!active)
+                        .accessibilityHidden(!active)
+                }
+            }
+        }
+        .onChange(of: next.map(\.id), initial: true) { mounted = next }
+        .onReceive(NotificationCenter.default.publisher(for: .mflowDiscardTimelines)) { _ in
+            mounted = mounted.filter { $0.channelID == selected.id }
+        }
+    }
+}
+
 struct ChannelScreen: View {
     #if MFLOW_TRANSCRIPT_BENCHMARK
     @Environment(\.transcriptReplacement) private var transcriptReplacement
@@ -18,11 +94,14 @@ struct ChannelScreen: View {
     let independent: Bool
     var targetPostID: String?
     var inspectedThread: Binding<String?>?
+    private let mount: ChannelMount?
+    private var active: Bool { mount == nil || store.selectedID == channel.id }
 
     @State private var timelineCache = ChannelTimelineCache()
     @State private var showFullTimeline = false
     @State private var firstPresentedID: String?
-    @State private var opening: ConversationOpening
+    @State private var initialOpening: ConversationOpening
+    private var opening: ConversationOpening { independent || !active ? initialOpening : store.opening }
     @State private var localPosts: [MMPost] = []
     @State private var localCanPage = false
     @State private var loading = false
@@ -30,10 +109,10 @@ struct ChannelScreen: View {
     @State private var localThreadID: String?
     private var thread: Binding<String?> { inspectedThread ?? $localThreadID }
     @Environment(\.conversationPanels) private var panels
-    private var showPins: Bool { panels.wrappedValue.pinnedChannel == channel.id }
+    private var showPins: Bool { active && panels.wrappedValue.pinnedChannel == channel.id }
     @AppStorage("conversationInspectorWidth") private var inspectorWidth: Double = 360
     @GestureState private var dividerOffset: CGFloat = 0
-    private var search: Bool { panels.wrappedValue.searchedChannel == channel.id }
+    private var search: Bool { active && panels.wrappedValue.searchedChannel == channel.id }
     @State private var searchTerm = ""
     @State private var results: [MMPost] = []
     @State private var searching = false
@@ -74,15 +153,16 @@ struct ChannelScreen: View {
     @State private var sentFromComposer: String?
 
     init(store: ChatStore, channel: MMChannel, independent: Bool,
-         targetPostID: String? = nil, inspectedThread: Binding<String?>? = nil) {
+         targetPostID: String? = nil, inspectedThread: Binding<String?>? = nil, mount: ChannelMount? = nil) {
         self.store = store
         self.channel = channel
         self.independent = independent
         self.targetPostID = targetPostID
         self.inspectedThread = inspectedThread
+        self.mount = mount
         let trace = independent ? ConversationOpening() : store.opening
-        if !independent { trace.record("screen initialized") }
-        _opening = State(initialValue: trace)
+        if !independent, store.selectedID == channel.id { trace.record("screen initialized") }
+        _initialOpening = State(initialValue: trace)
         if independent {
             let cached = store.openingTimeline(in: channel.id)
             let hasOlder = store.cachedHasOlder(in: channel.id)
@@ -92,19 +172,38 @@ struct ChannelScreen: View {
         }
     }
 
-    private var posts: [MMPost] { independent ? localPosts : store.posts }
+    private var posts: [MMPost] {
+        if independent { return localPosts }
+        return active ? store.posts : mount?.snapshot?.posts ?? []
+    }
+    private var canLoadOlder: Bool {
+        if independent { return localCanPage }
+        return active ? store.canLoadOlder : mount?.snapshot?.canLoadOlder ?? false
+    }
+    private var reusableSnapshot: ChannelMount.Snapshot? {
+        guard mount != nil, active, bottomVisible, !showFullTimeline, !viewingHistory,
+              targetPostID == nil, selectedAnchor == nil, expandedMembershipIDs.isEmpty,
+              thread.wrappedValue == nil, !showPins, !search, searchTerm.isEmpty,
+              !sending, presentationError == nil, !store.isLoadingOlder, !showNew,
+              unreadRequest == nil, additionalUnreadIDs.isEmpty, openingMarkerID == nil,
+              let boundary = readBoundary, let latest = posts.last, latest.createdAt <= boundary,
+              posts.count <= 400
+        else { return nil }
+        return .init(posts: posts, boundary: boundary, canLoadOlder: canLoadOlder)
+    }
     private var loadedRootIDs: Set<String> { Set(posts.lazy.filter { $0.rootID.isEmpty }.map(\.id)) }
     private var draftKey: String { channel.id }
     private var title: String { (channel.isDM ? "" : "# ") + channel.workspaceTitle }
     private var reloadID: String { "\(store.revision(in: channel.id))-\(revision)" }
-    private var viewingHistory: Bool { independent ? independentAnchor != nil : store.isViewingHistory }
-    private var hasLatestPosts: Bool { !viewingHistory && (independent ? loadedIndependentTimeline : store.hasLoadedTimeline) }
+    private var viewingHistory: Bool { independent ? independentAnchor != nil : active && store.isViewingHistory }
+    private var hasLatestPosts: Bool { active && !viewingHistory && (independent ? loadedIndependentTimeline : store.hasLoadedTimeline) }
     private var readBoundary: Date? { firstUnreadBoundary ?? store.inbox.memberships[channel.id]?.lastViewedAt }
     private var unreadRows: UnreadActivityRows? {
         guard let request = unreadRequest, request.snapshot.userID == store.user?.id else { return nil }
         return resolvedUnread ?? timelineCache.unreadRows(request: request, posts: posts)
     }
     private var readyToPosition: Bool {
+        guard active else { return false }
         let loaded = independent ? loadedIndependentTimeline : store.hasLoadedTimeline
         return (loaded || viewingHistory) &&
             (readBoundary != nil || store.inbox.snapshot.hasLoadedMemberships || store.isOffline || store.inbox.lastRefreshFailed)
@@ -196,11 +295,28 @@ struct ChannelScreen: View {
         }
 
         .conversationReadVisit($readVisit)
+        .onChange(of: reusableSnapshot, initial: true) { _, snapshot in
+            if active { mount?.snapshot = snapshot }
+        }
+        .onChange(of: active) { _, visible in
+            if visible {
+                mount?.snapshot = reusableSnapshot
+                readVisit = InboxReadVisit()
+                scrollPosition.scrollTo(edge: .bottom)
+                opening.record("reused transcript")
+            } else {
+                positioned = false
+                latestAtOpening = nil
+                sentFromComposer = nil
+            }
+        }
         .onChange(of: SidebarChannelActivity(channel: channel, inbox: store.inbox), initial: true) { previous, activity in
+            guard active else { return }
             captureUnread(previous: previous, activity: activity)
         }
         .task(id: unreadLookup) { await resolveUnread() }
         .onChange(of: store.inbox.memberships[channel.id]?.lastViewedAt, initial: true) { _, date in
+            guard active else { return }
             if store.inbox.holdsUnread(channel.id, for: readVisit) {
                 firstUnreadBoundary = date
                 if unreadRequest?.snapshot.memberships[channel.id]?.lastViewedAt != date { captureUnread() }
@@ -208,8 +324,9 @@ struct ChannelScreen: View {
                 firstUnreadBoundary = date
             }
         }
-        .navigationTitle(title)
-        .navigationSubtitle(Text(verbatim: subtitle))
+        .background {
+            if active { Color.clear.navigationTitle(title).navigationSubtitle(Text(verbatim: subtitle)) }
+        }
         .environment(\.messageTeamID, channel.teamID)
         .task(id: reloadID) {
             if independent { await refreshIndependent() }
@@ -218,8 +335,10 @@ struct ChannelScreen: View {
             guard independent, independentAnchor == nil, post.channelID == channel.id else { return }
             localPosts = store.merged(localPosts, [post])
         }
-        .task {
-            if !channel.isDM { memberCount = try? await store.client?.memberCount(in: channel.id) }
+        .task(id: active) {
+            guard active, !channel.isDM else { return }
+            let count = try? await store.client?.memberCount(in: channel.id)
+            if !Task.isCancelled, active { memberCount = count }
         }
         .onChange(of: targetPostID) { old, new in
             if old != nil, new == nil, !sending {
@@ -292,7 +411,7 @@ struct ChannelScreen: View {
         let allPosts = posts
         let _ = opening.record("timeline preparation started")
         let timelinePosts = timelineCache.roots(in: allPosts)
-        let queued = viewingHistory ? [] : store.queuedPosts(in: channel.id, rootID: nil, excluding: allPosts)
+        let queued = !active || viewingHistory ? [] : store.queuedPosts(in: channel.id, rootID: nil, excluding: allPosts)
         let markedIDs = unreadRows.map { Set($0.messages.map(\.id)) }
         let firstUnread = firstUnreadRoot(in: timelinePosts, identified: markedIDs)
         let firstUnreadID = firstUnread?.id
@@ -320,7 +439,7 @@ struct ChannelScreen: View {
             ScrollViewReader { reader in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if rows.startIndex == 0 && (independent ? localCanPage : store.canLoadOlder) {
+                        if rows.startIndex == 0 && canLoadOlder {
                             Button("Load older messages") {
                                 openingMarkerID = nil
                                 let anchor = timelinePosts.first
@@ -381,7 +500,7 @@ struct ChannelScreen: View {
                             ConversationBottomProximity { near in nearBottom = near; if near { showNew = false } }
                         }
                 }
-                .transcriptHoverViewport()
+                .transcriptHoverViewport(active: active)
                 .scrollPosition($scrollPosition)
                 .onChange(of: rows.first?.id, initial: true) { _, id in
                     if !showFullTimeline { firstPresentedID = id }
@@ -394,7 +513,7 @@ struct ChannelScreen: View {
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     rows.startIndex > 0 && geometry.containerSize.height > 0 && geometry.visibleRect.minY <= 2
                 } action: { _, atTop in
-                    guard atTop, !showFullTimeline, let first = rows.first else { return }
+                    guard active, atTop, !showFullTimeline, let first = rows.first else { return }
                     showFullTimeline = true
                     scrollPosition.scrollTo(id: first.id, anchor: .top)
                 }
@@ -402,7 +521,7 @@ struct ChannelScreen: View {
                 .defaultScrollAnchor(rows.startIndex == 0 && firstUnread.map { $0.createdAt <= timelinePosts[timelinePosts.count / 2].createdAt } == true
                                      ? .top : .bottom, for: .initialOffset)
                 .onChange(of: cachedTarget, initial: true) { previous, target in
-                    guard !readyToPosition, !positioned, targetPostID == nil else { return }
+                    guard active, !readyToPosition, !positioned, targetPostID == nil else { return }
                     // The initial bottom anchor already handles a read channel. A cached thread
                     // or divider can be targeted immediately, before the latest page arrives.
                     if target != .bottom || previous != .bottom { applyOpeningTarget(target) }
@@ -489,12 +608,35 @@ struct ChannelScreen: View {
         return nil
     }
 
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            let typing = store.typingPeople(in: channel.id)
+            if !typing.isEmpty {
+                HStack(spacing: 3) {
+                    ForEach(typing) { person in
+                        Text(verbatim: person.displayName).lineLimit(1).authorLink(person.id)
+                        if person.id != typing.last?.id { Text(",") }
+                    }
+                    Text("typing…")
+                }
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 2)
+                    .background(.regularMaterial, in: Capsule())
+            }
+            ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
+                            placeholder: "Message \(title)", text: composerText,
+                            isSending: sending || store.isSubmittingDraft(draftKey), send: submit,
+                            autofocus: thread.wrappedValue == nil && !showPins,
+                            latestPosts: hasLatestPosts ? posts : [])
+        }
+        .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
+    }
+
     private var channelBody: some View {
         opening.record("channel body started")
         let activity = unreadRows
         let openingThreads = remainingOpeningThreads(in: activity)
         return VStack(spacing: 0) {
-            if (independent && independentAnchor != nil) || (!independent && store.isViewingHistory) {
+            if viewingHistory {
                 HStack { Image(systemName: "clock.arrow.circlepath"); Text("Message history"); Spacer()
                     Button("Back to latest") {
                         openingMarkerID = nil
@@ -533,33 +675,15 @@ struct ChannelScreen: View {
             let transcript = timeline(unreadRows: activity, openingThreads: openingThreads)
             #endif
             transcript.safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(alignment: .leading, spacing: 3) {
-                    let typing = store.typingPeople(in: channel.id)
-                    if !typing.isEmpty {
-                        HStack(spacing: 3) {
-                            ForEach(typing) { person in
-                                Text(verbatim: person.displayName).lineLimit(1).authorLink(person.id)
-                                if person.id != typing.last?.id { Text(",") }
-                            }
-                            Text("typing…")
-                        }
-                            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 2)
-                            .background(.regularMaterial, in: Capsule())
-                    }
-                    ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
-                                    placeholder: "Message \(title)", text: composerText,
-                                    isSending: sending || store.isSubmittingDraft(draftKey), send: submit,
-                                    autofocus: thread.wrappedValue == nil && !showPins,
-                                    latestPosts: hasLatestPosts ? posts : [])
-                }
-                .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
+                TranscriptAccessory(active: active) { composer }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(TranscriptActions(store: store, refresh: {
+        .modifier(TranscriptActions(store: store, active: active, refresh: {
+            guard active else { return }
             if !independent { await store.reloadPosts() }
             revision += 1
-        }, report: { presentationError = $0 }))
+        }, report: { if active { presentationError = $0 } }))
         .attachmentDropTarget(store: store.attachments, key: draftKey)
         .onChange(of: hasLatestPosts, initial: true) { _, loaded in
             guard loaded else { return }
@@ -587,8 +711,9 @@ struct ChannelScreen: View {
         .task(id: visibleLatestPost?.id) {
             guard let latest = visibleLatestPost else { return }
             let visit = readVisit
+            let selection = store.selectionVersion
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
-            guard visibleLatestPost?.id == latest.id else { return }
+            guard independent || store.selectionVersion == selection, visibleLatestPost?.id == latest.id else { return }
             await store.inbox.viewedLatest(channel: channel, through: latest.createdAt, visit: visit)
         }
     }
@@ -599,7 +724,7 @@ struct ChannelScreen: View {
         return store.inbox.latestReadPost(in: channel, posts: posts, hasOlder: independent ? localCanPage : store.canLoadOlder,
                                           fetchedLatestID: store.latestFetchedIDs[channel.id], visit: readVisit)
     }
-    private var readingInForeground: Bool { scenePhase == .active && windowState == .key && enabled }
+    private var readingInForeground: Bool { active && scenePhase == .active && windowState == .key && enabled }
     @ViewBuilder private var inspectorContent: some View {
         if let threadID = thread.wrappedValue {
             let target = unreadThreadTarget.flatMap { $0.rootID == threadID ? $0 : nil }
@@ -852,7 +977,7 @@ struct ChannelScreen: View {
         } catch { presentationError = error.localizedDescription }
     }
     private func submit() async {
-        guard !sending else { return }
+        guard active, !sending else { return }
         sending = true
         defer { sending = false }
         positioned = true

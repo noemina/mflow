@@ -11,6 +11,10 @@ import OSLog
     private let token = UUID().uuidString.prefix(8).description
     private var stages: Set<String> = []
 
+    #if MFLOW_TRANSCRIPT_BENCHMARK
+    var reusedTranscript: Bool { stages.contains("reused transcript") }
+    #endif
+
     func record(_ stage: String) {
         guard stages.insert(stage).inserted else { return }
         let duration = start.duration(to: .now)

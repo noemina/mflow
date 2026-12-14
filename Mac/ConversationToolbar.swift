@@ -100,9 +100,9 @@ struct ConversationToolbar: ViewModifier {
                 body.toolbar {
                     if let channel {
                         ToolbarItem(id: "conversation.favorite") { favorite(channel) }
-                        if !channel.isDM {
-                            ToolbarItem(id: "conversation.inbox") { inbox(channel) }
-                        }
+                        // Adding or removing an item makes AppKit lay out the entire toolbar.
+                        // DMs are always included, so show their fixed setting in the same slot.
+                        ToolbarItem(id: "conversation.inbox") { inbox(channel).disabled(channel.isDM) }
                         ToolbarItem(id: "conversation.notifications") { alerts(channel) }
                         ToolbarItem(id: "conversation.search") { search(channel) }
                         ToolbarItem(id: "conversation.pins") { pins(channel) }
@@ -128,7 +128,7 @@ struct ConversationToolbar: ViewModifier {
 
     private func favorite(_ channel: MMChannel) -> some View {
         FavoriteControl(store: store, channel: channel, team: sidebarTeam, compact: true)
-            .id(channel.id).modifier(ConversationControlHover())
+            .modifier(ConversationControlHover())
     }
 
     private func inbox(_ channel: MMChannel) -> some View {

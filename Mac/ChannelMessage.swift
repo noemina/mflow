@@ -87,7 +87,24 @@ private enum PostAction {
 
 private struct PostActions {
     let savedIDs: Set<String>
+    let active: Bool
     let perform: @MainActor (PostAction, MMPost) -> Void
+}
+
+/// Release the editor, attachment focus and thumbnail leases while keeping
+/// the same space in the scroll view. Only the active transcript needs them.
+struct TranscriptAccessory<Content: View>: View {
+    let active: Bool
+    @ViewBuilder let content: () -> Content
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        if active {
+            content().onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        } else {
+            Color.clear.frame(height: height)
+        }
+    }
 }
 
 private extension EnvironmentValues {
@@ -97,6 +114,7 @@ private extension EnvironmentValues {
 /// Keep message actions and the composer's edit buffer scoped to this transcript.
 struct TranscriptActions: ViewModifier {
     let store: ChatStore
+    var active = true
     let refresh: () async -> Void
     let report: (String) -> Void
     @State private var savedIDs: Set<String> = []
@@ -105,10 +123,16 @@ struct TranscriptActions: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .environment(\.postActions, PostActions(savedIDs: savedIDs, perform: perform))
+            .environment(\.postActions, PostActions(savedIDs: savedIDs, active: active, perform: perform))
             .environment(\.messageEdit, edit)
-            .task {
-                guard let client = store.client, let user = store.user,
+            .onChange(of: active) { _, visible in
+                if !visible {
+                    if edit.post != nil { edit = ComposerMessageEdit() }
+                    deleting = nil
+                }
+            }
+            .task(id: active) {
+                guard active, let client = store.client, let user = store.user,
                       let ids = try? await client.savedPostIDs(userID: user.id),
                       !Task.isCancelled, store.client === client else { return }
                 savedIDs = ids
@@ -120,7 +144,7 @@ struct TranscriptActions: ViewModifier {
     }
 
     private func perform(_ action: PostAction, on post: MMPost) {
-        guard let me = store.user else { return }
+        guard active, let me = store.user else { return }
         switch action {
         case let .react(name, add):
             mutate { try await $0.react(name, add: add, postID: post.id, userID: me.id) }
@@ -183,7 +207,11 @@ struct ChannelMessageRow: View {
                 }
                 if !post.message.isEmpty { ChannelMarkdown(text: post.message) }
                 if post.editedAt != nil { Text("Edited").font(.caption2).foregroundStyle(.tertiary) }
-                if !post.files.isEmpty || !post.fileIDs.isEmpty { PostAttachments(post: post, context: context, store: store.attachments) }
+                if !post.files.isEmpty || !post.fileIDs.isEmpty {
+                    TranscriptAccessory(active: actions?.active ?? true) {
+                        PostAttachments(post: post, context: context, store: store.attachments)
+                    }
+                }
                 if !post.reactions.isEmpty {
                     ViewThatFits {
                         HStack(spacing: 4) { reactionButtons }
@@ -206,6 +234,13 @@ struct ChannelMessageRow: View {
             if inside { hasHovered = true }
         }
         .contextMenu { messageActions }
+        #if MFLOW_TRANSCRIPT_BENCHMARK
+        .overlay(alignment: .trailing) {
+            if post.id == context.last?.id {
+                Color(nsColor: channel.isDM ? .magenta : .cyan).frame(width: 20, height: 12)
+            }
+        }
+        #endif
     }
     // Mount the controls on first use. Keeping the anchor alive lets its menu outlive a hover.
     private var actionBar: some View {
@@ -226,6 +261,9 @@ struct ChannelMessageRow: View {
             .disabled(!hovered && !emojiPicker)
             .allowsHitTesting(hovered || emojiPicker)
             .accessibilityHidden(!hovered && !emojiPicker)
+            .onChange(of: actions?.active) { _, active in
+                if active == false { hovered = false; emojiPicker = false }
+            }
             .popover(isPresented: $emojiPicker, arrowEdge: .bottom) { EmojiChooser { name in
                 emojiPicker = false
                 let selected = post.reactions.contains { $0.emojiName == name && $0.userID == store.user?.id }

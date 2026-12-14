@@ -19,20 +19,21 @@ extension EnvironmentValues {
 }
 
 extension View {
-    func transcriptHoverViewport() -> some View { modifier(TranscriptViewport()) }
+    func transcriptHoverViewport(active: Bool = true) -> some View { modifier(TranscriptViewport(active: active)) }
     func onTranscriptHover(_ changed: @escaping (Bool) -> Void) -> some View {
         modifier(TranscriptHover(changed: changed))
     }
 }
 
 private struct TranscriptViewport: ViewModifier {
+    let active: Bool
     @State private var region = TranscriptHoverRegion()
 
     func body(content: Content) -> some View {
         content.environment(\.transcriptHoverRegion, region)
             .background {
                 GeometryReader { _ in
-                    TranscriptViewportProbe(region: region)
+                    TranscriptViewportProbe(region: region, active: active)
                 }
                 .accessibilityHidden(true)
             }
@@ -53,6 +54,7 @@ private struct TranscriptHover: ViewModifier {
 
 private struct TranscriptViewportProbe: NSViewRepresentable {
     let region: TranscriptHoverRegion
+    let active: Bool
 
     func makeNSView(context: Context) -> TranscriptViewportView {
         let view = TranscriptViewportView()
@@ -61,15 +63,18 @@ private struct TranscriptViewportProbe: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: TranscriptViewportView, context: Context) {}
+    func updateNSView(_ view: TranscriptViewportView, context: Context) { view.active = active }
 }
 
 private final class TranscriptViewportView: WindowPointerRegionView {
+    var active = true {
+        didSet { if active != oldValue { updateRegion() } }
+    }
     weak var region: TranscriptHoverRegion?
     private var pointerOnScreen: NSPoint?
 
     var interactionRect: NSRect {
-        guard let window else { return .zero }
+        guard active, let window else { return .zero }
         // The background is already laid out within SwiftUI's bar and composer insets.
         // Full-size windows can extend that frame into AppKit's native toolbar.
         let exposed = bounds.intersection(visibleRect).intersection(convert(window.contentLayoutRect, from: nil))

@@ -3,6 +3,10 @@ import MFlowCore
 import os
 import Security
 
+extension Notification.Name {
+    static let mflowDiscardTimelines = Notification.Name("MFlowDiscardTimelines")
+}
+
 struct MessageDraft: Codable, Sendable {
     var text: String
     var pendingID = UUID().uuidString
@@ -137,7 +141,10 @@ final class WorkspaceDisk: @unchecked Sendable {
 
     init(root: URL = URL.applicationSupportDirectory.appending(path: "MFlow/Workspaces")) {
         self.root = root
-        pressure.setEventHandler { [weak self] in self?.discardDecodedTimelines() }
+        pressure.setEventHandler { [weak self] in
+            self?.discardDecodedTimelines()
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .mflowDiscardTimelines, object: nil) }
+        }
         pressure.activate()
     }
 

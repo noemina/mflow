@@ -123,12 +123,15 @@ struct FavoriteControl: View {
         let icon = starred ? "star.fill" : "star"
         let action = starred ? "Remove from Favorites" : "Add to Favorites"
         Group {
-            if let scope {
-                Button(action, systemImage: icon) { change([scope], adding: !starred) }
-                    .help(action)
-            } else if compact {
-                Button("Favorites by Team", systemImage: icon) { choosingTeams = true }
-                    .help("Choose the teams where this conversation is a favorite")
+            if compact {
+                // Keep one toolbar button as the destination changes. Dismiss only the
+                // team chooser when its conversation or the sidebar scope changes.
+                Button(scope == nil ? "Favorites by Team" : action, systemImage: icon) {
+                    if let scope { change([scope], adding: !starred) }
+                    else { choosingTeams = true }
+                }
+                    .help(scope == nil ? "Choose the teams where this conversation is a favorite" : action)
+                    .onChange(of: scope == nil ? channel.id : nil) { if choosingTeams { choosingTeams = false } }
                     .popover(isPresented: $choosingTeams) {
                         VStack(spacing: 0) {
                             SearchChoiceList(prompt: "Find a team", choices: store.favoriteTeams.map {
@@ -146,6 +149,9 @@ struct FavoriteControl: View {
                             }
                         }
                     }
+            } else if let scope {
+                Button(action, systemImage: icon) { change([scope], adding: !starred) }
+                    .help(action)
             } else {
                 Menu {
                     Section("Favorite in Teams") {

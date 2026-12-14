@@ -68,14 +68,15 @@ struct InboxRulePicker: View {
         }
         .menuIndicator(compact ? .hidden : .visible)
         .background {
-            if compact {
+            if compact && !channel.isDM {
                 ForEach(Array(InboxRule.allCases.enumerated()), id: \.element) { index, option in
                     Button(option.title) { Task { await store.setRule(option, for: channel) } }
                         .keyboardShortcut(KeyEquivalent(Character(String(index))), modifiers: [.option, .command])
                 }.frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
             }
         }
-        .help("Inbox on this Mac · \(rule == .automatic ? "Automatic · " + automatic.title : rule.title)")
+        .help(channel.isDM ? "Direct and group messages are always in Inbox"
+              : "Inbox on this Mac · \(rule == .automatic ? "Automatic · " + automatic.title : rule.title)")
     }
 }
 

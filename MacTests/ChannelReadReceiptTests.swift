@@ -7,6 +7,62 @@ import XCTest
 
 @MainActor
 final class ChannelReadReceiptTests: XCTestCase {
+    func testWarmReturnRefreshesTheLatestPageAndOnlyReadsAfterReturning() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        ReadReceiptTransport.states.withLock { $0[host] = .init(reviewRead: true) }
+        defer { ReadReceiptTransport.states.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReadReceiptTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let user: MMUser = try PresentationFixture.decode(["id": "me", "username": "sam"])
+        let channels: [MMChannel] = try PresentationFixture.decode(["science", "review"].map { id in
+            ["id": id, "team_id": "lab", "name": id, "display_name": id, "type": "O",
+             "last_post_at": 1000, "total_msg_count": 1] as [String: Any]
+        })
+        let posts: [MMPost] = try PresentationFixture.decode([ReadReceiptTransport.post(0), ReadReceiptTransport.post(1)])
+        let store = ChatStore()
+        store.apply(WorkspaceSnapshot(user: user, channels: channels, history: ["science": posts]), client: client)
+        await store.inbox.refresh(client: client, user: user, channels: channels)
+        let workspace = ReloadingWorkspace(store: store)
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.controlActiveState, .key)
+            .environment(\.scenePhase, .active)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: workspace))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(.init(width: 1000, height: 540))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func wait(line: UInt = #line, until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(condition(), line: line)
+        }
+        func receipts() -> [String] { ReadReceiptTransport.states.withLock { $0[host]?.channelReceipts ?? [] } }
+        func message(_ label: String, in view: NSView) -> NSView? {
+            guard !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty else { return nil }
+            let value = view.accessibilityValue()
+            if value as? String == label || (value as? NSAttributedString)?.string == label { return view }
+            return view.subviews.lazy.compactMap { message(label, in: $0) }.first
+        }
+        let content = try XCTUnwrap(window.contentView)
+        store.select("science")
+        try await wait { store.hasLoadedTimeline && message("Post 1", in: content) != nil }
+        let first = try XCTUnwrap(message("Post 1", in: content))
+        store.select("review")
+        try await wait { store.hasLoadedTimeline && message("Review this result", in: content) != nil }
+
+        // The server has a new message in Science. Only the next latest-page request will reveal it.
+        ReadReceiptTransport.states.withLock { $0[host]?.latest = 2 }
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertEqual(receipts(), [])
+        store.select("science")
+        try await wait { store.hasLoadedTimeline && message("Post 2", in: content) != nil }
+        XCTAssertTrue(message("Post 1", in: content) === first)
+        try await wait { receipts() == ["science"] }
+        XCTAssertEqual(store.inbox.memberships["science"]?.lastViewedAt, Date(timeIntervalSince1970: 2))
+    }
+
     func testMarkingAnOpenChannelUnreadSurvivesDepartureAndClearsOnReturn() async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"
         ReadReceiptTransport.states.withLock { $0[host] = .init(reviewRead: false) }
@@ -223,6 +279,15 @@ private struct ReceiptTestWindow: View {
             .environment(\.controlActiveState, activity.focus == .anotherWindow ? .inactive : .key)
             .environment(\.scenePhase, activity.focus == .inactiveApp ? .inactive : .active)
             .onChange(of: activity.focus, initial: true) { _, focus in activity.presented = focus }
+    }
+}
+
+private struct ReloadingWorkspace: View {
+    let store: ChatStore
+
+    var body: some View {
+        ConversationView(store: store)
+            .task(id: store.selectionVersion) { await store.reloadPosts() }
     }
 }
 

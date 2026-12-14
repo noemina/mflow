@@ -37,9 +37,9 @@ test: generate
     swift test
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Debug -destination 'platform=macOS' test | xcbeautify
 
-# Compare warm channel switches using the production view and two test-only AppKit tables.
+# Measure first displayed frames for synthetic switches on an unlocked Mac.
 benchmark-transcript: generate
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Release -destination 'platform=macOS' \
         ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=YES \
         SWIFT_COMPILATION_MODE=incremental 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) MFLOW_TRANSCRIPT_BENCHMARK' \
-        -only-testing:MFlowMacTests/TranscriptBenchmarkTests test | grep -E 'Transcript benchmark|error:|TEST (SUCCEEDED|FAILED)'
+        -only-testing:MFlowMacTests/TranscriptBenchmarkTests test | grep -E 'Transcript benchmark|Test skipped|: error:|TEST (SUCCEEDED|FAILED)'
