@@ -55,8 +55,8 @@ private final class ChannelDirectory: Sendable {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    @concurrent func refresh(using client: MattermostClient, userID: String) async throws -> ChannelDirectory {
-        let updated = try await client.channels(for: userID)
+    @concurrent func refresh(using client: MattermostClient, user: MMUser) async throws -> ChannelDirectory {
+        let updated = try await client.channels(for: user.id, username: user.username)
         return channels == updated ? self : ChannelDirectory(updated)
     }
 }
@@ -524,7 +524,7 @@ final class ChatStore {
         isLoadingChannels = true
         defer { if self.client === client { isLoadingChannels = false } }
         do {
-            let refreshed = try await directory.refresh(using: client, userID: user.id)
+            let refreshed = try await directory.refresh(using: client, user: user)
             let updated = refreshed.channels
             guard self.client === client, !Task.isCancelled else { return }
             let allowed = Set(updated.map(\.id))

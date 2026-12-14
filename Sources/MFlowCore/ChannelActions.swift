@@ -156,9 +156,13 @@ extension MattermostClient {
         return try decode([MMUser].self, from: data)
     }
 
+    func users(usernames: [String]) async throws -> [MMUser] {
+        let data = try await request(["users", "usernames"], method: "POST", body: JSONEncoder().encode(usernames))
+        return try decode([MMUser].self, from: data)
+    }
+
     public func user(named username: String) async throws -> MMUser? {
-        let data = try await request(["users", "usernames"], method: "POST", body: JSONEncoder().encode([username]))
-        return try decode([MMUser].self, from: data).first { $0.username.caseInsensitiveCompare(username) == .orderedSame }
+        try await users(usernames: [username]).first { $0.username.caseInsensitiveCompare(username) == .orderedSame }
     }
 
     public func openDirectMessage(with otherUserID: String, userID: String) async throws -> MMChannel {

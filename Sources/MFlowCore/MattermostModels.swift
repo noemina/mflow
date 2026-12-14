@@ -28,10 +28,13 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     }
     public var mentionFirstName: String? { notifyProps?["first_name"] == "true" ? firstName : nil }
 
+    var fullName: String? {
+        let name = [firstName, lastName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        return name.isEmpty ? nil : name
+    }
+
     public var displayName: String {
-        let fullName = [firstName, lastName].compactMap { $0 }.filter { !$0.isEmpty }
-            .joined(separator: " ")
-        if !fullName.isEmpty { return fullName }
+        if let fullName { return fullName }
         if let nickname, !nickname.isEmpty { return nickname }
         return username
     }

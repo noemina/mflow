@@ -22,7 +22,7 @@ final class MattermostClientTests: XCTestCase {
         let client = try client()
         let me = try await client.currentUser()
         let channels = try await client.channels(for: me.id)
-        XCTAssertEqual(channels.map(\.displayName), ["Alex Chen", "Alex Chen, Jo Rivera, Sam", "Town Square", "Sam"])
+        XCTAssertEqual(channels.map(\.displayName), ["Alex Chen", "Alex Chen, Jo Rivera", "Town Square", "Sam"])
         XCTAssertEqual(channels.map(\.type), ["D", "G", "O", "D"])
         XCTAssertEqual(channels[2].teamID, "team")
         XCTAssertEqual(channels[2].teamDisplayName, "CERN Operations")
@@ -37,11 +37,18 @@ final class MattermostClientTests: XCTestCase {
         XCTAssertEqual(dm.directPartnerID(for: "sam"), "alex")
     }
 
+    func testGroupTitleResolvesMissingGroupsAndSparseProfiles() async throws {
+        for token in ["omitted", "sparse"] {
+            let channels = try await client(token: token).channels(for: "sam")
+            XCTAssertEqual(channels[1].displayName, "Alex Chen, Jo Rivera")
+        }
+    }
+
     func testChannelDirectoryOutagesStillAllowBrowsing() async throws {
-        let channels = try await client(token: "limited").channels(for: "sam")
+        let channels = try await client(token: "limited").channels(for: "sam", username: "sam")
         XCTAssertEqual(channels.count, 4)
         XCTAssertEqual(channels[0].displayName, "Member alex")
-        XCTAssertEqual(channels[1].displayName, "alex, jo, sam")
+        XCTAssertEqual(channels[1].displayName, "alex, jo")
         XCTAssertEqual(channels[2].displayName, "Town Square")
         XCTAssertNil(channels[2].teamDisplayName)
     }
@@ -105,7 +112,7 @@ private final class MattermostFixture: URLProtocol {
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
         let token = request.value(forHTTPHeaderField: "Authorization")
         if token == "Bearer expired" { return (401, ["message": "Session expired"]) }
-        XCTAssertTrue(["Bearer fixture", "Bearer limited"].contains(token))
+        XCTAssertTrue(["Bearer fixture", "Bearer limited", "Bearer omitted", "Bearer sparse"].contains(token))
 
         let me = ["id": "sam", "username": "sam", "nickname": "Sam"]
         let alex = ["id": "alex", "username": "alex", "first_name": "Alex", "last_name": "Chen"]
@@ -124,7 +131,13 @@ private final class MattermostFixture: URLProtocol {
             if token == "Bearer limited" { return (403, ["message": "Directory unavailable"]) }
             XCTAssertEqual(try JSONDecoder().decode([String].self, from: body()), ["alex", "sam"])
             return (200, [alex, me])
+        case ("POST", "/chat/api/v4/users/usernames"):
+            if token == "Bearer limited" { return (403, ["message": "Directory unavailable"]) }
+            XCTAssertEqual(try JSONDecoder().decode([String].self, from: body()), ["jo"])
+            return (200, [["id": "jo", "username": "jo", "first_name": "Jo", "last_name": "Rivera"]])
         case ("POST", "/chat/api/v4/users/group_channels"):
+            if token == "Bearer omitted" { return (200, [:] as [String: Any]) }
+            if token == "Bearer sparse" { return (200, ["group": [me, ["id": "alex", "username": "alex", "nickname": "Al"], ["id": "jo", "username": "jo"]]]) }
             if token == "Bearer limited" { return (503, ["message": "Directory unavailable"]) }
             XCTAssertEqual(try JSONDecoder().decode([String].self, from: body()), ["group"])
             return (200, ["group": [me, alex, ["id": "jo", "username": "jo", "nickname": "Jo Rivera"]]])

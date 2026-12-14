@@ -61,7 +61,7 @@ public final class MattermostClient: Sendable {
         try await get(["users", "me"])
     }
 
-    public func channels(for userID: String) async throws -> [MMChannel] {
+    public func channels(for userID: String, username: String? = nil) async throws -> [MMChannel] {
         let channels: [MMChannel] = try await get(["users", userID, "channels"])
         let partnerIDs = channels.compactMap { $0.directPartnerID(for: userID) }
         let groupIDs = channels.filter { $0.type == "G" }.map(\.id)
@@ -77,6 +77,9 @@ public final class MattermostClient: Sendable {
             return try await self.teams(for: userID)
         }
         let (partners, groups, teams) = try await (fetchPartners, fetchGroups, fetchTeams)
+        let groupTitles = try await groupDisplayNames(
+            channels: channels, groups: groups, partners: partners, userID: userID, username: username
+        )
         return channels.map { channel in
             var channel = channel
             let team = teams[channel.teamID]
@@ -84,9 +87,8 @@ public final class MattermostClient: Sendable {
             channel.teamSlug = team?.name
             if let partnerID = channel.directPartnerID(for: userID) {
                 channel.displayName = partners[partnerID]?.displayName ?? "Member \(partnerID.prefix(8))"
-            } else if let members = groups[channel.id], !members.isEmpty {
-                channel.displayName = members.map(\.displayName)
-                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending }.joined(separator: ", ")
+            } else if let title = groupTitles[channel.id] {
+                channel.displayName = title
             } else if channel.displayName.isEmpty {
                 channel.displayName = channel.name
             }
@@ -94,6 +96,62 @@ public final class MattermostClient: Sendable {
         }.sorted {
             if $0.lastPostAt != $1.lastPostAt { return $0.lastPostAt > $1.lastPostAt }
             return $0.id < $1.id
+        }
+    }
+
+    private func groupDisplayNames(
+        channels: [MMChannel], groups: [String: [MMUser]], partners: [String: MMUser],
+        userID: String, username: String?
+    ) async throws -> [String: String] {
+        var profiles = [String: MMUser]()
+        func remember(_ user: MMUser) {
+            if let known = profiles[user.username], user.fullName == nil,
+               known.fullName != nil || known.displayName != known.username { return }
+            profiles[user.username] = user
+        }
+        for user in partners.values { remember(user) }
+        for members in groups.values {
+            for user in members { remember(user) }
+        }
+
+        func isCurrentUser(_ handle: String) -> Bool {
+            if let profile = profiles[handle] { return profile.id == userID }
+            return username?.caseInsensitiveCompare(handle) == .orderedSame
+        }
+
+        var usernames = [String: [String]]()
+        for channel in channels where channel.type == "G" {
+            if let members = groups[channel.id], !members.isEmpty {
+                usernames[channel.id] = members.map(\.username)
+            } else {
+                // Mattermost can omit a group from the bulk response and leave
+                // only its comma-separated usernames in display_name.
+                let parts = channel.displayName.components(separatedBy: ",").map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard parts.count > 1, parts.allSatisfy({
+                    !$0.isEmpty && !$0.contains(where: \.isWhitespace)
+                }) else { continue }
+                usernames[channel.id] = parts
+            }
+        }
+
+        let missing = Set(usernames.values.joined()).filter {
+            !isCurrentUser($0) && profiles[$0]?.fullName == nil
+        }.sorted()
+        for start in stride(from: 0, to: missing.count, by: 100) {
+            let batch = Array(missing[start..<min(start + 100, missing.count)])
+            let resolved = try await optionalNames {
+                let users = try await self.users(usernames: batch)
+                return Dictionary(users.map { ($0.username, $0) }, uniquingKeysWith: { first, _ in first })
+            }
+            for user in resolved.values { remember(user) }
+        }
+        return usernames.mapValues { members in
+            let others = members.filter { !isCurrentUser($0) }
+            guard !others.isEmpty else { return "Group message" }
+            return others.map { profiles[$0]?.displayName ?? $0 }
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }.joined(separator: ", ")
         }
     }
 
