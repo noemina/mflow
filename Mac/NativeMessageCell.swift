@@ -18,6 +18,42 @@ final class NativeMessageCell: NSTableCellView {
             if let editor = currentEditor() as? NSTextView, editor.selectedRange().length != 0 { return super.menu(for: event) }
             return (superview as? NativeMessageCell)?.messageActions.menu() ?? super.menu(for: event)
         }
+
+        // Match the field's wrapping and two-point side padding. A single bounding
+        // box around a wrapped link would also cover unrelated text on either end.
+        func linkRegions() -> [MessageLinkRegion] {
+            let text = attributedStringValue
+            var links: [(URL, NSRange)] = []
+            text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+                if let url = value as? URL { links.append((url, range)) }
+            }
+            guard !links.isEmpty else { return [] }
+            let storage = NSTextStorage(attributedString: text)
+            let layout = NSLayoutManager()
+            let container = NSTextContainer(size: bounds.size)
+            container.lineFragmentPadding = 2
+            layout.addTextContainer(container)
+            storage.addLayoutManager(layout)
+            defer { storage.removeLayoutManager(layout) }
+            var regions: [MessageLinkRegion] = []
+            for (url, range) in links {
+                let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                // TextKit extends multi-line selection rects to the right margin.
+                // Limit each request to one line, omitting its trailing spaces.
+                layout.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, line, _ in
+                    var part = NSIntersectionRange(glyphs, line)
+                    while part.length > 0, layout.propertyForGlyph(at: NSMaxRange(part) - 1).contains(.elastic) {
+                        part.length -= 1
+                    }
+                    guard part.length > 0 else { return }
+                    layout.enumerateEnclosingRects(forGlyphRange: part,
+                        withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { rect, _ in
+                        if !rect.isEmpty { regions.append(MessageLinkRegion(url: url, rect: rect)) }
+                    }
+                }
+            }
+            return regions
+        }
     }
 
     private let author = NSButton(title: "", target: nil, action: nil)
@@ -26,6 +62,9 @@ final class NativeMessageCell: NSTableCellView {
     private let authorHover = MessageLinkTrackingView()
     private let avatarHover = MessageLinkTrackingView()
     private let message = NativeMessageCell.makeMessageField()
+    private weak var viewport: TranscriptHoverRegion?
+    private var inlineHover: MessageLinkTrackingView?
+    private var hovered = false
     private var preview: TranscriptImageView?
     private var file: MMFile?
     private weak var attachments: AttachmentStore?
@@ -68,6 +107,7 @@ final class NativeMessageCell: NSTableCellView {
 
     func deferControls() {
         guard !controlsDeferred else { return }
+        if hovered { setHovered(false) }
         author.removeFromSuperview()
         timestamp.removeFromSuperview()
         authorHover.removeFromSuperview()
@@ -211,6 +251,7 @@ final class NativeMessageCell: NSTableCellView {
               files: @escaping () -> [MMFile], sizeChanged: @escaping () -> Void) {
         profileTask?.cancel()
         self.grouped = grouped
+        if hovered { clearInlineHover() }
         author.isHidden = grouped
         timestamp.isHidden = grouped
         authorHover.isHidden = grouped
@@ -367,6 +408,37 @@ final class NativeMessageCell: NSTableCellView {
             updatePreview()
         }
         message.frame = NSRect(x: Self.leading - 2, y: top, width: width + 4, height: max(0, bottom - top))
+        if hovered, inlineHover?.frame != message.frame { updateInlineHover() }
+    }
+
+    func setHovered(_ hovered: Bool, viewport: TranscriptHoverRegion? = nil) {
+        self.hovered = hovered && active && !controlsDeferred
+        self.viewport = viewport
+        messageActions.setHovered(self.hovered)
+        if self.hovered { updateInlineHover() }
+        else { clearInlineHover() }
+    }
+
+    private func clearInlineHover() {
+        inlineHover?.removeFromSuperview()
+        inlineHover = nil
+    }
+
+    // The viewport clears hover during scrolling. Only the row under the
+    // pointer needs link geometry, and only linked text needs a tracking view.
+    private func updateInlineHover() {
+        guard !message.isHidden, !message.bounds.isEmpty else { clearInlineHover(); return }
+        let regions = message.linkRegions()
+        guard !regions.isEmpty else { clearInlineHover(); return }
+        let tracker = inlineHover ?? MessageLinkTrackingView()
+        tracker.frame = message.frame
+        if inlineHover == nil {
+            // Leave activate unset so clicks, selection and menus reach the field.
+            tracker.updateViewport(viewport, frame: viewport?.frameInWindow, containsPointer: true)
+            addSubview(tracker, positioned: .above, relativeTo: message)
+            inlineHover = tracker
+        }
+        tracker.regions = regions
     }
 
     private func updateLinks() {
@@ -389,6 +461,7 @@ final class NativeMessageCell: NSTableCellView {
     func updateVisibility(active: Bool) {
         if self.active != active {
             self.active = active
+            if !active, hovered { setHovered(false) }
             author.isEnabled = active
             updateLinks()
         }
@@ -396,6 +469,8 @@ final class NativeMessageCell: NSTableCellView {
     }
 
     func reset() {
+        hovered = false
+        clearInlineHover()
         messageActions.reset()
         active = false
         clearHeader()

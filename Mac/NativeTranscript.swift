@@ -470,8 +470,8 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
             if row >= 0 { next = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NativeMessageCell }
         }
         guard next !== hovered else { return }
-        hovered?.messageActions.setHovered(false)
+        hovered?.setHovered(false)
         hovered = next
-        next?.messageActions.setHovered(true)
+        next?.setHovered(true, viewport: environment.transcriptHoverRegion)
     }
 }

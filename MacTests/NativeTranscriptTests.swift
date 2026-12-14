@@ -70,6 +70,43 @@ final class NativeTranscriptTests: XCTestCase {
         XCTAssertEqual(clip.bounds.maxY, table.rect(ofRow: posts.count - 1).maxY, accuracy: 1)
     }
 
+    func testOnlyTheHoveredRowTracksLinksAndScrollingClearsThem() throws {
+        let store = ChatStore()
+        let posts = try (0..<20).map { try post($0, text: "See https://example.org/\($0)") }
+        let view = TranscriptTableView(frame: NSRect(x: 0, y: 0, width: 600, height: 310))
+        let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        window.isReleasedWhenClosed = false
+        window.orderFront(nil)
+        defer { view.detach(); window.close() }
+        var environment = EnvironmentValues()
+        let region = TranscriptHoverRegion()
+        environment.transcriptHoverRegion = region
+        view.apply(try model(posts, store: store, position: TranscriptPosition()), environment: environment)
+        view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let scroll = try XCTUnwrap(view.subviews.compactMap { $0 as? NSScrollView }.first)
+        let table = try XCTUnwrap(scroll.documentView as? NSTableView)
+        func links() -> [URL] {
+            var urls = [URL]()
+            table.enumerateAvailableRowViews { row, _ in
+                guard let cell = row.view(atColumn: 0) as? NativeMessageCell else { return }
+                for case let tracker as MessageLinkTrackingView in cell.subviews where tracker.mode == .inline {
+                    urls += tracker.regions.map(\.url)
+                }
+            }
+            return urls
+        }
+        XCTAssertTrue(links().isEmpty)
+        for index in [18, 19] {
+            let point = NSPoint(x: 95, y: table.rect(ofRow: index).midY)
+            region.pointerChanged?(table.convert(point, to: nil))
+            XCTAssertEqual(links().map(\.lastPathComponent), [String(index)])
+        }
+        region.didScroll()
+        XCTAssertTrue(links().isEmpty)
+    }
+
     func testScrollingRestoresTextControlsOnClickAndOnIdle() async throws {
         let store = ChatStore()
         let posts = try (0..<45).map { try post($0) }

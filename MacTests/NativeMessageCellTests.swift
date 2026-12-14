@@ -43,6 +43,75 @@ final class NativeMessageCellTests: XCTestCase {
         XCTAssertEqual(style?.paragraphSpacingBefore, 5)
     }
 
+    func testNativeLinkHoverTracksWrappedGlyphsAndLeavesTheFieldSelectable() throws {
+        let store = ChatStore()
+        let post = try post("See [report documentation tomorrow](https://example.org) END")
+        func size(_ width: CGFloat) -> NSSize {
+            NSSize(width: width, height: NativeMessageCell.height(post: post, grouped: true, store: store, width: width))
+        }
+        let cell = NativeMessageCell(frame: NSRect(origin: .zero, size: size(190)))
+        let window = NSWindow(contentRect: cell.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = cell
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        cell.bind(post: post, grouped: true, store: store, environment: EnvironmentValues(), files: { [] }, sizeChanged: {})
+        cell.updateVisibility(active: true)
+        cell.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextField }.first(where: \.isSelectable))
+        func tracker() -> MessageLinkTrackingView? {
+            cell.subviews.compactMap { $0 as? MessageLinkTrackingView }.first { $0.mode == .inline }
+        }
+        XCTAssertNil(tracker())
+        cell.setHovered(true)
+        let links = try XCTUnwrap(tracker())
+        let first = try XCTUnwrap(links.regions.first?.rect)
+        let last = try XCTUnwrap(links.regions.last?.rect)
+        XCTAssertGreaterThan(last.minY, first.minY)
+        XCTAssertGreaterThan(first.minX, 12)
+        XCTAssertLessThan(first.maxX, field.bounds.width - 20)
+        XCTAssertLessThan(last.maxX, field.bounds.width - 12)
+        func move(x: CGFloat, y: CGFloat) throws {
+            let point = links.convert(NSPoint(x: x, y: y), to: nil)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 0, pressure: 0))
+            links.cursorUpdate(with: event)
+        }
+        try move(x: 6, y: first.midY)
+        XCTAssertNil(links.hoveredURL)
+        try move(x: field.bounds.width - 10, y: first.midY)
+        XCTAssertNil(links.hoveredURL)
+        try move(x: first.midX, y: first.midY)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        XCTAssertEqual(links.hoveredURL?.absoluteString, "https://example.org")
+        // Hovering the first line should underline the continuation as well.
+        func underlineVisible() throws -> Bool {
+            let line = NSRect(x: last.midX - 2, y: last.maxY - 1, width: 4, height: 1).integral
+            let bitmap = try XCTUnwrap(links.bitmapImageRepForCachingDisplay(in: line))
+            links.cacheDisplay(in: line, to: bitmap)
+            return (bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 0)?.alphaComponent ?? 0) > 0
+        }
+        XCTAssertTrue(try underlineVisible())
+        let target = links.convert(NSPoint(x: first.midX, y: first.midY), to: cell)
+        XCTAssertNil(links.hitTest(target))
+        XCTAssertTrue(field.hitTest(target) === field)
+        try move(x: last.midX, y: last.midY)
+        XCTAssertEqual(links.hoveredURL?.absoluteString, "https://example.org")
+        try move(x: last.maxX + 6, y: last.midY)
+        XCTAssertNil(links.hoveredURL)
+        XCTAssertFalse(try underlineVisible())
+
+        window.setContentSize(size(600))
+        cell.layoutSubtreeIfNeeded()
+        XCTAssertEqual(tracker()?.regions.count, 1)
+        cell.setHovered(false)
+        XCTAssertNil(tracker())
+        cell.setHovered(true)
+        cell.prepareForReuse()
+        XCTAssertNil(tracker())
+    }
+
     func testScrollingUsesTheSameGlyphPositionsAsLiveControls() throws {
         let store = ChatStore()
         let text = "Here's a **long** message with a link to [the report](https://example.org).\n\nThe next paragraph wraps as well."
