@@ -9,11 +9,23 @@ struct MFlowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = ChatStore(disk: WorkspaceDisk())
     @State private var integration = WorkspaceIntegration.shared
+    @State private var checkingForUpdates = false
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         workspaceWindows
             .commands {
+                CommandGroup(after: .appInfo) {
+                    Button(checkingForUpdates ? "Checking for Updates…" : "Check for Updates…") {
+                        guard !checkingForUpdates else { return }
+                        checkingForUpdates = true
+                        Task {
+                            defer { checkingForUpdates = false }
+                            await UpdateCheck.check()
+                        }
+                    }
+                    .disabled(checkingForUpdates)
+                }
                 CommandGroup(after: .newItem) {
                     Button("New Direct Message") {
                         openWindow(id: "inbox")
