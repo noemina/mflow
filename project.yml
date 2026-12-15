@@ -4,6 +4,9 @@ options:
   deploymentTarget:
     macOS: "26.0"
 packages:
+  HighlightSwift:
+    url: https://github.com/appstefan/HighlightSwift.git
+    exactVersion: 1.2.0
   SwiftMath:
     url: https://github.com/mgriebling/SwiftMath.git
     exactVersion: 1.8.0
@@ -26,11 +29,14 @@ targets:
       - path: Mac
         excludes: [MFlow.entitlements, Info.plist]
       - Shared
+      - path: LICENSE
+        buildPhase: resources
       - path: Packaging/AppIcon/MFlow.icon
         type: file
         buildPhase: resources
     dependencies:
       - package: SwiftMath
+      - package: HighlightSwift
       - package: MFlowCore
       - target: MFlowShare
         embed: true

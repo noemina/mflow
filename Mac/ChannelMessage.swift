@@ -1,4 +1,5 @@
 import AppKit
+import HighlightSwift
 import MFlowCore
 import SwiftUI
 
@@ -613,9 +614,18 @@ struct ChannelMarkdown: View {
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                     switch block {
-                    case .code(let text):
+                    case .code(let text, let language):
                         ScrollView(.horizontal) {
-                            Text(verbatim: text).font(.system(.body, design: .monospaced)).textSelection(.enabled).padding(8)
+                            Group {
+                                if let language {
+                                    CodeText(text).highlightMode(.languageAliasIgnoreIllegal(language))
+                                } else {
+                                    Text(verbatim: text)
+                                }
+                            }
+                            .font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(8)
                         }.background(.quaternary.opacity(0.45), in: .rect(cornerRadius: 6))
                     case .heading(let level, let text):
                         inline(text).font(level == 1 ? .title2 : level == 2 ? .title3 : .headline).fontWeight(.semibold)
@@ -647,27 +657,41 @@ struct ChannelMarkdown: View {
             }
         } else { message }
     }
-    enum Block: Equatable { case paragraph(String), heading(Int, String), quote(String), code(String), rule }
+    enum Block: Equatable { case paragraph(String), heading(Int, String), quote(String), code(String, language: String?), rule }
     static func blocks(_ text: String) -> [Block] {
         var result: [Block] = []
         var lines: [String] = []
         var quote = false
-        var fence: Character?
+        var fence: (marker: Character, length: Int, language: String?)?
         func flush() {
             guard !lines.isEmpty else { return }
             let body = lines.joined(separator: "\n")
-            result.append(fence != nil ? .code(body) : quote ? .quote(body) : .paragraph(body))
+            if let fence {
+                result.append(.code(body, language: fence.language))
+            } else {
+                result.append(quote ? .quote(body) : .paragraph(body))
+            }
             lines.removeAll(keepingCapacity: true)
         }
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             let marker = trimmed.first
-            if let marker, (marker == "\u{60}" || marker == "~"),
-               trimmed.prefix(while: { $0 == marker }).count >= 3, fence == nil || fence == marker {
-                flush()
-                fence = fence == nil ? marker : nil
-                quote = false
-                continue
+            if let marker, marker == "`" || marker == "~" {
+                let length = trimmed.prefix(while: { $0 == marker }).count
+                let info = trimmed.dropFirst(length)
+                if let open = fence {
+                    if marker == open.marker, length >= open.length, info.isEmpty {
+                        flush()
+                        fence = nil
+                        continue
+                    }
+                } else if length >= 3 {
+                    flush()
+                    let language = info.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).first?.lowercased()
+                    fence = (marker, length, language)
+                    quote = false
+                    continue
+                }
             }
             if fence != nil { lines.append(line); continue }
             if trimmed.isEmpty { flush(); quote = false; continue }

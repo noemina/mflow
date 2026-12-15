@@ -6,6 +6,26 @@ import XCTest
 
 @MainActor
 final class NativeMessageCellTests: XCTestCase {
+    func testCodeFencesKeepLanguageAndLiteralContent() {
+        let message = """
+        ```` JS title=example
+          const x = "<tag>";
+        ```
+        ````swift
+        ````
+        ~~~
+        plain
+        ~~~
+        ```unknown
+        unfinished
+        """
+        XCTAssertEqual(ChannelMarkdown.blocks(message), [
+            .code("  const x = \"<tag>\";\n```\n````swift", language: "js"),
+            .code("plain", language: nil),
+            .code("unfinished", language: "unknown"),
+        ])
+    }
+
     private func post(_ text: String, files: [[String: Any]] = []) throws -> MMPost {
         try PresentationFixture.decode(PresentationFixture.post("post", "alex", text, 1, files: files))
     }

@@ -1402,7 +1402,7 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertNotNil(query.dateLimit)
         XCTAssertTrue(JumpQuery("> files").commandsOnly)
         XCTAssertEqual(ChannelMarkdown.blocks("# Title\n> prior\n- test\n~~~swift\nprint(42)\n~~~"),
-                       [.heading(1, "Title"), .quote("prior"), .paragraph("•  test"), .code("print(42)")])
+                       [.heading(1, "Title"), .quote("prior"), .paragraph("•  test"), .code("print(42)", language: "swift")])
     }
 
     func testInlineComposerPreviewDisablesSendingAndRestoresSelection() async throws {

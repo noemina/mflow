@@ -2,6 +2,8 @@
 
 MFlow is a native macOS 26+ client for Mattermost. It connects directly to your server, keeps your session in the Mac login Keychain, and caches recent conversations in a SQLite database for each account. Attachment bytes stay in files on disk. The Inbox brings together direct messages, favorites, mentions and followed threads.
 
+**MFlow is an independent project. It is not a CERN product.** The project has no affiliation with Mattermost, Inc. or CERN. Neither organization sponsors, endorses, or supports MFlow.
+
 ## Build and install
 
 Development uses Xcode 27.2, XcodeGen, just and xcbeautify. From the project directory, run:
@@ -72,3 +74,9 @@ Run `just test` for the core API tests and the signed app-hosted tests. The suit
 **MattCha** is the closest existing match. It is a native Mac client that connects directly to Mattermost, supports channels and DMs, and lists GitLab SSO and OpenID Connect. It requires macOS 26 or later. [App Store listing and version history](https://apps.apple.com/au/app/mattcha-for-mattermost/id6782971560)
 
 The official **Mattermost Desktop** uses Electron and supports browser SSO. **Matterhorn** offers a terminal interface with documented session-token authentication for external identity providers. [Mattermost Desktop architecture](https://developers.mattermost.com/contribute/more-info/desktop/) · [Mattermost Desktop sign-in](https://docs.mattermost.com/install/desktop) · [Matterhorn authentication](https://github.com/matterhorn-chat/matterhorn/blob/master/docs/UserGuide.md#authentication)
+
+## License
+
+MFlow is distributed under the [MIT License](LICENSE). Copyright © 2026 Paul Gessinger.
+
+Third-party components retain their own licenses. See the [SwiftMath and HighlightSwift notices](Mac/ThirdPartyNotices.txt) and the [emoji data license](Mac/EmojiDataLicense.txt). The bundled math fonts and Highlight.js include their own license files.
