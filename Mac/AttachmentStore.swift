@@ -978,8 +978,7 @@ final class AttachmentStore {
         }
     }
 
-    @discardableResult func pasteFiles(for key: String) -> Bool {
-        let pasteboard = NSPasteboard.general
+    func pasteFiles(from pasteboard: NSPasteboard, for key: String) -> Bool {
         if let files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !files.isEmpty {
             stage(files, for: key); return true
         }

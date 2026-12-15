@@ -58,7 +58,7 @@ struct ChannelComposer: View {
                         if !isSending && !editing { editRequest = UUID() }
                     }, submit: {
                         if canSend { submit() }
-                    }, pasteFiles: { if !editing { store.attachments.pasteFiles(for: key) } })
+                    }, pasteFiles: { store.attachments.pasteFiles(from: $0, for: key) })
                     // Keep the native editor alive so preview preserves selection and undo history.
                     .frame(maxWidth: .infinity)
                     .frame(height: previewing ? 0 : nil)
@@ -282,7 +282,7 @@ private struct ComposerEditor: NSViewRepresentable {
     let cancelEdit: () -> Void
     let editLast: () -> Void
     let submit: () -> Void
-    let pasteFiles: () -> Void
+    let pasteFiles: (NSPasteboard) -> Bool
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerEditor
@@ -316,7 +316,7 @@ private struct ComposerEditor: NSViewRepresentable {
         }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); focusWhenAttached() }
         var submit: (() -> Void)?
-        var pasteFiles: (() -> Void)?
+        var pasteFiles: ((NSPasteboard) -> Bool)?
         override func handleEditingKey(_ event: NSEvent) {
             if event.keyCode == 53, !hasMarkedText(), let cancelEdit {
                 cancelEdit()
@@ -327,10 +327,19 @@ private struct ComposerEditor: NSViewRepresentable {
                 submit?()
             } else { super.handleEditingKey(event) }
         }
-        override func paste(_ sender: Any?) {
-            let board = NSPasteboard.general
-            if board.availableType(from: [.fileURL, .pdf, .png, .tiff]) != nil { pasteFiles?() }
-            else { pasteAsPlainText(sender) }
+        // AppKit checks readable types before enabling Paste for a plain-text view.
+        private static let attachmentTypes: [NSPasteboard.PasteboardType] = [.fileURL, .pdf, .png, .tiff]
+
+        override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+            guard pasteFiles != nil else { return super.readablePasteboardTypes }
+            return Self.attachmentTypes + super.readablePasteboardTypes
+        }
+
+        override func readSelection(from board: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+            if Self.attachmentTypes.contains(type) {
+                return isEditable && pasteFiles?(board) == true
+            }
+            return super.readSelection(from: board, type: type)
         }
     }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -383,7 +392,7 @@ private struct ComposerEditor: NSViewRepresentable {
         editor.editLast = editLast
         editor.cancelEdit = editingPostID == nil ? nil : cancelEdit
         editor.submit = submit
-        editor.pasteFiles = pasteFiles
+        editor.pasteFiles = editingPostID == nil ? pasteFiles : nil
         if !context.environment.isEnabled, let window = editor.window, window.firstResponder === editor {
             window.makeFirstResponder(nil)
         }

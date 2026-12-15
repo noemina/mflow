@@ -9,6 +9,50 @@ import XCTest
 
 final class AttachmentTests: XCTestCase {
     @MainActor
+    func testComposerPastesImageAsAttachment() async throws {
+        let dir = try tempDirectory()
+        let attachments = AttachmentStore(cacheRoot: dir.appending(path: "C"), supportRoot: dir.appending(path: "S"))
+        let disk = WorkspaceDisk(root: dir.appending(path: "workspaces"))
+        let store = ChatStore(disk: disk, attachments: attachments)
+        defer {
+            attachments.configure(client: nil, accountID: nil)
+            try? disk.remove("user1")
+        }
+        attachments.configure(client: nil, accountID: "user1")
+        let host = NSHostingView(rootView: ChannelComposer(store: store, key: "channel", channelID: "channel",
+            rootID: nil, placeholder: "Message", text: .constant("draft"), isSending: false, send: {}))
+        host.frame = NSRect(x: 0, y: 0, width: 500, height: 120)
+        host.layoutSubtreeIfNeeded()
+        func findEditor(_ view: NSView) -> NSTextView? {
+            if let editor = view as? CompletingTextView { return editor }
+            for child in view.subviews { if let editor = findEditor(child) { return editor } }
+            return nil
+        }
+        let editor = try XCTUnwrap(findEditor(host))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertTrue(board.setData(png, forType: .png))
+        guard editor.readSelection(from: board) else { return XCTFail("Composer rejected a PNG paste") }
+        for _ in 0..<100 where attachments.staged(for: "channel").isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let file = try XCTUnwrap(attachments.staged(for: "channel").first)
+        XCTAssertEqual(try Data(contentsOf: file.url), png)
+        XCTAssertEqual(editor.string, "draft")
+
+        board.clearContents()
+        XCTAssertTrue(board.setString("text", forType: .string))
+        editor.selectAll(nil)
+        XCTAssertTrue(editor.readSelection(from: board))
+        XCTAssertEqual(editor.string, "text")
+        XCTAssertEqual(attachments.staged(for: "channel").count, 1)
+    }
+
+    @MainActor
     func testExternalFilesReleaseOnReplacementTerminationAndReset() throws {
         let center = NotificationCenter()
         let files = ExternalAttachmentFiles(center: center)
