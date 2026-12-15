@@ -45,7 +45,7 @@ struct MFlowApp: App {
                     }.disabled(store.user == nil)
                 }
             }
-        Settings { InboxSettingsView(store: store.inbox) }
+        Settings { InboxSettingsView(workspace: store) }
     }
 
     private func go(_ destination: WorkspaceDestination) {

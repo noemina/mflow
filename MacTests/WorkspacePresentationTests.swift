@@ -441,7 +441,7 @@ final class WorkspacePresentationTests: XCTestCase {
         NotificationCenter.default.post(name: .mflowShowJumpPalette, object: nil)
         try await capture("jump", window: window)
 
-        window.contentViewController = NSHostingController(rootView: InboxSettingsView(store: store.inbox))
+        window.contentViewController = NSHostingController(rootView: InboxSettingsView(workspace: store))
         window.title = "Inbox Settings"
         window.setContentSize(NSSize(width: 620, height: 540))
         try await capture("inbox-settings", window: window)

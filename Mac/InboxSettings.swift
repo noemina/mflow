@@ -2,11 +2,27 @@ import MFlowCore
 import SwiftUI
 
 struct InboxSettingsView: View {
-    @Bindable var store: InboxStore
+    let workspace: ChatStore
+    @State private var signOut = SignOutPrompt()
     @State private var keywordDraft = ""
     @State private var isSaving = false
     var body: some View {
+        @Bindable var store = workspace.inbox
         Form {
+            if let user = workspace.user {
+                Section("Account") {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: user.displayName).fontWeight(.medium).lineLimit(1)
+                            if let host = workspace.client?.server.host {
+                                Text(verbatim: host).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Button("Sign Out…") { signOut.request(in: workspace) }
+                    }
+                }
+            }
             Section("Inbox") {
                 LabeledContent("Direct and group messages", value: "Always in Inbox")
                 Text("Automatic includes all messages from favorites, plus mentions and followed threads from other channels. Use the tray in a channel to change its Inbox setting on this Mac.")
@@ -36,14 +52,38 @@ struct InboxSettingsView: View {
                 Text("Choose an MFlow filter for each Focus in System Settings → Focus.").foregroundStyle(.secondary).font(.callout)
             }
         }.formStyle(.grouped)
-            .navigationTitle("Inbox settings")
-            .frame(minWidth: 450, minHeight: 430)
+            .navigationTitle("Settings")
+            .signOutConfirmation(store: workspace, prompt: $signOut)
+            .frame(minWidth: 450, minHeight: 520)
             .onChange(of: store.keywords, initial: true) { _, value in keywordDraft = value }
     }
     private func saveKeywords() {
         guard !isSaving else { return }
         isSaving = true
-        Task { await store.updateKeywords(keywordDraft); isSaving = false }
+        Task { await workspace.inbox.updateKeywords(keywordDraft); isSaving = false }
+    }
+}
+
+@MainActor
+struct SignOutPrompt {
+    var isPresented = false
+
+    mutating func request(in store: ChatStore) {
+        if store.unsentSummary != nil { isPresented = true }
+        else { Task { await store.signOut() } }
+    }
+}
+
+extension View {
+    func signOutConfirmation(store: ChatStore, prompt: Binding<SignOutPrompt>) -> some View {
+        self
+            .alert("Discard unsent work and sign out?", isPresented: prompt.isPresented) {
+                Button("Cancel", role: .cancel) {}
+                Button("Discard and Sign Out", role: .destructive) { Task { await store.signOut() } }
+            } message: {
+                Text("Signing out removes " + (store.unsentSummary ?? "your unsent work") + " from this Mac.")
+            }
+            .onChange(of: store.localAccount) { prompt.wrappedValue.isPresented = false }
     }
 }
 

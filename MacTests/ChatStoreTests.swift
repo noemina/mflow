@@ -571,6 +571,33 @@ final class ChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testSignOutPromptProtectsDraftsWithoutAWorkspaceWindow() async throws {
+        let store = ChatStore()
+        let connection = try client(steps: [
+            Step("GET", "users/me", ["id": "sam", "username": "sam"]),
+            Step("POST", "users/logout", [:])
+        ])
+        try await store.connect(connection)
+        var prompt = SignOutPrompt()
+        store.setDraftText("Unsent", in: "c1")
+        prompt.request(in: store)
+        XCTAssertTrue(prompt.isPresented)
+        XCTAssertEqual(store.draftText(in: "c1"), "Unsent")
+        XCTAssertNotNil(store.user)
+
+        prompt.isPresented = false
+        store.setDraftText("", in: "c1")
+        prompt.request(in: store)
+        XCTAssertFalse(prompt.isPresented)
+        let host = try XCTUnwrap(connection.server.host)
+        for _ in 0..<100 {
+            if ChatFixture.scenarios.withLock({ $0[host]?.isEmpty == true }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(store.user)
+    }
+
+    @MainActor
     func testSameUserOnDifferentServersHasSeparateDraftsAndTransferIdentity() async throws {
         let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

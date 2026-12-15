@@ -12,7 +12,7 @@ just release     # Build the signed Release app in DerivedData/Build/Products/Re
 just install     # Install the Release app in /Applications
 ```
 
-For a per-user installation, run `just install_dir="$HOME/Applications" install`. Installation quits the running app. The first launch of the SQLite version starts with an empty workspace and fetches data from Mattermost. Later launches restore that workspace. Enter your Mattermost hostname. MFlow finds the available single sign-on providers. Choose one if prompted, then sign in through your browser. **Sign out** removes the local session, messages and downloaded files and requests revocation on the server. It asks before discarding unsent work. If your session expires, signing back in with the same account restores your drafts and outbox.
+For a per-user installation, run `just install_dir="$HOME/Applications" install`. Installation quits the running app. The first launch of the SQLite version starts with an empty workspace and fetches data from Mattermost. Later launches restore that workspace. Enter your Mattermost hostname. MFlow finds the available single sign-on providers. Choose one if prompted, then sign in through your browser. **Settings → Account → Sign Out…** removes the local session, messages and downloaded files and requests revocation on the server. It asks before discarding unsent work. If your session expires, signing back in with the same account restores your drafts and outbox.
 
 ## Using MFlow
 

@@ -305,7 +305,7 @@ struct ConversationView: View {
     @State private var palette = false
     @State private var composing = false
     @State private var creatingChannel = false
-    @State private var confirmSignOut = false
+    @State private var signOut = SignOutPrompt()
     @State private var beside: JumpRoute?
     private let initialFileID: String?
     @State private var scopedFiles: String?
@@ -384,12 +384,7 @@ struct ConversationView: View {
                 JumpOverlay(store: store, close: { palette = false }, open: open)
             }
         }
-        .alert("Discard unsent work and sign out?", isPresented: $confirmSignOut) {
-            Button("Cancel", role: .cancel) {}
-            Button("Discard and Sign Out", role: .destructive) { Task { await store.signOut() } }
-        } message: {
-            Text("Signing out removes " + (store.unsentSummary ?? "your unsent work") + " from this Mac.")
-        }
+        .signOutConfirmation(store: store, prompt: $signOut)
         .sheet(isPresented: $creatingChannel) {
             NewChannel(store: store, currentTeam: teamID) { channel in
                 if !teamID.isEmpty { teamID = channel.teamID }
@@ -514,8 +509,7 @@ struct ConversationView: View {
     }
 
     private func requestSignOut() {
-        if store.unsentSummary != nil { confirmSignOut = true }
-        else { Task { await store.signOut() } }
+        signOut.request(in: store)
     }
 
     private func teamButton(_ current: WorkspaceTeam?) -> some View {
