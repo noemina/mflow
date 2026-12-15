@@ -737,10 +737,12 @@ final class WorkspacePresentationTests: XCTestCase {
         config.protocolClasses = [HeldTranscriptProtocol.self, PresentationProtocol.self]
         let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
         let store = ChatStore()
-        store.apply(try PresentationFixture.snapshot(), client: client)
+        store.apply(try PresentationFixture.snapshot(directName: "sam__lina"), client: client)
         HeldTranscriptProtocol.hold()
         let root = ConversationView(store: store)
         let window = NSWindow(contentViewController: NSHostingController(rootView: root))
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbarStyle = .unified
         window.isReleasedWhenClosed = false
         window.setContentSize(.init(width: 1320, height: 610))
         window.makeKeyAndOrderFront(nil)
@@ -770,6 +772,9 @@ final class WorkspacePresentationTests: XCTestCase {
                 let inboxView = try XCTUnwrap(window.toolbar?.items.first { $0.label == "Inbox" }?.view)
                 let surface = try XCTUnwrap(hoverSurface(in: inboxView))
                 XCTAssertEqual(surface.enabled, !channel.isDM, "Inbox rules should be editable only for channels")
+                let open = try XCTUnwrap(window.toolbar?.visibleItems?.first { $0.label == "Open in New Window" }?.view)
+                let trailingGap = window.frame.width - open.convert(open.bounds, to: nil).maxX
+                XCTAssertLessThan(trailingGap, 40, "Actions should stay at the trailing edge on \(route)")
             }
             for action in chatActions {
                 XCTAssertEqual(labels.filter { $0 == action }.count, inbox ? 0 : 1, "Unexpected toolbar on \(route): \(labels)")
@@ -1838,11 +1843,13 @@ enum PresentationFixture {
     static func page(_ array: [[String: Any]]) -> [String: Any] {
         ["order": array.compactMap { $0["id"] }, "posts": Dictionary(uniqueKeysWithValues: array.map { ($0["id"] as! String, $0) })]
     }
-    static func snapshot() throws -> WorkspaceSnapshot {
+    static func snapshot(directName: String = "direct") throws -> WorkspaceSnapshot {
         let people: [MMUser] = try decode([person("sam", "Sam Martin"), person("lina", "Lina Rossi"), person("alex", "Alex Chen")])
         let users = Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0) })
+        var directChannel = channel("direct", "Lina Rossi", type: "D")
+        directChannel["name"] = directName
         let channels: [MMChannel] = try decode([channel("tracking", "tracking-performance"), channel("alignment", "alignment"),
-                                                channel("direct", "Lina Rossi", type: "D"), channel("dm", "Alex Chen", type: "D"),
+                                                directChannel, channel("dm", "Alex Chen", type: "D"),
                                                 channel("software", "software-support"), channel("general", "general")])
         let thread: [MMPost] = try decode(replies)
         let history: [MMPost] = try decode(Self.history)
@@ -1937,6 +1944,8 @@ final class PresentationProtocol: URLProtocol {
             client?.urlProtocol(self, didLoad: gif)
             client?.urlProtocolDidFinishLoading(self)
             return
+        case "/api/v4/users/status/ids":
+            payload = [["user_id": "lina", "status": "online"]]
         case "/api/v4/emoji/custom/image":
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "image/*")

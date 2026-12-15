@@ -100,8 +100,9 @@ struct ConversationToolbar: ViewModifier {
             } else {
                 body.toolbar {
                     if let channel {
-                        // The custom DM heading replaces the native title and its flexible space.
-                        ToolbarSpacer(.flexible)
+                        // A SwiftUI Window moves ToolbarSpacer ahead of the sidebar when the DM
+                        // heading replaces the title. Keep the space with the conversation actions.
+                        ToolbarItem { Spacer() }
                         ToolbarItem(id: "conversation.favorite") { favorite(channel) }
                         // Adding or removing an item makes AppKit lay out the entire toolbar.
                         // DMs are always included, so show their fixed setting in the same slot.
