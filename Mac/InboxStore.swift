@@ -193,11 +193,13 @@ final class InboxStore {
         let member: MMMembership?
         let thread: MMFollowedThread?
         let wasKeptUnread: Bool
+        var showsBanner = true
     }
     private var lastRead: ReadUndo?
     @ObservationIgnored private var nextReadOrder = 0
     @ObservationIgnored private var lastRecordedOrder = 0
     var lastReadItem: InboxItem? { lastRead?.item }
+    var readBannerItem: InboxItem? { lastRead?.showsBanner == true ? lastRead?.item : nil }
 
     func didMarkRead(in scope: WorkspaceReadScope, started: ContinuousClock.Instant) {
         func includes(_ channel: MMChannel) -> Bool {
@@ -1110,6 +1112,11 @@ final class InboxStore {
             if let undo, undo.order > lastRecordedOrder {
                 lastRecordedOrder = undo.order
                 lastRead = undo
+                Task { [weak self, order = undo.order] in
+                    try await Task.sleep(for: .seconds(5))
+                    guard self?.lastRead?.order == order else { return }
+                    self?.lastRead?.showsBanner = false
+                }
             } else if !recordUndo, lastRead?.item.id == key {
                 lastRead = nil
             }

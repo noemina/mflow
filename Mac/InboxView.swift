@@ -104,7 +104,7 @@ struct InboxView: View {
     private var layout: some View {
             VStack(spacing: 0) {
                 if let error = inbox.errorMessage { errorBanner(error) }
-                if let item = inbox.lastReadItem {
+                if let item = inbox.readBannerItem {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
                             .accessibilityHidden(true)
@@ -131,7 +131,7 @@ struct InboxView: View {
                 case .feed: feed.transition(.opacity)
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: inbox.lastReadItem?.id)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: inbox.readBannerItem?.id)
     }
 
     var body: some View {
