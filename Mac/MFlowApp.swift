@@ -5,6 +5,31 @@ import SwiftUI
 
 @main
 @MainActor
+enum MFlowLaunch {
+    static func main() {
+        guard isTranslocated(Bundle.main.bundleURL) else {
+            MFlowApp.main()
+            return
+        }
+
+        NSApplication.shared.activate()
+        let alert = NSAlert()
+        alert.messageText = "Move MFlow to Applications"
+        alert.informativeText = "macOS is running MFlow from a temporary location that can disappear while the app is open. Quit MFlow, drag it to Applications in Finder, then open it from there."
+        alert.addButton(withTitle: "Quit")
+        alert.runModal()
+    }
+
+    // Match the system mount layout, so ordinary builds can run from any directory.
+    nonisolated static func isTranslocated(_ bundle: URL) -> Bool {
+        let mount = bundle.deletingLastPathComponent().deletingLastPathComponent()
+        return mount.deletingLastPathComponent().lastPathComponent == "AppTranslocation"
+            && UUID(uuidString: mount.lastPathComponent) != nil
+            && bundle.deletingLastPathComponent().lastPathComponent == "d"
+    }
+}
+
+@MainActor
 struct MFlowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = ChatStore(disk: WorkspaceDisk())
