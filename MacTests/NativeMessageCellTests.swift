@@ -179,6 +179,29 @@ final class NativeMessageCellTests: XCTestCase {
         XCTAssertEqual(NativeMessageCell.height(post: imagePost, grouped: true, store: store, width: 475), 204)
     }
 
+    func testStatusTooltipIsSeparateFromAuthorHover() throws {
+        let store = ChatStore()
+        let user: MMUser = try PresentationFixture.decode([
+            "id": "alex", "username": "alex", "props": ["customStatus": #"{"emoji":"coffee","text":"On break"}"#]
+        ] as [String: Any])
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture")
+        store.apply(WorkspaceSnapshot(user: user), client: client)
+        let cell = NativeMessageCell(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+        let message = try post("Hello")
+        cell.bind(post: message, grouped: false, store: store, environment: EnvironmentValues(), files: { [] }, sizeChanged: {})
+        cell.updateVisibility(active: true)
+        cell.layoutSubtreeIfNeeded()
+        let author = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first)
+        let badge = try XCTUnwrap(cell.subviews.first { $0.toolTip == "☕ On break" })
+        XCTAssertNil(author.toolTip)
+        XCTAssertFalse(badge.isHidden)
+        XCTAssertGreaterThan(badge.frame.width, 0)
+        XCTAssertFalse(cell.subviews.compactMap { $0 as? MessageLinkTrackingView }.contains { $0.frame.intersects(badge.frame) })
+        cell.bind(post: message, grouped: true, store: store, environment: EnvironmentValues(), files: { [] }, sizeChanged: {})
+        XCTAssertNil(badge.superview)
+        cell.reset()
+    }
+
     func testRecyclingDropsLinksAndPreviewAndKeepsTextSelectable() throws {
         let store = ChatStore()
         let cell = NativeMessageCell(frame: NSRect(x: 0, y: 0, width: 600, height: 440))

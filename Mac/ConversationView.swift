@@ -634,17 +634,17 @@ struct ConversationView: View {
         let muted = !channel.isDM && store.inbox.sidebarLevel(for: channel) == .muted
         let activity = SidebarChannelActivity(channel: channel, inbox: store.inbox)
         let reason = activity.description
+        let partner = store.user.flatMap { channel.directPartnerID(for: $0.id) }
         return HStack(spacing: 7) {
             if channel.isDM {
-                let partner = store.user.flatMap { channel.directPartnerID(for: $0.id) }
                 WorkspaceAvatar(name: channel.workspaceTitle, id: channel.id, size: 17, user: partner)
                     .overlay(alignment: .bottomTrailing) {
                         if let partner { PresenceDot(store: store, userID: partner).offset(x: 1, y: 1) }
                     }
             }
             else { Image(systemName: channel.type == "P" ? "lock" : "number").foregroundStyle(.secondary).frame(width: 17) }
-            Text(verbatim: channel.workspaceTitle).lineLimit(1).authorHover(store.user.flatMap { channel.directPartnerID(for: $0.id) }).fontWeight(activity.emphasized ? .semibold : .regular)
-            if let partner = store.user.flatMap({ channel.directPartnerID(for: $0.id) }) {
+            Text(verbatim: channel.workspaceTitle).lineLimit(1).authorHover(partner).fontWeight(activity.emphasized ? .semibold : .regular)
+            if let partner {
                 CustomStatusBadge(person: store.users[partner] ?? store.inbox.authors[partner])
             }
             Spacer(minLength: 0)
@@ -669,7 +669,7 @@ struct ConversationView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(Text(verbatim: channel.workspaceTitle))
             .accessibilityValue(reason ?? Text(verbatim: ""))
-            .help(reason ?? Text(verbatim: channel.workspaceTitle))
+            .conversationHelp(reason ?? Text(verbatim: channel.workspaceTitle), partner: partner)
             .sidebarRoute(.channel(channel.id), current: store.navigation)
             .accessibilityHint(Text(verbatim: teamBadge?.name ?? ""))
             .contextMenu {

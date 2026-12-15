@@ -344,7 +344,7 @@ struct InboxView: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(hoveredTitle == item.id ? Color.accentColor : .primary)
                     .onHover { hoveredTitle = $0 ? item.id : hoveredTitle == item.id ? nil : hoveredTitle }.pointerStyle(.link)
-                    .help(item.root == nil ? "Open conversation" : "Open thread")
+                    .conversationHelp(item.root == nil ? Text("Open conversation") : Text("Open thread"), partner: partner)
                     .accessibilityHint(item.root == nil ? "Opens this conversation" : "Opens this thread")
                     if focused, conversation.relatedThread != nil {
                         ChannelTeamTag(store: store, channel: item.channel)

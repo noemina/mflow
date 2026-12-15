@@ -58,6 +58,7 @@ final class NativeMessageCell: NSTableCellView {
 
     private let author = NSButton(title: "", target: nil, action: nil)
     private var authorLabel = NSAttributedString(string: "")
+    private var statusBadge: NSTextField?
     private let timestamp = NSTextField(labelWithString: "")
     private let authorHover = MessageLinkTrackingView()
     private let avatarHover = MessageLinkTrackingView()
@@ -109,6 +110,7 @@ final class NativeMessageCell: NSTableCellView {
         guard !controlsDeferred else { return }
         if hovered { setHovered(false) }
         author.removeFromSuperview()
+        statusBadge?.removeFromSuperview()
         timestamp.removeFromSuperview()
         authorHover.removeFromSuperview()
         avatarHover.removeFromSuperview()
@@ -118,6 +120,7 @@ final class NativeMessageCell: NSTableCellView {
     func installControls() {
         guard controlsDeferred else { return }
         addSubview(author)
+        if let statusBadge { addSubview(statusBadge) }
         addSubview(timestamp)
         addSubview(authorHover)
         addSubview(avatarHover)
@@ -315,9 +318,24 @@ final class NativeMessageCell: NSTableCellView {
     }
 
     private func updateHeader(name: String, image: CGImage?, status: MMCustomStatus?) {
-        let plainName = name
-        let name = name + (status.map { " " + $0.symbol } ?? "")
-        author.toolTip = status?.summary
+        if let status {
+            let badge = statusBadge ?? NSTextField(labelWithString: "")
+            if statusBadge == nil {
+                badge.font = Self.font
+                statusBadge = badge
+                if !controlsDeferred { addSubview(badge) }
+            }
+            if badge.stringValue != status.symbol {
+                badge.stringValue = status.symbol
+                needsLayout = true
+            }
+            badge.toolTip = status.summary
+            badge.setAccessibilityLabel(status.summary)
+        } else if statusBadge != nil {
+            statusBadge?.removeFromSuperview()
+            statusBadge = nil
+            needsLayout = true
+        }
         guard author.title != name || avatar !== image else { return }
         if author.title != name {
             author.title = name
@@ -325,7 +343,7 @@ final class NativeMessageCell: NSTableCellView {
             style.lineBreakMode = .byTruncatingTail
             authorLabel = NSAttributedString(string: name, attributes: [
                 .font: author.font ?? Self.font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
-            let words = plainName.split(whereSeparator: { $0.isWhitespace || $0 == "," })
+            let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "," })
             let letters = words.prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
             initials = NSAttributedString(string: letters.isEmpty ? "?" : letters, attributes: [
                 .font: NSFont.systemFont(ofSize: 30 * 0.37, weight: .semibold), .foregroundColor: NSColor.white])
@@ -342,6 +360,8 @@ final class NativeMessageCell: NSTableCellView {
     private func clearHeader() {
         profileTask?.cancel()
         profileTask = nil
+        statusBadge?.removeFromSuperview()
+        statusBadge = nil
         authorURL = nil
         avatar = nil
         authorHover.activate = nil
@@ -361,6 +381,9 @@ final class NativeMessageCell: NSTableCellView {
         }
         #endif
         if controlsDeferred {
+            if let statusBadge, !statusBadge.isHidden, dirtyRect.intersects(statusBadge.frame) {
+                statusBadge.cell?.draw(withFrame: statusBadge.frame, in: self)
+            }
             if !grouped, dirtyRect.intersects(timestamp.frame) {
                 timestamp.cell?.draw(withFrame: timestamp.frame, in: self)
             }
@@ -400,8 +423,17 @@ final class NativeMessageCell: NSTableCellView {
             author.frame = NSRect(x: Self.leading, y: 7, width: authorWidth, height: Self.headerHeight)
             authorHover.frame = author.frame
             avatarHover.frame = NSRect(x: Self.inset, y: 7, width: 30, height: 30)
-            timestamp.frame = NSRect(x: author.frame.maxX + 4, y: 7 + Self.headerHeight - timestamp.intrinsicContentSize.height,
-                                     width: max(0, width - authorWidth - 2), height: timestamp.intrinsicContentSize.height)
+            var headerEnd = author.frame.maxX
+            if let statusBadge {
+                let badgeWidth = ceil(statusBadge.intrinsicContentSize.width)
+                statusBadge.isHidden = authorWidth + badgeWidth > width
+                if !statusBadge.isHidden {
+                    statusBadge.frame = NSRect(x: headerEnd, y: 7, width: badgeWidth, height: Self.headerHeight)
+                    headerEnd = statusBadge.frame.maxX
+                }
+            }
+            timestamp.frame = NSRect(x: headerEnd + 4, y: 7 + Self.headerHeight - timestamp.intrinsicContentSize.height,
+                                     width: max(0, width - (headerEnd - Self.leading) - 2), height: timestamp.intrinsicContentSize.height)
             updateLinks()
         }
         let top = Self.bodyTop(grouped: grouped)

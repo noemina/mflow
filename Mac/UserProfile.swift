@@ -26,6 +26,13 @@ extension MMCustomStatus {
     var summary: String { text.isEmpty ? symbol : symbol + " " + text }
 }
 
+extension View {
+    // Direct messages have separate hover targets for the profile and status.
+    @ViewBuilder func conversationHelp(_ text: Text, partner: String?) -> some View {
+        if partner == nil { self.help(text) } else { self }
+    }
+}
+
 struct CustomStatusBadge: View {
     let person: MMUser?
     @Environment(EmojiStore.self) private var emoji: EmojiStore?

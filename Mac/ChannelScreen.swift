@@ -1079,28 +1079,32 @@ private struct ConversationHeading: View {
 
     var body: some View {
         let partner = store.user.flatMap { channel.directPartnerID(for: $0.id) }
-        let custom = partner.flatMap { (store.users[$0] ?? store.inbox.authors[$0])?.customStatus }
-        let heading = title + (custom.map { " " + $0.symbol } ?? "")
+        let person = partner.flatMap { store.users[$0] ?? store.inbox.authors[$0] }
+        let heading = title + (person?.customStatus.map { " " + $0.symbol } ?? "")
         if !embedded {
             let status = presence
             Color.clear.navigationTitle(heading)
-                .navigationSubtitle(status == nil ? subtitle : "")
+                .navigationSubtitle(partner == nil ? subtitle : "")
                 // The native window subtitle discards foreground styles.
-                .toolbar(removing: status == nil ? nil : .title)
+                .toolbar(removing: partner == nil ? nil : .title)
                 .toolbar {
-                    if let status {
+                    if let partner {
                         ToolbarItem(placement: .navigation) {
                             VStack(alignment: .leading, spacing: 0) {
-                                Text(verbatim: heading).font(.headline)
+                                HStack(spacing: 5) {
+                                    Text(verbatim: title).font(.headline).authorHover(partner)
+                                    CustomStatusBadge(person: person)
+                                }
                                 HStack(spacing: 4) {
-                                    Circle().fill(status.color).frame(width: 9, height: 9)
-                                        .accessibilityHidden(true)
-                                    Text(verbatim: "\(status.label) · \(subtitle)")
+                                    if let status {
+                                        Circle().fill(status.color).frame(width: 9, height: 9)
+                                            .accessibilityHidden(true)
+                                    }
+                                    Text(verbatim: (status.map { $0.label + " · " } ?? "") + subtitle)
                                         .font(.subheadline).foregroundStyle(.secondary)
                                 }
                             }
                             .lineLimit(1)
-                            .help(custom?.summary ?? title)
                         }
                         .sharedBackgroundVisibility(.hidden)
                     }
