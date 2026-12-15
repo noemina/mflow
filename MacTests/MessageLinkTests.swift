@@ -55,15 +55,16 @@ final class MessageLinkTests: XCTestCase {
               ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(15)) }
         let scroll = try XCTUnwrap(descendants(in: controller.view).compactMap { $0 as? NSScrollView }.first)
         let region = try XCTUnwrap(viewport)
+        window.layoutIfNeeded()
         let windowBounds = controller.view.convert(controller.view.bounds, to: nil)
-        func move(to y: CGFloat) async throws {
+        func move(to y: CGFloat) throws {
             let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: windowBounds.midX, y: y),
                 modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
-            NSApp.postEvent(event, atStart: false)
-            try await Task.sleep(for: .milliseconds(30))
+            // Check each boundary crossing before unrelated pointer events can change the hover state.
+            NSApp.sendEvent(event)
         }
-        try await move(to: window.contentLayoutRect.midY)
+        try move(to: window.contentLayoutRect.midY)
         scroll.contentView.scroll(to: .init(x: 0, y: 300))
         scroll.reflectScrolledClipView(scroll.contentView)
         let scrollingDeadline = ContinuousClock.now + .seconds(1)
@@ -94,11 +95,11 @@ final class MessageLinkTests: XCTestCase {
             XCTAssertEqual(hit === link, exposed, "Click at \(point)")
         }
         let barFrame = bar.convert(bar.bounds, to: nil)
-        try await move(to: bounds.maxY - 20)
+        try move(to: bounds.maxY - 20)
         XCTAssertTrue(region.containsPointer, "The partially covered row receives hover below the titlebar")
-        try await move(to: (bounds.maxY + windowBounds.maxY) / 2)
+        try move(to: (bounds.maxY + windowBounds.maxY) / 2)
         XCTAssertFalse(region.containsPointer, "Crossing the titlebar boundary must hide actions on the same row")
-        try await move(to: bounds.maxY - 20)
+        try move(to: bounds.maxY - 20)
         XCTAssertTrue(region.containsPointer, "Returning to the exposed portion of the row restores actions")
         try check(y: barFrame.maxY..<(barFrame.maxY + barHeight), exposed: true)
         try check(y: bounds.maxY..<windowBounds.maxY, exposed: false)
