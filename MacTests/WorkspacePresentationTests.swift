@@ -803,6 +803,7 @@ final class WorkspacePresentationTests: XCTestCase {
             let view = try XCTUnwrap(item.view)
             return try XCTUnwrap(surfaces(in: view).first, "Missing hover surface on \(label) (\(item.itemIdentifier.rawValue))")
         }
+        window.layoutIfNeeded()
         let search = try surface(for: "Search"), pins = try surface(for: "Pinned Messages"), menu = try surface(for: "Read Status")
         func drawnAlpha(_ surface: ConversationHoverSurface, at point: CGPoint) throws -> CGFloat {
             let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(surface.bounds.width)),
@@ -819,19 +820,19 @@ final class WorkspacePresentationTests: XCTestCase {
         let searchPoint = CGPoint(x: search.bounds.midX, y: search.bounds.midY)
         let menuItem = try XCTUnwrap(window.toolbar?.items.first { $0.label == "Read Status" }?.view)
         let menuPoint = menu.convert(CGPoint(x: menuItem.bounds.maxX - 9, y: menuItem.bounds.midY), from: menuItem)
-        func move(to point: CGPoint) async throws {
+        func move(to point: CGPoint) throws {
             let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
-            NSApp.postEvent(event, atStart: false)
-            try await Task.sleep(for: .milliseconds(40))
+            // Exercise the app's local monitor without yielding to unrelated pointer events.
+            NSApp.sendEvent(event)
         }
-        try await move(to: search.convert(searchPoint, to: nil))
+        try move(to: search.convert(searchPoint, to: nil))
         XCTAssertTrue(search.hovered, "Movement should reach the Search control inside the window toolbar")
         XCTAssertFalse(pins.hovered)
         XCTAssertGreaterThan(try drawnAlpha(search, at: searchPoint), 0.05)
         XCTAssertEqual(try drawnAlpha(search, at: .zero), 0)
         XCTAssertNil(search.hitTest(try XCTUnwrap(search.superview).convert(searchPoint, from: search)))
-        try await move(to: menu.convert(menuPoint, to: nil))
+        try move(to: menu.convert(menuPoint, to: nil))
         XCTAssertTrue(menu.hovered, "Moving onto the menu disclosure arrow should highlight it")
         XCTAssertFalse(search.hovered)
         XCTAssertGreaterThan(try drawnAlpha(menu, at: menuPoint), 0.05)

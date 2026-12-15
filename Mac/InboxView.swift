@@ -207,10 +207,10 @@ struct InboxView: View {
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selectedConversation?.id)
                     .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 14)
                 }
+                .transcriptHoverViewport()
                 .safeAreaBar(edge: .top, spacing: 0) {
                     if selection.filter != nil || Set(inbox.items.map(\.kind)).count > 1 { filters }
                 }
-                .transcriptHoverViewport()
                 .onChange(of: selectedConversation?.id) { _, id in
                     if let id { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { reader.scrollTo(id) } }
                 }

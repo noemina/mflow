@@ -331,8 +331,8 @@ struct SavedShelf: View {
                 ContentUnavailableView("No matching messages", systemImage: "line.3.horizontal.decrease")
             }
         }
-        .safeAreaBar(edge: .top, spacing: 0) { filters }
         .transcriptHoverViewport()
+        .safeAreaBar(edge: .top, spacing: 0) { filters }
     }
 
     private func load() async {
