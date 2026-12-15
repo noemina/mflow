@@ -421,7 +421,7 @@ private struct MessageActionBar: View {
         let post = controls.post
         let saved = actions?.savedIDs.contains(post.id) == true
         HStack(spacing: 1) {
-            ForEach(controls.store.reactions.quick, id: \.self) { name in
+            ForEach(controls.store.reactions.quick(in: post.channelID), id: \.self) { name in
                 quickReaction(name)
             }
             Button("React", systemImage: "face.smiling") { emojiPicker = true }.help("React")

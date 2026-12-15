@@ -12,15 +12,40 @@ final class ChatStoreTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let state = ReactionState(userID: "me", defaults: defaults)
-        XCTAssertEqual(state.quick, ["thumbsup", "heart", "eyes"])
+        XCTAssertEqual(state.quick(in: "new"), ["thumbsup", "heart", "eyes"])
         let now = Date.now
-        for _ in 0..<3 { state.record("heart", at: now.addingTimeInterval(-28 * 86400)) }
-        state.record("party-parrot", at: now.addingTimeInterval(-60))
-        state.record("+1", at: now)
-        state.record("thumbsup", at: now)
-        XCTAssertEqual(state.quick, ["thumbsup", "party-parrot", "heart"])
-        XCTAssertEqual(ReactionState(userID: "me", defaults: defaults).quick, state.quick)
-        XCTAssertEqual(ReactionState(userID: "other", defaults: defaults).quick, ["thumbsup", "heart", "eyes"])
+        for _ in 0..<3 { state.record("heart", in: "a", at: now.addingTimeInterval(-28 * 86400)) }
+        state.record("party-parrot", in: "a", at: now.addingTimeInterval(-60))
+        state.record("+1", in: "a", at: now)
+        state.record("thumbsup", in: "a", at: now)
+        XCTAssertEqual(state.quick(in: "new"), ["thumbsup", "party-parrot", "heart"])
+        XCTAssertEqual(ReactionState(userID: "me", defaults: defaults).quick(in: "new"), state.quick(in: "new"))
+        XCTAssertEqual(ReactionState(userID: "other", defaults: defaults).quick(in: "new"), ["thumbsup", "heart", "eyes"])
+    }
+
+    @MainActor
+    func testChannelQuickReactions() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = ReactionState(userID: "me", defaults: defaults)
+        for _ in 0..<4 { state.record("heart", in: "a") }
+        state.record("thumbsup", in: "a")
+        state.record("+1", in: "b")
+        state.record("party-parrot", in: "b")
+        state.record("party-parrot", in: "b")
+        XCTAssertEqual(state.quick(in: "a"), ["heart", "thumbsup", "party-parrot"])
+        XCTAssertEqual(state.quick(in: "b"), ["party-parrot", "+1", "heart"])
+        XCTAssertEqual(state.quick(in: "new").first, "heart")
+
+        let restored = ReactionState(userID: "me", defaults: defaults)
+        XCTAssertEqual(restored.quick(in: "b"), state.quick(in: "b"))
+        XCTAssertEqual(ReactionState(userID: "other", defaults: defaults).quick(in: "b"), ["thumbsup", "heart", "eyes"])
+        let post: MMPost = try PresentationFixture.decode(PresentationFixture.post("p", "sam", "Hi", 0, in: "c"))
+        let reacted = post.settingReaction("rocket", userID: "me", added: true)
+        restored.seed(from: ["c": [reacted], "b": [reacted]])
+        XCTAssertEqual(restored.quick(in: "c").first, "rocket")
+        XCTAssertEqual(restored.quick(in: "b"), state.quick(in: "b"))
     }
 
     @MainActor
@@ -33,7 +58,7 @@ final class ChatStoreTests: XCTestCase {
         var rows = [post]
         let concurrent = post.settingReaction("heart", userID: "other", added: true)
         do {
-            try await state.set("+1", on: post.id, added: true) { _ in
+            try await state.set("+1", on: post, added: true) { _ in
                 XCTAssertEqual(state.overlay.displaying(post).reactions.count, 2)
                 XCTAssertEqual(state.overlay.displaying(concurrent).reactions.count, 3)
                 throw URLError(.notConnectedToInternet)
@@ -44,11 +69,11 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: "quickReactions.me"))
 
         var writes: [Bool] = []
-        try await state.set("eyes", on: post.id, added: true) { added in
+        try await state.set("eyes", on: post, added: true) { added in
             writes.append(added)
             if added {
                 XCTAssertEqual(state.overlay.displaying(post).reactions.count, 2)
-                try await state.set("eyes", on: post.id, added: false) { _ in XCTFail("Writes must serialize") }
+                try await state.set("eyes", on: post, added: false) { _ in XCTFail("Writes must serialize") }
                     commit: { _ in XCTFail("Only the original writer commits") }
                 XCTAssertEqual(state.overlay.displaying(post), post)
             } else {
@@ -57,8 +82,8 @@ final class ChatStoreTests: XCTestCase {
         } commit: { $0.apply(to: &rows) }
         XCTAssertEqual(writes, [true, false])
         XCTAssertEqual(rows, [post])
-        try await state.set("rocket", on: post.id, added: true) { _ in } commit: { $0.apply(to: &rows) }
-        XCTAssertEqual(state.quick.first, "rocket")
+        try await state.set("rocket", on: post, added: true) { _ in } commit: { $0.apply(to: &rows) }
+        XCTAssertEqual(state.quick(in: post.channelID).first, "rocket")
         XCTAssertEqual(rows[0].reactions.count, 2)
     }
 

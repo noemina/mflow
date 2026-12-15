@@ -100,7 +100,8 @@ final class ReactionState {
     let confirmed = PassthroughSubject<ReactionChange, Never>()
     let userID: String
     private static let fallback = ["thumbsup", "heart", "eyes"]
-    private(set) var quick = ReactionState.fallback
+    private var quick = ReactionState.fallback
+    private var channelQuick: [String: [String]] = [:]
     private struct Use: Codable {
         let name: String
         let date: Date
@@ -108,39 +109,74 @@ final class ReactionState {
     private let defaults: UserDefaults
     private var key: String { "quickReactions." + userID }
     @ObservationIgnored private var uses: [Use] = []
+    @ObservationIgnored private var channelUses: [String: [Use]] = [:]
+    private var channelKey: String { "channelQuickReactions." + userID }
+    private static let channelLimit = 50
 
     init(userID: String, defaults: UserDefaults = .standard) {
         self.userID = userID
         self.defaults = defaults
         if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode([Use].self, from: data) {
             uses = saved
-            rank()
+            quick = Self.rank(saved, fillingWith: Self.fallback)
         }
+        if let data = defaults.data(forKey: channelKey),
+           let saved = try? JSONDecoder().decode([String: [Use]].self, from: data) {
+            channelUses = saved
+        }
+        refreshChannels()
+    }
+
+    func quick(in channelID: String) -> [String] {
+        channelQuick[channelID] ?? quick
     }
 
     func seed(from history: [String: [MMPost]]) {
-        guard uses.isEmpty else { return }
+        let seedGlobal = uses.isEmpty
         // Cached reactions have no timestamp. Use their post dates only for the initial estimate.
-        for page in history.values {
+        for (channelID, page) in history where seedGlobal || channelUses[channelID] == nil {
+            var cached: [Use] = []
             for post in page where !post.isDeleted {
                 for reaction in post.reactions where reaction.userID == userID {
-                    uses.append(Use(name: reaction.emojiName, date: post.createdAt))
+                    cached.append(Use(name: reaction.emojiName, date: post.createdAt))
                 }
             }
+            guard !cached.isEmpty else { continue }
+            if seedGlobal { uses.append(contentsOf: cached) }
+            if channelUses[channelID] == nil {
+                channelUses[channelID] = Array(cached.sorted { $0.date > $1.date }.prefix(Self.channelLimit))
+            }
         }
-        uses = Array(uses.sorted { $0.date > $1.date }.prefix(150))
-        rank()
+        if seedGlobal {
+            uses = Array(uses.sorted { $0.date > $1.date }.prefix(150))
+            quick = Self.rank(uses, fillingWith: Self.fallback)
+        }
+        refreshChannels()
     }
 
-    func record(_ name: String, at date: Date = .now) {
-        uses.insert(Use(name: name, date: date), at: 0)
+    func record(_ name: String, in channelID: String, at date: Date = .now) {
+        let use = Use(name: name, date: date)
+        uses.insert(use, at: 0)
         if uses.count > 150 { uses.removeLast() }
+        let recent: [Use] = [use] + channelUses[channelID, default: []].prefix(Self.channelLimit - 1)
+        channelUses[channelID] = recent
         defaults.set(try? JSONEncoder().encode(uses), forKey: key)
-        rank()
+        defaults.set(try? JSONEncoder().encode(channelUses), forKey: channelKey)
+        let updated = Self.rank(uses, fillingWith: Self.fallback)
+        if updated == quick {
+            channelQuick[channelID] = Self.rank(recent, fillingWith: quick)
+        } else {
+            quick = updated
+            refreshChannels()
+        }
     }
 
-    private func rank() {
-        guard let latest = uses.first else { return }
+    private func refreshChannels() {
+        channelQuick = channelUses.mapValues { Self.rank($0, fillingWith: quick) }
+    }
+
+    private static func rank(_ uses: [Use], fillingWith fallback: [String]) -> [String] {
+        guard let latest = uses.first else { return fallback }
         var scores: [String: Double] = [:]
         var names: [String: String] = [:]
         for use in uses {
@@ -153,10 +189,10 @@ final class ReactionState {
             if $0.value != $1.value { return $0.value > $1.value }
             return $0.key < $1.key
         }.compactMap { names[$0.key] }
-        for name in Self.fallback where scores[EmojiSearch.unicode(for: name) ?? name] == nil {
+        for name in fallback where scores[EmojiSearch.unicode(for: name) ?? name] == nil {
             ranked.append(name)
         }
-        quick = Array(ranked.prefix(3))
+        return Array(ranked.prefix(3))
     }
 
     // Read observable state once per transcript, outside the row loop.
@@ -173,8 +209,9 @@ final class ReactionState {
     }
 
     // One writer per post and emoji. A second click changes the desired result immediately.
-    func set(_ name: String, on postID: String, added: Bool,
+    func set(_ name: String, on post: MMPost, added: Bool,
              write: (Bool) async throws -> Void, commit: (ReactionChange) -> Void) async throws {
+        let postID = post.id
         let writing = pending[postID]?[name] != nil
         pending[postID, default: [:]][name] = added
         guard !writing else { return }
@@ -193,7 +230,7 @@ final class ReactionState {
             commit(change)
             confirmed.send(change)
             guard let desired = pending[postID]?[name], desired != target else {
-                if target { record(name) }
+                if target { record(name, in: post.channelID) }
                 return
             }
             target = desired
@@ -217,7 +254,7 @@ final class ChatStore {
     func react(_ name: String, on post: MMPost, added: Bool) async throws {
         guard let client else { return }
         let state = reactions
-        try await state.set(name, on: post.id, added: added) { target in
+        try await state.set(name, on: post, added: added) { target in
             try await client.react(name, add: target, postID: post.id, userID: state.userID)
             guard self.client === client, self.reactions === state else { throw CancellationError() }
         } commit: { change in
