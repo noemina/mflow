@@ -509,9 +509,10 @@ struct InboxView: View {
                 }
                 if !post.message.isEmpty {
                     ChannelMarkdown(text: post.message)
-                        .background {
+                        .overlay(alignment: .leading) {
                             if item.kind == .mentions, post.userID != store.user?.id {
-                                RoundedRectangle(cornerRadius: 4).fill(.orange.opacity(0.10)).padding(-2)
+                                Capsule().fill(.orange.opacity(0.65)).frame(width: 2)
+                                    .offset(x: -6).allowsHitTesting(false)
                             }
                         }
                 }
