@@ -13,7 +13,7 @@ Use a temporary keychain for the macOS job’s Developer ID certificate and priv
 
 ## Local release
 
-Run `just publish-release` from a clean checkout on a Mac. Change `MARKETING_VERSION` in `Config/Version.xcconfig` manually and commit it when you want a new version. The recipe picks one more than the highest build in local and origin tags of the form `v0.1.0+4`, using the configured local build number as a floor. The sequence continues across marketing versions. Run one publisher at a time.
+Run `just publish-release` from a clean checkout on a Mac. To change the marketing version, run `just set-version 0.2.0` with your chosen version and commit `Config/Version.xcconfig`. The recipe picks one more than the highest build in local and origin tags of the form `v0.1.0+4`, using the configured local build number as a floor. The sequence continues across marketing versions. Run one publisher at a time.
 
 The recipe sets the build number only in a temporary snapshot of HEAD, tests and builds it, and verifies both versions in the app and Share extension. A failed notarization leaves the number available for retry. The recipe signs the embedded components and app, submits the ZIP to Apple and waits for acceptance. It staples the ticket, packages the app again and checks the extracted signature, ticket and Gatekeeper assessment.
 

@@ -45,7 +45,7 @@ The count is the last locally synced Inbox count. For sends, the helper opens MF
 
 ## Project and signing
 
-Edit `MARKETING_VERSION` in `Config/Version.xcconfig` manually. Each `just publish-release` automatically selects the next build number, tests, signs and notarizes the committed app, then publishes a GitHub Release such as `v0.1.0+4`. See [local release setup](Design/github-releases.md#local-release). For a local build without publishing, use `just release`.
+To change the marketing version, run `just set-version 0.2.0` with your chosen version and commit `Config/Version.xcconfig`. Each `just publish-release` automatically selects the next build number, tests, signs and notarizes the committed app, then publishes a GitHub Release such as `v0.1.0+4`. See [local release setup](Design/github-releases.md#local-release). For a local build without publishing, use `just release`.
 
 `Package.swift` defines the UI-independent Swift 6 `MFlowCore` library, which still supports macOS 14. The XcodeGen spec in `project.yml` defines the app, its tests, helper and Share extension. Edit the spec and run `just generate` to regenerate the project. `just open` opens it in Xcode.
 

@@ -15,6 +15,25 @@ open: generate
 release products_dir="DerivedData/Build/Products/Release": generate
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Release -destination 'generic/platform=macOS' -derivedDataPath DerivedData CONFIGURATION_BUILD_DIR={{quote(absolute_path(products_dir))}} build | xcbeautify
 
+# Set the marketing version (e.g. just set-version 0.2.0) without changing the build number.
+set-version $version:
+    #!/usr/bin/env python3
+    import os, re, sys
+    from pathlib import Path
+
+    version = os.environ["version"]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", version):
+        sys.exit("Expected a numeric marketing version such as 0.2.0.")
+    config = Path("Config/Version.xcconfig")
+    settings = config.read_text()
+    updated, count = re.subn(r"(?m)^([ \t]*MARKETING_VERSION[ \t]*=[ \t]*)[0-9.]+(?=[ \t]*(?://.*)?$)",
+                             lambda match: match[1] + version, settings)
+    if count != 1:
+        sys.exit(f"Expected exactly one numeric MARKETING_VERSION in {config}.")
+    if updated != settings:
+        config.write_text(updated)
+    print(f"Marketing version: {version}")
+
 # Test and notarize HEAD, then tag the built version and publish it on GitHub.
 publish-release:
     python3 Scripts/publish-release.py
