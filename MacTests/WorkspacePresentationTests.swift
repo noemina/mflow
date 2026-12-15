@@ -920,6 +920,16 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertEqual((try XCTUnwrap(composerFrame(prompt))).width, wide, accuracy: 3)
     }
 
+    private func visibleReplyViewport(_ text: String, in view: NSView) -> CGRect? {
+        let value = view.accessibilityValue()
+        if (value as? String ?? (value as? NSAttributedString)?.string) == text,
+           let scroll = view.enclosingScrollView, let document = scroll.documentView,
+           scroll.documentVisibleRect.intersects(document.convert(view.bounds, from: view)) {
+            return scroll.convert(scroll.bounds, to: nil)
+        }
+        return view.subviews.lazy.compactMap { self.visibleReplyViewport(text, in: $0) }.first
+    }
+
     func testOpeningUnreadChannelsIdentifiesThePostAndJumpsToAnOlderThreadReply() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PresentationProtocol.self]
@@ -997,10 +1007,20 @@ final class WorkspacePresentationTests: XCTestCase {
                 context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
             NSApp.postEvent(event, atStart: false)
         }
-        let after = try await lines(containing: "Earlier reply 3")
-        let thread = after.filter { $0.frame.midX > window.frame.width * 0.67 }
-        XCTAssertTrue(thread.contains { $0.text.contains("Earlier reply 2") }, "The jump should reveal the unread reply: " + after.map(\.text).joined(separator: " / "))
-        XCTAssertTrue(thread.contains { $0.text.contains("New messages") }, "The first unread reply should have a divider")
+        // The pane can resize as the thread opens. Check the exact message in its
+        // scroll view and use that viewport for the rendered SwiftUI divider.
+        let end = ContinuousClock.now + .seconds(4)
+        var after = try await renderedLines()
+        func showsDivider() -> Bool {
+            guard let viewport = visibleReplyViewport("Earlier reply 2", in: controller.view) else { return false }
+            return after.contains { $0.text.contains("New messages") && viewport.intersects($0.frame) }
+        }
+        while !showsDivider(), ContinuousClock.now < end {
+            after = try await renderedLines()
+        }
+        XCTAssertNotNil(visibleReplyViewport("Earlier reply 2", in: controller.view),
+                        "The jump should reveal the unread reply: " + after.map(\.text).joined(separator: " / "))
+        XCTAssertTrue(showsDivider(), "The first unread reply should have a divider")
         XCTAssertFalse(after.contains { $0.frame.midX > 260 && $0.text.contains("Unread") },
                        "An open thread needs neither a jump banner nor a label on each reply")
     }
@@ -1054,13 +1074,8 @@ final class WorkspacePresentationTests: XCTestCase {
         window.contentViewController = NSHostingController(rootView: view)
         window.setContentSize(.init(width: 520, height: 360))
         func showsTarget() -> Bool {
-            guard let scroller = find(window.contentView, matching: { ($0 as? NSScrollView)?.documentView?.frame.height ?? 0 > 1000 }) as? NSScrollView,
-                  let transcript = scroller.documentView,
-                  let reply = find(transcript, matching: {
-                      let value = $0.accessibilityValue()
-                      return (value as? String ?? (value as? NSAttributedString)?.string) == "Earlier reply 2"
-                  }) else { return false }
-            return scroller.documentVisibleRect.intersects(transcript.convert(reply.bounds, from: reply))
+            guard let content = window.contentView else { return false }
+            return visibleReplyViewport("Earlier reply 2", in: content) != nil
         }
         try await wait { showsTarget() }
         XCTAssertTrue(showsTarget(), "The selected unread reply must appear in the long thread's viewport")
