@@ -4,7 +4,7 @@ MFlow will ship as a Developer ID–signed, notarized macOS app in a ZIP attache
 
 ## Tag-triggered release
 
-A version tag such as `v0.1.0` identifies the source commit to release. Check that the tag matches `MARKETING_VERSION` in `Config/Version.xcconfig`. Use two GitHub Actions jobs to limit billed macOS time to the build, tests, and signing.
+A tag such as `v0.1.0+4` identifies the source commit and build. Check the version against `MARKETING_VERSION` and use the suffix as `CURRENT_PROJECT_VERSION`. Use two GitHub Actions jobs to limit billed macOS time to the build, tests, and signing.
 
 1. **Build on macOS.** Generate the Xcode project and run the Swift package and Mac app tests. Build the Release app with hardened runtime and secure timestamps. Sign the embedded `mflow` helper and `MFlowShare.appex` before signing the containing app. Use a Developer ID Application identity and preserve each target’s entitlements, including the shared App Group. Verify the signatures, package `MFlow.app` with `ditto`, and upload the signed ZIP as a workflow artifact. The macOS job ends here.
 2. **Notarize and publish on Ubuntu.** Download the signed ZIP and run `asc notarization submit --file MFlow.zip --wait`. The Ubuntu runner handles the entire wait. On acceptance, extract the submitted app, run `rcodesign staple MFlow.app`, and create the release ZIP with the app’s executable modes and symlinks preserved. Attach the stapled ZIP to the GitHub Release for the same tag. On rejection, retain the submission ID and retrieve the notary log. Publish only after acceptance and successful packaging.
@@ -13,7 +13,9 @@ Use a temporary keychain for the macOS job’s Developer ID certificate and priv
 
 ## Local release
 
-Run `just publish-release` from a clean checkout on a Mac. It tests and builds a temporary snapshot of HEAD, reads the marketing version from the built app and checks that the corresponding tag (for example, `v0.1.0`) is unused locally and on origin. The recipe signs the embedded components and app, submits the ZIP to Apple and waits for acceptance. It staples the ticket, packages the app again and checks the extracted signature, ticket and Gatekeeper assessment.
+Run `just publish-release` from a clean checkout on a Mac. Change `MARKETING_VERSION` in `Config/Version.xcconfig` manually and commit it when you want a new version. The recipe picks one more than the highest build in local and origin tags of the form `v0.1.0+4`, using the configured local build number as a floor. The sequence continues across marketing versions. Run one publisher at a time.
+
+The recipe sets the build number only in a temporary snapshot of HEAD, tests and builds it, and verifies both versions in the app and Share extension. A failed notarization leaves the number available for retry. The recipe signs the embedded components and app, submits the ZIP to Apple and waits for acceptance. It staples the ticket, packages the app again and checks the extracted signature, ticket and Gatekeeper assessment.
 
 Only after those checks pass does the recipe tag the built commit, push the tag to origin and create a GitHub Release with generated notes. Pushing the tag also publishes any local commits it references. If GitHub publishing fails, the verified ZIP remains in `DerivedData/Releases`. Check the local and remote tag before retrying publication. The recipe never replaces an existing tag.
 

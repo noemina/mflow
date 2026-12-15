@@ -66,6 +66,42 @@ def notarize(archive):
         sys.exit("Notarization was not accepted.")
 
 
+VERSION = r"[0-9]+(?:\.[0-9]+){0,2}"
+RELEASE_TAG = re.compile(rf"v{VERSION}\+([0-9]+)")
+
+
+def release_builds():
+    local = output("git", "tag", "--list", "v*+*").splitlines()
+    remote = output("git", "ls-remote", "--refs", "--tags", "origin", "v*+*")
+    tags = local + [line.split("refs/tags/", 1)[1] for line in remote.splitlines()]
+    return [int(match[1]) for tag in tags if (match := RELEASE_TAG.fullmatch(tag))]
+
+
+def configure_build(source):
+    # Only the disposable snapshot gets the release number.
+    config = source / "Config/Version.xcconfig"
+    settings = config.read_text()
+    current = re.search(r"(?m)^CURRENT_PROJECT_VERSION[ \t]*=[ \t]*([0-9]+)[ \t]*$", settings)
+    if not current:
+        sys.exit("Expected a numeric CURRENT_PROJECT_VERSION in Config/Version.xcconfig.")
+    build = max([int(current[1]), *release_builds()]) + 1
+    config.write_text(settings[:current.start(1)] + str(build) + settings[current.end(1):])
+    return build
+
+
+def marketing_version(app, build):
+    version = None
+    for bundle in (app, app / "Contents/PlugIns/MFlowShare.appex"):
+        info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+        marketing = info["CFBundleShortVersionString"]
+        if not re.fullmatch(VERSION, marketing) or (version and version != marketing):
+            sys.exit(f"Unexpected marketing version {marketing!r} in {bundle.name}")
+        if info["CFBundleVersion"] != str(build):
+            sys.exit(f"Expected build {build} in {bundle.name}")
+        version = marketing
+    return version
+
+
 def publish(work):
     if output("git", "status", "--porcelain"):
         sys.exit("Commit or stash pending changes before publishing.")
@@ -77,16 +113,13 @@ def publish(work):
     snapshot = work / "source.tar"
     run("git", "archive", "--output", snapshot, commit)
     run("tar", "-xf", snapshot, "-C", source)
+    build = configure_build(source)
     run("just", "test", cwd=source)
     run("just", "release", cwd=source)
     app = source / "DerivedData/Build/Products/Release/MFlow.app"
-    version = plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleShortVersionString"]
-    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", version):
-        sys.exit(f"Unexpected marketing version {version!r}")
-    tag = f"v{version}"
+    version = marketing_version(app, build)
+    tag = f"v{version}+{build}"
     ref = f"refs/tags/{tag}"
-    if output("git", "tag", "--list", tag) or output("git", "ls-remote", "--refs", "origin", ref):
-        sys.exit(f"{tag} already exists. Bump MARKETING_VERSION before releasing.")
     print(f"Preparing {tag} from {commit}", flush=True)
     sign(source, app)
     submission = work / "MFlow.zip"
@@ -109,10 +142,12 @@ def publish(work):
     print(f"Verified release saved to {destination}", flush=True)
 
     # Never move an existing tag. Publish only the exact commit we built.
+    if any(number >= build for number in release_builds()):
+        sys.exit("Another release took this build number. Run just publish-release again.")
     run("git", "tag", tag, commit)
     run("git", "push", "origin", f"{ref}:{ref}")
     run("gh", "release", "create", tag, asset, "--repo", repo, "--verify-tag",
-        "--title", f"MFlow {tag}", "--generate-notes")
+        "--title", f"MFlow {version} ({build})", "--generate-notes")
 
 
 if __name__ == "__main__":
