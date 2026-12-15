@@ -4,6 +4,10 @@ MFlow is a native macOS 26+ client for Mattermost. It connects directly to your 
 
 **MFlow is an independent project. It is not a CERN product.** The project has no affiliation with Mattermost, Inc. or CERN. Neither organization sponsors, endorses, or supports MFlow.
 
+## Install MFlow
+
+Download the `.dmg` from the [latest GitHub release](https://github.com/paulgessinger/mflow/releases/latest). Open it and drag **MFlow** onto **Applications**. Eject the disk image, then open MFlow from Applications. If you’re updating, quit MFlow before replacing it.
+
 ## Build and install
 
 Development uses Xcode 27.2, XcodeGen, just and xcbeautify. From the project directory, run:

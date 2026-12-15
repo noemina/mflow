@@ -18,6 +18,9 @@ def output(*args):
     return run(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
+IDENTITY = "Developer ID Application: Paul Gessinger (ZHKJ4NHK6F)"
+
+
 def sign(source, app):
     contents = app / "Contents"
     if any(contents.rglob("*.xctest")):
@@ -25,7 +28,7 @@ def sign(source, app):
 
     def sign_target(target, entitlements=None):
         args = ["codesign", "--force", "--timestamp", "--options", "runtime",
-                "--sign", "Developer ID Application: Paul Gessinger (ZHKJ4NHK6F)"]
+                "--sign", IDENTITY]
         if entitlements:
             args.extend(["--entitlements", source / entitlements])
         run(*args, target)
@@ -36,6 +39,33 @@ def sign(source, app):
     sign_target(contents / "PlugIns/MFlowShare.appex", "Share/Share.entitlements")
     sign_target(app, "Mac/MFlow.entitlements")
     run("codesign", "--verify", "--deep", "--strict", app)
+
+
+def build_dmg(source, app, image):
+    packaging = source / "Packaging"
+    run("swift", packaging / "DiskImageBackground.swift", image.parent)
+    run("uvx", "dmgbuild==1.6.7", "-s", packaging / "dmg.py",
+        "-D", f"app={app}", "-D", f"background={image.parent / 'Install.png'}",
+        "MFlow", image)
+    run("codesign", "--timestamp", "--sign", IDENTITY, image)
+    run("codesign", "--verify", "--strict", image)
+
+
+def verify_dmg(image):
+    run("xcrun", "stapler", "validate", image)
+    run("codesign", "--verify", "--strict", image)
+    run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", image)
+    mount = image.parent / "mounted"
+    mount.mkdir(exist_ok=True)
+    run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, image)
+    try:
+        if os.readlink(mount / "Applications") != "/Applications":
+            sys.exit("The disk image has an invalid Applications shortcut.")
+        app = mount / "MFlow.app"
+        run("codesign", "--verify", "--deep", "--strict", app)
+        run("spctl", "--assess", "--type", "execute", app)
+    finally:
+        run("hdiutil", "detach", mount)
 
 
 def notarize(archive):
@@ -122,18 +152,11 @@ def publish(work):
     ref = f"refs/tags/{tag}"
     print(f"Preparing {tag} from {commit}", flush=True)
     sign(source, app)
-    submission = work / "MFlow.zip"
-    run("ditto", "-c", "-k", "--keepParent", app, submission)
-    notarize(submission)
-    run("xcrun", "stapler", "staple", app)
-    asset = work / f"MFlow-{tag}.zip"
-    run("ditto", "-c", "-k", "--keepParent", app, asset)
-    extracted = work / "verified"
-    run("ditto", "-x", "-k", asset, extracted)
-    verified = extracted / "MFlow.app"
-    run("codesign", "--verify", "--deep", "--strict", verified)
-    run("xcrun", "stapler", "validate", verified)
-    run("syspolicy_check", "distribution", verified)
+    asset = work / f"MFlow-{tag}.dmg"
+    build_dmg(source, app, asset)
+    notarize(asset)
+    run("xcrun", "stapler", "staple", asset)
+    verify_dmg(asset)
 
     # Preserve the verified asset if the tag push or release upload fails.
     destination = Path("DerivedData/Releases") / asset.name
