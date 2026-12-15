@@ -485,6 +485,23 @@ struct ConversationView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let release = UpdateCheck.shared.available {
+                Link(destination: release.page) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.up.circle.fill")
+                        Text("Update Available").fontWeight(.medium)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.right").font(.caption)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(.tint).background(.bar)
+                .help("View MFlow \(release.version.description) on GitHub")
+                .accessibilityLabel("View MFlow \(release.version.description) on GitHub")
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let user = store.user {
                 HStack(spacing: 9) {
                     WorkspaceAvatar(name: user.displayName, id: user.id, size: 26, user: user.id)

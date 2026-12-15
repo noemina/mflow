@@ -29,3 +29,55 @@ final class UpdateCheckTests: XCTestCase {
         XCTAssertThrowsError(try UpdateCheck.latest(data: Data("{}".utf8), status: 200))
     }
 }
+
+extension UpdateCheckTests {
+    @MainActor
+    func testBackgroundChecksKeepLastResultOnTransientFailureAndClearWhenCurrent() async throws {
+        let page = try XCTUnwrap(URL(string: "https://github.com/paulgessinger/mflow/releases"))
+        let newer = try XCTUnwrap(AppVersion(tag: "v99999.0+1"))
+        let old = try XCTUnwrap(AppVersion(tag: "v0+0"))
+        var calls = 0
+        let updates = UpdateCheck {
+            calls += 1
+            if calls == 2 { throw URLError(.notConnectedToInternet) }
+            return (calls == 1 ? newer : old, page)
+        }
+        await updates.check()
+        XCTAssertEqual(updates.available?.version, newer)
+        await updates.check()
+        XCTAssertEqual(updates.available?.page, page)
+        await updates.check()
+        XCTAssertNil(updates.available)
+        XCTAssertFalse(updates.checking)
+    }
+
+    @MainActor
+    func testPeriodicChecksCanBeDisabledAcrossLaunches() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var calls = 0
+        let updates = UpdateCheck(defaults: defaults, interval: .milliseconds(10)) {
+            calls += 1
+            throw UpdateCheck.Failure.unavailable
+        }
+        XCTAssertTrue(updates.automatic)
+        updates.start()
+        updates.start()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while calls < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        updates.automatic = false
+        let stopped = calls
+        XCTAssertGreaterThanOrEqual(stopped, 2)
+        let relaunched = UpdateCheck(defaults: defaults) {
+            calls += 1
+            throw UpdateCheck.Failure.unavailable
+        }
+        XCTAssertFalse(relaunched.automatic)
+        relaunched.start()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(calls, stopped)
+    }
+}

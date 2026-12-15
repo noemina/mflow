@@ -18,7 +18,7 @@ For a per-user installation, run `just install_dir="$HOME/Applications" install`
 
 ## Using MFlow
 
-Choose **MFlow → Check for Updates…** to compare the installed version and build with the latest public stable release on GitHub. If a newer release is available, you can open its GitHub page in your browser. MFlow only checks on request and never downloads or installs updates.
+MFlow checks GitHub for a newer stable version or build at launch and every 24 hours while running. **Update Available** in the sidebar opens the release page in your browser. MFlow never downloads or installs updates. Disable background checks in **Settings → Updates** or check manually with **MFlow → Check for Updates…**.
 
 - **Teams** share one Inbox and sidebar. Open **Mattermost** at the top of the sidebar and choose **Mark [team] as Read…**, or find the command in **View** or **⌘K**. MFlow checks the server and shows how many unread channels and followed threads the action will clear. Confirm to sync that team’s read state across devices, including muted channels and items you kept unread. Direct and group messages have their own read state across teams.
 - **Inbox** groups unread posts by conversation. Use J/K to move, E to mark read, and ⌘Z to undo the last item marked read by hand or by scrolling. Press → to open the focused item in context, or click an excerpt’s timestamp to jump to that post. R starts a reply and ⌘Return sends it and marks the item read. Choose “Why is this in my Inbox?” from a card’s … menu to see why it appeared. Settings controls the order, scroll-to-read behaviour, keywords, badges and notification privacy.

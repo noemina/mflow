@@ -8,6 +8,7 @@ struct InboxSettingsView: View {
     @State private var isSaving = false
     var body: some View {
         @Bindable var store = workspace.inbox
+        @Bindable var updates = UpdateCheck.shared
         Form {
             if let user = workspace.user {
                 Section("Account") {
@@ -50,6 +51,11 @@ struct InboxSettingsView: View {
                 }
                 .disabled(!store.settings.notificationsEnabled)
                 Text("Choose an MFlow filter for each Focus in System Settings → Focus.").foregroundStyle(.secondary).font(.callout)
+            }
+            Section("Updates") {
+                Toggle("Automatically check for updates", isOn: $updates.automatic)
+                Text("MFlow checks GitHub at launch and daily while running. You choose whether to download updates.")
+                    .foregroundStyle(.secondary).font(.callout)
             }
         }.formStyle(.grouped)
             .navigationTitle("Settings")

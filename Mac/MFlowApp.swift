@@ -9,22 +9,20 @@ struct MFlowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = ChatStore(disk: WorkspaceDisk())
     @State private var integration = WorkspaceIntegration.shared
-    @State private var checkingForUpdates = false
+    @State private var updates = UpdateCheck.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         workspaceWindows
             .commands {
                 CommandGroup(after: .appInfo) {
-                    Button(checkingForUpdates ? "Checking for Updates…" : "Check for Updates…") {
-                        guard !checkingForUpdates else { return }
-                        checkingForUpdates = true
-                        Task {
-                            defer { checkingForUpdates = false }
-                            await UpdateCheck.check()
-                        }
+                    Button(updates.checking ? "Checking for Updates…" : "Check for Updates…") {
+                        Task { await updates.check(manual: true) }
                     }
-                    .disabled(checkingForUpdates)
+                    .disabled(updates.checking)
+                    if let release = updates.available {
+                        Link("View MFlow \(release.version.description) on GitHub…", destination: release.page)
+                    }
                 }
                 CommandGroup(after: .newItem) {
                     Button("New Direct Message") {
@@ -130,6 +128,7 @@ private struct WorkspaceStartup: ViewModifier {
             guard NSClassFromString("XCTestCase") == nil, !ProcessInfo.processInfo.environment.keys.contains("XCTestConfigurationFilePath") else { return }
             integration.openInbox = { openWindow(id: "inbox") }
             integration.start(store: store)
+            UpdateCheck.shared.start()
             Task { await store.start() }
         }
     }
