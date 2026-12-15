@@ -41,6 +41,7 @@ final class AvatarStore {
     private let decoder = AvatarDecoder()
     /// Known upload timestamps let us reuse a versioned disk cache across sessions.
     @ObservationIgnored var knownUser: (String) -> MMUser? = { _ in nil }
+    @ObservationIgnored var serverDirectory: String?
     @ObservationIgnored private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
         .appending(path: "MFlow/avatars", directoryHint: .isDirectory)
 
@@ -67,7 +68,8 @@ final class AvatarStore {
         entry.requested = true
         Task {
             defer { entry.requested = false }
-            let file = version > 0 ? directory?.appending(component: key) : nil
+            let root = serverDirectory.flatMap { directory?.appending(component: $0) } ?? directory
+            let file = version > 0 ? root?.appending(component: key) : nil
             if let file, let cached = await decoder.cachedImage(at: file) { entry.image = cached; return }
             guard self.client === client else { return }
             if let data = try? await client.profileImage(userID: id), self.client === client,

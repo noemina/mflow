@@ -472,7 +472,9 @@ private struct MessageActionMenu: View {
         MarkConversationReadButton(store: store, channel: channel, thread: store.inbox.snapshot.threads[post.rootID])
         Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark") { perform(.save) }
         Button(post.isPinned ? "Unpin" : "Pin to Conversation", systemImage: "pin") { perform(.pin) }
-        CopyMessageLink(channel: channel, postID: post.id)
+        if let server = store.client?.server {
+            CopyMessageLink(channel: channel, postID: post.id, server: server)
+        }
         if post.userID == store.user?.id {
             Divider()
             Button("Edit Message", systemImage: "pencil") { perform(.edit) }.disabled(edit?.post != nil)
@@ -587,10 +589,11 @@ struct ThreadChip: View {
 struct CopyMessageLink: View {
     let channel: MMChannel
     let postID: String
+    let server: URL
 
     var body: some View {
         Button("Copy Link", systemImage: "link") {
-            let link = channel.permalink(to: postID, on: DesktopLogin.server).absoluteString
+            let link = channel.permalink(to: postID, on: server).absoluteString
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(link, forType: .string)
@@ -600,6 +603,7 @@ struct CopyMessageLink: View {
 }
 
 struct ChannelMarkdown: View {
+    @Environment(\.profileStore) private var store
     let text: String
     var body: some View {
         let blocks = Self.blocks(text)
@@ -632,8 +636,8 @@ struct ChannelMarkdown: View {
         if text.contains("/pl/") || text.localizedCaseInsensitiveContains(".gif") {
             VStack(alignment: .leading, spacing: 4) {
                 message
-                if text.contains("/pl/") {
-                    ForEach(MessagePermalink.ids(in: text), id: \.self) { id in
+                if text.contains("/pl/"), let server = store?.client?.server {
+                    ForEach(MessagePermalink.ids(in: text, server: server), id: \.self) { id in
                         LinkedMessagePreview(id: id)
                     }
                 }

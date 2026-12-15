@@ -10,7 +10,7 @@ final class BrowserSignIn: NSObject, ASWebAuthenticationPresentationContextProvi
     private var callback: CheckedContinuation<URL, Error>?
     private var window: NSWindow?
 
-    func signIn() async throws -> String {
+    func signIn(server: URL, provider: DesktopLogin.Provider) async throws -> String {
         try Task.checkCancellation()
         guard task == nil else { throw BrowserError.alreadySigningIn }
         guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { throw BrowserError.noWindow }
@@ -20,7 +20,7 @@ final class BrowserSignIn: NSObject, ASWebAuthenticationPresentationContextProvi
         attemptID = id
         let work = Task {
             try Task.checkCancellation()
-            let login = DesktopLogin()
+            let login = DesktopLogin(server: server, provider: provider)
             let url = try await awaitCallback(for: login.browserURL, attempt: id)
             try Task.checkCancellation()
             let token = try await login.exchange(callback: url)

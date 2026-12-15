@@ -6,7 +6,7 @@ The current policy for attachment downloads, presentation, retention, and Quick 
 
 ## What you are building
 
-MFlow is a native SwiftUI client for CERN Mattermost (see the top-level `README.md`). Today it signs in, lists channels, shows one conversation as plain text, sends text, and polls every four seconds. The redesign keeps Mattermost's feature set and adds three things the owner cares about most:
+MFlow is a native SwiftUI client for Mattermost (see the top-level `README.md`). Today it signs in, lists channels, shows one conversation as plain text, sends text, and polls every four seconds. The redesign keeps Mattermost's feature set and adds three things the owner cares about most:
 
 1. **One Inbox** that shows every unread message the user actually wants to read, across direct messages, followed channels, followed threads and mentions.
 2. **Very good attachment handling**, especially PDFs. A single-page PDF is almost always a plot and is drawn inline. Everything else opens with the system Quick Look panel (Space) or in Preview (double-click). There is no PDF reader inside MFlow.
@@ -39,7 +39,7 @@ All names, channels and messages in the mockups are invented placeholder content
 - **Deployment target.** `project.yml` and `Package.swift` say macOS 14. Liquid Glass needs macOS 26 or later. Raise the target for the app (the owner asked for a macOS 27 look and builds with Xcode 27.2); `MFlowCore` can stay lower if that is free.
 - **Light and dark.** Only light mode is drawn. Use semantic colours and materials so dark mode works without a second design. The accent is the teal of the app icon (`#0A7285` in the mockups); define it once as the app's accent colour.
 - **Keep the existing structure.** `MFlowCore` (Swift package: API client, models, sign-in) stays free of UI. `Mac/` holds the app. Follow the code's current conventions: `@Observable` store on the main actor, `async` client methods, stale-result guards, tests for every store behaviour (`MacTests/ChatStoreTests.swift`, `Tests/MFlowCoreTests/`).
-- **Verify the API before relying on it.** Endpoint and field names below are from memory of the Mattermost v4 API and need checking against the server source for the version CERN runs (the README links v11.7.16). One item is explicitly unconfirmed and marked so.
+- **Verify the API before relying on it.** Endpoint and field names below are from memory of the Mattermost v4 API and need checking against the server source for the target version (the README links v11.7.16). One item is explicitly unconfirmed and marked so.
 - **Security posture stays.** The client refuses redirects and never sends the token off-host. File downloads and the WebSocket must keep that property.
 - `just test` must pass after every phase.
 
@@ -114,7 +114,7 @@ Top to bottom: workspace name and compose button; "Jump to…" field that opens 
 
 A library of all attachments across conversations. Filter chips by kind (Plots, Slides and documents, Images, Data and code), filters for sender, conversation and date, gallery and list layouts, a search field that also matches text inside PDFs, and an inspector for the selected file (preview, metadata, the message it came with, actions: Quick Look, Jump to message, Copy as PNG, Open in Preview, Forward). "Plots" means single-page PDFs and images.
 
-Text search inside PDFs: use the server's file search if CERN's server has content extraction enabled; otherwise extract text locally with PDFKit when a file is downloaded and index it in the local store. Find out which applies before building.
+Text search inside PDFs: use the server's file search if the server has content extraction enabled; otherwise extract text locally with PDFKit when a file is downloaded and index it in the local store. Find out which applies before building.
 
 ## Other screens
 
@@ -180,7 +180,7 @@ Phases 6 and 7 are independent of each other.
 
 ## Open questions for the owner
 
-- Does CERN's server have `channel_auto_follow_threads`, collapsed reply threads, and file content extraction enabled?
-- Is 20 MB the right automatic-download limit for PDFs on the CERN network and off it?
+- Does the server have `channel_auto_follow_threads`, collapsed reply threads, and file content extraction enabled?
+- Is 20 MB the right automatic-download limit for PDFs on both fast and metered networks?
 - Should "Follow everything" also raise banners? The design says no (Inbox only).
 - Minimum macOS version: 26 or 27?

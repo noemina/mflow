@@ -27,6 +27,7 @@ final class RefuseRedirects: NSObject, URLSessionTaskDelegate {
 public final class MattermostClient: Sendable {
     public static let pageSize = 60
 
+    public let server: URL
     private let api: URL
     private let token: String
     let session: URLSession
@@ -42,6 +43,7 @@ public final class MattermostClient: Sendable {
         guard !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) })
         else { throw MattermostError.invalidToken }
 
+        self.server = server
         self.api = server.appending(path: "api/v4", directoryHint: .isDirectory)
         self.token = token
         configuration.urlCache = nil

@@ -18,7 +18,7 @@ struct StatusInbox: View {
                 Text("⌃⌥M").foregroundStyle(.secondary).font(.caption)
             }
             if store.user == nil {
-                Button("Sign in to CERN") { integration.reveal(.inbox) }
+                Button("Sign in to Mattermost") { integration.reveal(.inbox) }
             } else if store.inbox.items.isEmpty {
                 Label("You’re all caught up", systemImage: "checkmark.circle").foregroundStyle(.secondary)
             } else {

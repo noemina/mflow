@@ -1,5 +1,6 @@
 import AppKit
 import CoreSpotlight
+import MFlowCore
 import SwiftUI
 
 @main
@@ -155,6 +156,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 private struct SignInView: View {
+    @AppStorage("serverAddress") private var address = ""
+    @AppStorage("loginProvider") private var provider = DesktopLogin.Provider.gitlab
+    @State private var discovery: (server: URL, options: [DesktopLogin.Option]?)?
     let store: ChatStore
 
     var body: some View {
@@ -167,7 +171,7 @@ private struct SignInView: View {
             Text("MFlow")
                 .font(.system(size: 34, weight: .semibold))
                 .padding(.top, 14)
-            Text("CERN Mattermost")
+            Text("Mattermost")
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .padding(.top, 2)
@@ -182,15 +186,40 @@ private struct SignInView: View {
                     }
                     Button("Cancel", action: store.cancelSignIn)
                 } else {
-                    Button(action: store.signIn) {
-                        Label("Sign in with CERN", systemImage: "arrow.up.forward.app")
+                    let server = DesktopLogin.serverURL(address)
+                    TextField("Mattermost server", text: $address, prompt: Text("chat.example.com"))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 280)
+                        .task(id: server) {
+                            discovery = nil
+                            guard let server else { return }
+                            do {
+                                try await Task.sleep(for: .milliseconds(600))
+                                let options = try await DesktopLogin.providers(for: server)
+                                guard !Task.isCancelled else { return }
+                                if let first = options.first, !options.contains(where: { $0.provider == provider }) {
+                                    provider = first.provider
+                                }
+                                discovery = (server, options)
+                            } catch {
+                                if !Task.isCancelled { discovery = (server, nil) }
+                            }
+                        }
+                    if let server {
+                        if let discovery, discovery.server == server {
+                            signInControls(server: server, options: discovery.options)
+                        } else {
+                            HStack {
+                                ProgressView().controlSize(.small)
+                                Text("Checking sign-in options…")
+                            }
+                        }
+                    } else {
+                        Text(address.isEmpty ? "Enter your Mattermost server to find sign-in options." :
+                                "Enter an HTTPS hostname without a path or custom port.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .keyboardShortcut(.defaultAction)
-                    Text("Use CERN Single Sign-On in your browser.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.top, 30)
@@ -206,5 +235,36 @@ private struct SignInView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func signInControls(server: URL, options: [DesktopLogin.Option]?) -> some View {
+        let detected = options ?? []
+        let choices = detected.isEmpty ? DesktopLogin.Option.manual : detected
+        if detected.isEmpty {
+            Text(options == nil ? "Couldn’t check sign-in options. Choose a provider manually." :
+                    "No supported provider advertised. Choose one manually if available.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        if choices.count > 1 {
+            Picker("Sign in with", selection: $provider) {
+                ForEach(choices, id: \.provider) { option in
+                    Text(verbatim: option.label).tag(option.provider)
+                }
+            }
+            .frame(width: 280)
+        }
+        if let choice = choices.first(where: { $0.provider == provider }) ?? choices.first {
+            Button {
+                store.signIn(server: server, provider: choice.provider)
+            } label: {
+                Label(choices.count == 1 ? "Sign in with \(choice.label)" : "Sign in with browser",
+                      systemImage: "arrow.up.forward.app")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+        }
     }
 }

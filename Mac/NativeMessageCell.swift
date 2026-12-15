@@ -220,7 +220,7 @@ final class NativeMessageCell: NSTableCellView {
             if intent.contains(.emphasized) { face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) }
             var attributes: [NSAttributedString.Key: Any] = [.font: face, .foregroundColor: NSColor.labelColor]
             if let link = run.link {
-                if MessagePermalink.postID(link) != nil { return nil }
+                if MessagePermalink.candidateID(link) != nil { return nil }
                 // Let the selectable field handle web URLs. Workspace references
                 // need the team's navigation context and profile popovers.
                 guard let scheme = link.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) else { return nil }

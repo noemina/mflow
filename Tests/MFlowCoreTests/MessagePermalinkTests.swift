@@ -5,7 +5,7 @@ import XCTest
 extension MattermostClientTests {
     func testPermalinksUseOwningTeamSlugForChannelsAndRedirectForDMs() async throws {
         let channels = try await client().channels(for: "sam")
-        let server = DesktopLogin.server
+        let server = URL(string: "https://chat.example.org")!
         for channel in channels {
             let path = channel.id == "open" ? "/ops/pl/reply" : "/_redirect/pl/reply"
             XCTAssertEqual(channel.permalink(to: "reply", on: server).absoluteString, server.absoluteString + path)
@@ -17,6 +17,6 @@ extension MattermostClientTests {
     func testPermalinkWithoutTeamDirectoryUsesRedirect() async throws {
         let channels = try await client(token: "limited").channels(for: "sam")
         let channel = try XCTUnwrap(channels.first { $0.id == "open" })
-        XCTAssertEqual(channel.permalink(to: "post", on: DesktopLogin.server).path, "/_redirect/pl/post")
+        XCTAssertEqual(channel.permalink(to: "post", on: URL(string: "https://chat.example.org")!).path, "/_redirect/pl/post")
     }
 }

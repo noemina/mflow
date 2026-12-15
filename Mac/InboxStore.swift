@@ -232,11 +232,12 @@ final class InboxStore {
     private(set) var loadProgress: (completed: Int, total: Int)?
     private(set) var keywords = ""
     var focusedItemID: String?
+    var accountPrefix = ""
     var settings = InboxSettings() {
         didSet {
             guard settings != oldValue else { return }
             if !snapshot.userID.isEmpty, let bytes = try? JSONEncoder().encode(settings) {
-                UserDefaults.standard.set(bytes, forKey: "inbox.settings." + snapshot.userID)
+                UserDefaults.standard.set(bytes, forKey: "inbox.settings." + accountPrefix + snapshot.userID)
             }
             onChange?()
         }
@@ -442,7 +443,7 @@ final class InboxStore {
     }
 
     private func loadSettings(userID: String) {
-        let bytes = UserDefaults.standard.data(forKey: "inbox.settings." + userID)
+        let bytes = UserDefaults.standard.data(forKey: "inbox.settings." + accountPrefix + userID)
         settings = bytes.flatMap { try? JSONDecoder().decode(InboxSettings.self, from: $0) } ?? InboxSettings()
     }
     func prune(keeping channels: [MMChannel]) {

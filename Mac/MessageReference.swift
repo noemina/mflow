@@ -72,7 +72,7 @@ private struct MessageReferenceNavigation: ViewModifier {
     func body(content: Content) -> some View {
         content.environment(\.profileStore, store).environment(\.openReferencedPost, OpenReferencedPost(navigate: open))
             .environment(\.openURL, OpenURLAction { url in
-            if let id = MessagePermalink.postID(url), let client = store.client {
+            if let client = store.client, let id = MessagePermalink.postID(url, server: client.server) {
                 openingReference?.cancel()
                 openingReference = Task {
                     let post = try? await client.singlePost(id)
@@ -103,8 +103,9 @@ private struct MessageReferenceNavigation: ViewModifier {
                     choosingForWindow = newWindow
                     channelChoices = matches.sorted { ($0.teamDisplayName ?? $0.teamID) < ($1.teamDisplayName ?? $1.teamID) }
                     choosingTeam = true
-                } else if !teamID.isEmpty, let slug = store.channels.first(where: { $0.teamID == teamID && $0.teamSlug != nil })?.teamSlug {
-                    openURL(DesktopLogin.server.appending(component: slug).appending(component: "channels").appending(component: name))
+                } else if let server = store.client?.server, !teamID.isEmpty,
+                          let slug = store.channels.first(where: { $0.teamID == teamID && $0.teamSlug != nil })?.teamSlug {
+                    openURL(server.appending(component: slug).appending(component: "channels").appending(component: name))
                 } else { store.showError(TransferFailure("Couldn’t find the channel ~\(name) in this workspace.")) }
             }
             return .handled
@@ -157,8 +158,13 @@ private struct MessageReferenceNavigation: ViewModifier {
 }
 
 enum MessagePermalink {
-    static func postID(_ url: URL) -> String? {
-        guard url.scheme?.lowercased() == "https", url.host?.lowercased() == DesktopLogin.server.host,
+    static func postID(_ url: URL, server: URL) -> String? {
+        guard url.host?.lowercased() == server.host?.lowercased() else { return nil }
+        return candidateID(url)
+    }
+
+    static func candidateID(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https", url.host != nil,
               url.port == nil || url.port == 443, url.user == nil, url.password == nil else { return nil }
         let path = url.pathComponents
         guard path.count == 4, path[2] == "pl", path[3].utf8.count == 26,
@@ -166,10 +172,10 @@ enum MessagePermalink {
         return path[3]
     }
 
-    @MainActor static func ids(in markdown: String) -> [String] {
+    @MainActor static func ids(in markdown: String, server: URL) -> [String] {
         var seen = Set<String>()
         return MessageInline.attributed(markdown).runs.compactMap { run in
-            guard let id = run.link.flatMap(postID), seen.insert(id).inserted else { return nil }
+            guard let id = run.link.flatMap({ postID($0, server: server) }), seen.insert(id).inserted else { return nil }
             return id
         }
     }

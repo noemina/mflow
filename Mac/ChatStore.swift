@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import MFlowCore
 import Observation
@@ -107,13 +108,15 @@ final class ReactionState {
         let date: Date
     }
     private let defaults: UserDefaults
-    private var key: String { "quickReactions." + userID }
+    private let preferencesID: String
+    private var key: String { "quickReactions." + preferencesID }
     @ObservationIgnored private var uses: [Use] = []
     @ObservationIgnored private var channelUses: [String: [Use]] = [:]
-    private var channelKey: String { "channelQuickReactions." + userID }
+    private var channelKey: String { "channelQuickReactions." + preferencesID }
     private static let channelLimit = 50
 
-    init(userID: String, defaults: UserDefaults = .standard) {
+    init(userID: String, defaults: UserDefaults = .standard, preferencesID: String? = nil) {
+        self.preferencesID = preferencesID ?? userID
         self.userID = userID
         self.defaults = defaults
         if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode([Use].self, from: data) {
@@ -325,7 +328,8 @@ final class ChatStore {
     private var activeDeliveries = Set<String>()
     func isDelivering(_ id: String) -> Bool { activeDeliveries.contains(id) }
     private let keychain: SessionKeychain
-    private let disk: WorkspaceDisk?
+    private let baseDisk: WorkspaceDisk?
+    private var disk: WorkspaceDisk?
     private var started = false
     private var draining = false
     private var socket: MMLiveConnection?
@@ -354,6 +358,7 @@ final class ChatStore {
     init(disk: WorkspaceDisk? = nil, attachments: AttachmentStore = AttachmentStore(),
          keychain: SessionKeychain = SessionKeychain()) {
         self.keychain = keychain
+        self.baseDisk = disk
         self.disk = disk
         self.attachments = attachments
         avatars.knownUser = { [weak self] id in self?.users[id] ?? self?.inbox.authors[id] }
@@ -416,19 +421,36 @@ final class ChatStore {
         }
     }
 
-    func signIn() {
+    private var accountPrefix = ""
+    var localAccount: String? { user.map { accountPrefix + $0.id } }
+
+    func selectWorkspace(for server: URL) {
+        guard let baseDisk else { return }
+        let legacy = UserDefaults.standard.string(forKey: "legacyWorkspaceServer") == server.absoluteString
+        let directory = legacy ? nil : "server-" + SHA256.hash(data: Data(server.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        accountPrefix = directory.map { $0 + "." } ?? ""
+        inbox.accountPrefix = accountPrefix
+        avatars.serverDirectory = directory
+        let workspace = directory.map { baseDisk.scoped(to: $0) } ?? baseDisk
+        disk = workspace
+        attachments.useWorkspaceDisk(workspace, serverDirectory: directory)
+    }
+
+    func signIn(server: URL, provider: DesktopLogin.Provider) {
         guard !isSigningIn, user == nil else { return }
         isSigningIn = true
         errorMessage = nil
         signInTask = Task {
             defer { isSigningIn = false; signInTask = nil }
             do {
-                let token = try await browser.signIn()
+                let token = try await browser.signIn(server: server, provider: provider)
                 try Task.checkCancellation()
-                let client = try MattermostClient(server: DesktopLogin.server, token: token)
+                let client = try MattermostClient(server: server, token: token)
+                selectWorkspace(for: server)
                 try await connect(client)
                 if disk != nil, let user {
-                    try await keychain.save(SessionCredential(account: user.id, token: token))
+                    try await keychain.save(SessionCredential(server: server, account: user.id, token: token))
                     try saveNow()
                 }
             } catch {
@@ -462,7 +484,7 @@ final class ChatStore {
             try await client.logout()
         } catch {
             if self.client == nil, !isSigningIn, (error as? MattermostError)?.isUnauthorized != true {
-                errorMessage = "Signed out on this Mac. CERN could not confirm that the server session was revoked."
+                errorMessage = "Signed out on this Mac. The server could not confirm that the server session was revoked."
             }
         }
     }
@@ -1168,7 +1190,7 @@ final class ChatStore {
         if (error as? MattermostError)?.isUnauthorized == true {
             await clearSession(preserveUnsent: true)
             guard user == nil else { return }
-            errorMessage = "Your CERN Mattermost session expired. Sign in again to continue."
+            errorMessage = "Your Mattermost session expired. Sign in again to continue."
         } else {
             if Self.networkUnavailable(error) { isOffline = true }
             errorMessage = [context, error.localizedDescription].compactMap { $0 }.joined(separator: " ")
@@ -1199,7 +1221,8 @@ extension ChatStore {
         defer { isRestoring = false }
         do {
             guard let credential = try await keychain.read(), self.client == nil, !isSigningIn else { return }
-            let client = try MattermostClient(server: DesktopLogin.server, token: credential.token)
+            let client = try MattermostClient(server: credential.server, token: credential.token)
+            selectWorkspace(for: credential.server)
             if let cached = try disk?.load(credential.account) {
                 apply(cached, client: client)
                 startServices(client)
@@ -1224,7 +1247,7 @@ extension ChatStore {
         }
         if self.client !== client || reactions.userID != me.id {
             presence.reset()
-            reactions = ReactionState(userID: me.id)
+            reactions = ReactionState(userID: me.id, preferencesID: accountPrefix + me.id)
         }
         self.client = client
         users[me.id] = me

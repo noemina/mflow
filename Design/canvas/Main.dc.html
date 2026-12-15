@@ -19,7 +19,7 @@ button{font:inherit;cursor:pointer}
 <nav aria-label="Conversations" style="flex: 1 1 250px; box-sizing: border-box; margin: 10px; border-radius: 22px; background: rgba(255,255,255,.58); backdrop-filter: blur(30px) saturate(180%); border: 1px solid rgba(255,255,255,.75); box-shadow: 0 0 0 .5px rgba(0,0,0,.10), 0 10px 30px rgba(0,0,0,.10), inset 0 1px 0 rgba(255,255,255,.9); padding: 16px 10px; display: flex; flex-direction: column; gap: 14px">
 <div style="display: flex; align-items: center; gap: 7px; padding: 0 6px">
 <span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #EC6A5E"></span><span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #F4BF4F"></span><span aria-hidden="true" style="width: 12px; height: 12px; border-radius: 50%; background: #61C554"></span>
-<strong style="margin-left: 10px; font-size: 13px; flex: 1">CERN Mattermost</strong>
+<strong style="margin-left: 10px; font-size: 13px; flex: 1">Mattermost</strong>
 <button type="button" aria-label="New message" style="border: 0; background: transparent; padding: 4px; color: #3F464B"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l-4 1z"/></svg></button>
 </div>
 <a href="Palette.dc.html" style="display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border-radius: 999px; background: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.8); box-shadow: inset 0 0 0 .5px rgba(0,0,0,.10); font-size: 13px; color: #5F6368; text-decoration: none"><span style="flex: 1">Jump to…</span><span style="font-size: 11px">⌘K</span></a>
@@ -136,10 +136,10 @@ button{font:inherit;cursor:pointer}
 </div>
 </section>
 
-<section aria-label="Thread in acts-developers" style="background: #FFFFFF; border: 1px solid rgba(0,0,0,.07); border-radius: 22px; box-shadow: 0 1px 2px rgba(0,0,0,.05), 0 8px 24px rgba(0,0,0,.05); padding: 14px 16px; display: flex; flex-direction: column; gap: 12px">
+<section aria-label="Thread in core-developers" style="background: #FFFFFF; border: 1px solid rgba(0,0,0,.07); border-radius: 22px; box-shadow: 0 1px 2px rgba(0,0,0,.05), 0 8px 24px rgba(0,0,0,.05); padding: 14px 16px; display: flex; flex-direction: column; gap: 12px">
 <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
 <strong style="font-size: 14px">GX2F convergence on short tracks</strong>
-<span style="font-size: 11px; font-weight: 600; color: #3F464B; background: #EEF1F2; border-radius: 5px; padding: 2px 7px">Thread · # acts-developers</span>
+<span style="font-size: 11px; font-weight: 600; color: #3F464B; background: #EEF1F2; border-radius: 5px; padding: 2px 7px">Thread · # core-developers</span>
 <span style="font-size: 12px; color: #5F6368; flex: 1">3 new replies</span>
 <button type="button" style="border: 1px solid rgba(255,255,255,.8); border-radius: 999px; background: rgba(255,255,255,.62); backdrop-filter: blur(20px) saturate(180%); box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 2px 8px rgba(0,0,0,.08), inset 0 1px 0 rgba(255,255,255,.9); color: #1D1D1F; padding: 7px 14px; font-size: 12px">Mark read · E</button>
 </div>
@@ -232,8 +232,8 @@ mk('drafts', 'nav', 'Drafts', '', { d: 'M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l
 mk('saved', 'nav', 'Saved', '', { d: 'M6 4h12v16l-6-4-6 4V4z' }) ] },
 { title: 'Following', note: 'all messages', hasTitle: true, items: [
 mk('perf', 'hash', 'tracking-performance', '16', { href: 'Channel.dc.html' }),
-mk('acts', 'hash', 'acts-developers', '', {}),
-mk('plots', 'lock', 'id-cp-plots', '', {}) ] },
+mk('core', 'hash', 'core-developers', '', {}),
+mk('plots', 'lock', 'quality-plots', '', {}) ] },
 { title: 'Direct messages', note: '', hasTitle: true, items: [
 mk('lena', 'dm', 'Lena Hoffmann', '3', { ini: 'LH', av: '#7C3AED' }),
 mk('marco', 'dm', 'Marco Rossi', '', { ini: 'MR', av: '#0369A1' }),
@@ -241,7 +241,7 @@ mk('aiko', 'dm', 'Aiko Tanaka', '', { ini: 'AT', av: '#BE185D' }),
 mk('grp', 'dm', 'Jonas, Priya, Tomás', '', { ini: '3', av: '#4338CA' }) ] },
 { title: 'Channels', note: 'mentions only', hasTitle: true, items: [
 mk('gen', 'hash', 'general-software', '1', { mention: true }),
-mk('ci', 'hash', 'acts-ci', '', {}),
+mk('ci', 'hash', 'core-ci', '', {}),
 mk('gx2f', 'hash', 'gx2f', '', {}),
 mk('geo', 'hash', 'detector-geometry', '', {}),
 mk('town', 'hash', 'town-square', '', {}),

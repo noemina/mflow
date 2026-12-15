@@ -76,8 +76,11 @@ enum CachedScrollFixture {
 
     static func workloads() throws -> [(String, [MMPost])] {
         let root = URL.applicationSupportDirectory.appending(path: "MFlow/Workspaces")
-        let sources = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "sqlite" }.sorted { $0.path < $1.path }
+        let entries = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        let scoped = try entries.filter { $0.lastPathComponent.hasPrefix("server-") }.flatMap {
+            try FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)
+        }
+        let sources = (entries + scoped).filter { $0.pathExtension == "sqlite" }.sorted { $0.path < $1.path }
         let groups = sources.flatMap(read)
         // Four recent contiguous blocks per workload, preserving order within each.
         let blocks = groups.filter { $0.count >= 25 }.map { Array($0.suffix(25)) }

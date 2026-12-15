@@ -103,19 +103,19 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func update(_ store: ChatStore) {
-        guard let user = store.user else { return }
+        guard let account = store.localAccount else { return }
         if !store.channels.isEmpty && !pendingActions.isEmpty {
             let pending = pendingActions
             pendingActions.removeAll()
             Task {
-                for action in pending where action.account == store.user?.id { await perform(action, in: store) }
+                for action in pending where action.account == store.localAccount { await perform(action, in: store) }
             }
         }
         let count = store.inbox.conversationCount
         NSApp.dockTile.badgeLabel = store.inbox.settings.showBadge && count > 0 ? String(count) : nil
         statusItem?.button?.title = count == 0 ? "" : " " + String(count)
-        if store.inbox.settings.notificationsEnabled, authorizedAccount != user.id {
-            authorizedAccount = user.id
+        if store.inbox.settings.notificationsEnabled, authorizedAccount != account {
+            authorizedAccount = account
             Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) }
         }
         let channels = store.channels, recent = store.recentThreads, lastThreads = store.lastThreads
@@ -131,11 +131,11 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
                                            latestThread: threads.first?.id, latestThreadTitle: threads.first?.title,
                                            slug: channel.name, threads: Array(threads.prefix(20)))
             }
-            try? TransferMailbox.writeDirectory(TransferDirectory(accountID: user.id, unread: count, destinations: destinations))
+            try? TransferMailbox.writeDirectory(TransferDirectory(accountID: account, unread: count, destinations: destinations))
             let jobs = Self.pendingSubmissions()
             guard !jobs.isEmpty else { return }
             Task { @MainActor in
-                for id in jobs where store.user?.id == user.id { await self.deliver(id) }
+                for id in jobs where store.localAccount == account { await self.deliver(id) }
             }
         }
     }
@@ -182,7 +182,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func notify(pending: [MMPost], store: ChatStore) async {
-        guard store.inbox.settings.notificationsEnabled, !pending.isEmpty, let me = store.user else { return }
+        guard store.inbox.settings.notificationsEnabled, !pending.isEmpty, let me = store.user, let account = store.localAccount else { return }
         let focus = await MFlowFocusFilter.activeMode(fallback: store.inbox.settings.focusMode)
         for post in pending {
             guard let channel = store.channel(withID: post.channelID), !offered.contains(post.id),
@@ -198,12 +198,12 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
             content.targetContentIdentifier = (direct ? "direct." : "channel.") + key
             content.title = focus == .hideText ? "MFlow" : (item?.title ?? channel.workspaceTitle)
             content.body = focus == .hideText ? "New message" : (post.message.isEmpty ? (post.files.first?.name ?? "New attachment") : post.message)
-            content.userInfo = ["account": me.id, "item": key, "channel": post.channelID, "post": post.id,
+            content.userInfo = ["account": account, "item": key, "channel": post.channelID, "post": post.id,
                                 "root": post.rootID, "file": post.files.first?.id ?? ""]
             if focus != .hideText, let file = post.files.first,
                let imageURL = await store.attachments.notificationImage(for: file),
                let attachment = try? UNNotificationAttachment(identifier: file.id, url: imageURL) { content.attachments = [attachment] }
-            guard store.inbox.settings.notificationsEnabled, store.user?.id == me.id else { return }
+            guard store.inbox.settings.notificationsEnabled, store.localAccount == account else { return }
             guard !offered.contains(post.id) else { continue }
             offered.insert(post.id)
             try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: post.id, content: content, trigger: nil))
@@ -234,7 +234,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func perform(_ request: NotificationAction, in store: ChatStore) async {
-        guard store.user?.id == request.account, store.channels.contains(where: { $0.id == request.channel }) else { return }
+        guard store.localAccount == request.account, store.channels.contains(where: { $0.id == request.channel }) else { return }
         let root = request.root.flatMap { $0.isEmpty ? nil : $0 }
         switch request.action {
         case "reply":
@@ -275,7 +275,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func deliver(_ id: UUID) async {
-        guard let store, let user = store.user, !store.channels.isEmpty, processing.insert(id).inserted else { return }
+        guard let store, let account = store.localAccount, !store.channels.isEmpty, processing.insert(id).inserted else { return }
         defer { processing.remove(id) }
         guard let folder = try? TransferMailbox.jobFolder(id),
               !FileManager.default.fileExists(atPath: folder.appending(path: "result.json").path),
@@ -284,7 +284,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
         let key = "transfer-" + id.uuidString
         defer { store.attachments.removeStaged(store.attachments.staged(for: key), for: key) }
         do {
-            guard job.accountID == user.id, store.channels.contains(where: { $0.id == job.destination }) else {
+            guard job.accountID == account, store.channels.contains(where: { $0.id == job.destination }) else {
                 throw TransferFailure("This conversation is unavailable under the current account.")
             }
             let marker = folder.appending(path: "delivering")
@@ -298,7 +298,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
             try Data().write(to: marker, options: .withoutOverwriting)
             let files = try TransferMailbox.attachments(for: job)
             try await store.attachments.stage(urls: files, for: key)
-            guard store.user?.id == user.id else { throw CancellationError() }
+            guard store.localAccount == account else { throw CancellationError() }
             let post = try await store.submit(text: job.message, channelID: job.destination, rootID: job.thread, key: key, id: id.uuidString)
             try TransferMailbox.finish(job, receipt: .init(success: true, message: post.id == post.pendingPostID ? "Queued for delivery" : "Posted to Mattermost"))
         } catch {

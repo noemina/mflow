@@ -90,12 +90,13 @@ final class ChatStoreTests: XCTestCase {
     @MainActor
     func testMessagePermalinkDetectionAndImageFallback() throws {
         let id = "abcdefghijklmnopqrstuvwxyz"
-        let link = "https://mattermost.web.cern.ch/ops/pl/" + id
-        XCTAssertEqual(MessagePermalink.ids(in: "See [this](\(link)) or \(link)."), [id])
-        XCTAssertEqual(MessagePermalink.ids(in: "`\(link)`"), [])
-        XCTAssertEqual(MessagePermalink.ids(in: link.replacingOccurrences(of: ".ch/", with: ".ch.invalid/")), [])
-        XCTAssertEqual(MessagePermalink.ids(in: link + "/more"), [])
-        XCTAssertEqual(MessagePermalink.ids(in: link.replacingOccurrences(of: "/ops/", with: "/_redirect/")), [id])
+        let server = URL(string: "https://chat.example.org")!
+        let link = server.absoluteString + "/ops/pl/" + id
+        XCTAssertEqual(MessagePermalink.ids(in: "See [this](\(link)) or \(link).", server: server), [id])
+        XCTAssertEqual(MessagePermalink.ids(in: "`\(link)`", server: server), [])
+        XCTAssertEqual(MessagePermalink.ids(in: link.replacingOccurrences(of: ".org/", with: ".org.invalid/"), server: server), [])
+        XCTAssertEqual(MessagePermalink.ids(in: link + "/more", server: server), [])
+        XCTAssertEqual(MessagePermalink.ids(in: link.replacingOccurrences(of: "/ops/", with: "/_redirect/"), server: server), [id])
         let image = MessageInline.attributed("![Bird GIF](https://example.org/bird.gif)")
         XCTAssertEqual(image.runs.first?.link?.absoluteString, "https://example.org/bird.gif")
         XCTAssertTrue(InboxStore.isCancellation(URLError(.cancelled)))
@@ -139,18 +140,18 @@ final class ChatStoreTests: XCTestCase {
         let decoder = JSONDecoder()
         let me = try decoder.decode(MMUser.self, from: Data(#"{"id":"me","username":"sam"}"#.utf8))
         func channel(_ id: String, team: String, slug: String, type: String = "O") throws -> MMChannel {
-            let values: [String: Any] = ["id": id, "team_id": team, "teamDisplayName": "Physics",
+            let values: [String: Any] = ["id": id, "team_id": team, "teamDisplayName": "Engineering",
                                          "teamSlug": slug, "type": type, "name": id,
                                          "display_name": "General", "last_post_at": 0]
             return try decoder.decode(MMChannel.self, from: JSONSerialization.data(withJSONObject: values))
         }
         let store = ChatStore()
-        let channels = try [channel("one", team: "a", slug: "atlas"), channel("two", team: "b", slug: "cms"),
-                            channel("three", team: "a", slug: "atlas"), channel("dm", team: "", slug: "", type: "D")]
+        let channels = try [channel("one", team: "a", slug: "alpha"), channel("two", team: "b", slug: "beta"),
+                            channel("three", team: "a", slug: "alpha"), channel("dm", team: "", slug: "", type: "D")]
         store.apply(WorkspaceSnapshot(user: me, channels: channels), client: try client(steps: []))
         store.select("two")
-        XCTAssertEqual(store.workspaceTeams, [WorkspaceTeam(id: "a", name: "Physics (atlas)"),
-                                               WorkspaceTeam(id: "b", name: "Physics (cms)")])
+        XCTAssertEqual(store.workspaceTeams, [WorkspaceTeam(id: "a", name: "Engineering (alpha)"),
+                                               WorkspaceTeam(id: "b", name: "Engineering (beta)")])
         let team = try XCTUnwrap(store.workspaceTeams.first)
         store.requestTeamRead(team)
         XCTAssertEqual(store.teamReadRequest?.teamIDs, [team.id])
@@ -570,22 +571,48 @@ final class ChatStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testSameUserOnDifferentServersHasSeparateDraftsAndTransferIdentity() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let me = ["id": "sam", "username": "sam"]
+        let first = try client(steps: [Step("GET", "users/me", me), Step("GET", "users/me", me)])
+        let second = try client(steps: [Step("GET", "users/me", me)])
+        func open(_ client: MattermostClient) async throws -> ChatStore {
+            let store = ChatStore(disk: WorkspaceDisk(root: root),
+                                  attachments: AttachmentStore(cacheRoot: root, supportRoot: root))
+            store.selectWorkspace(for: client.server)
+            try await store.connect(client)
+            return store
+        }
+        let original = try await open(first)
+        original.setDraftText("First server only", in: "c1")
+        try original.saveNow()
+        let other = try await open(second)
+        XCTAssertNotEqual(original.localAccount, other.localAccount)
+        XCTAssertEqual(other.draftText(in: "c1"), "")
+        let restored = try await open(first)
+        XCTAssertEqual(restored.localAccount, original.localAccount)
+        XCTAssertEqual(restored.draftText(in: "c1"), "First server only")
+    }
+
+    @MainActor
     func testSignedHostReadsUpdatesAndClearsItsKeychainEntry() async throws {
         let keychain = SessionKeychain(service: "com.paulgessinger.MFlow.tests." + UUID().uuidString)
         addTeardownBlock { try await keychain.clear() }
         let initial = try await keychain.read()
         XCTAssertNil(initial)
-        try await keychain.save(.init(account: "fixture", token: "first"))
-        try await keychain.save(.init(account: "fixture", token: "updated"))
+        try await keychain.save(.init(server: URL(string: "https://chat.example.org")!, account: "fixture", token: "first"))
+        try await keychain.save(.init(server: URL(string: "https://chat.example.org")!, account: "fixture", token: "updated"))
         let stored = try await keychain.read()
         XCTAssertEqual(stored?.token, "updated")
+        XCTAssertEqual(stored?.server.host, "chat.example.org")
         try await keychain.clear()
         let cleared = try await keychain.read()
         XCTAssertNil(cleared)
     }
 
     func testTransferDestinationAcceptsChannelSlugsAndExplicitIDs() {
-        let target = TransferDestination(id: "c1", name: "Tracking Performance", team: "CERN", latestThread: nil,
+        let target = TransferDestination(id: "c1", name: "Tracking Performance", team: "Engineering", latestThread: nil,
                                          latestThreadTitle: nil, slug: "tracking-performance")
         XCTAssertTrue(target.matches("#tracking-performance"))
         XCTAssertTrue(target.matches("tracking performance"))
@@ -601,7 +628,7 @@ final class ChatStoreTests: XCTestCase {
         let source = scratch.appending(path: "Z+jets.txt")
         let bytes = Data("Fixture payload".utf8)
         try bytes.write(to: source)
-        let channel = TransferDestination(id: "c1", name: "Tracking", team: "CERN", latestThread: "root", latestThreadTitle: "Fit")
+        let channel = TransferDestination(id: "c1", name: "Tracking", team: "Engineering", latestThread: "root", latestThreadTitle: "Fit")
         let directory = TransferDirectory(accountID: "fixture", unread: 1, destinations: [channel])
         let id = try TransferMailbox.submit(files: [source], directory: directory, channel: channel, thread: "root", message: "Plot", in: scratch)
         let folder = try TransferMailbox.jobFolder(id, in: scratch)

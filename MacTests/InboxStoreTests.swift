@@ -389,10 +389,10 @@ final class InboxStoreTests: XCTestCase {
         let me = try user()
         let room = try channel("c")
         let member = try membership(room.id, level: .muted)
-        let posts = [post("ordinary", text: "Running", time: 3), post("important", text: "@sam LHCb @here", time: 4)]
+        let posts = [post("ordinary", text: "Running", time: 3), post("important", text: "@sam Orion @here", time: 4)]
         let item = try XCTUnwrap(InboxStore.channelItem(channel: room, member: member, posts: posts, user: me,
-                                                        keys: "LHCb", rule: .automatic, favorite: true, followedThreadIDs: []))
-        XCTAssertEqual(item.explanations, [.favorite, .mention, .keyword("LHCb"), .broadcast("@here")])
+                                                        keys: "Orion", rule: .automatic, favorite: true, followedThreadIDs: []))
+        XCTAssertEqual(item.explanations, [.favorite, .mention, .keyword("Orion"), .broadcast("@here")])
         XCTAssertEqual(item.posts, posts)
         let store = InboxStore()
         store.restore(InboxSnapshot(userID: me.id, memberships: [room.id: member], items: [item],
@@ -450,14 +450,14 @@ final class InboxStoreTests: XCTestCase {
 
     func testChannelFilterKeepsExactMentionsAndThreadOwnership() throws {
         let posts = [post("plain", text: "Unrelated", time: 7), post("old", text: "@sam", time: 2),
-                     post("keyword", text: "Detector LHCb is live.", time: 3),
+                     post("keyword", text: "Detector Orion is live.", time: 3),
                      post("similar", text: "Not @sam.smith or @samuel", time: 5),
                      post("direct", text: "Hi @Sam.", time: 4, root: "unfollowed"),
                      post("broadcast", text: "@here", time: 8), post("mine", text: "@sam", time: 9, author: "self"),
                      post("thread", text: "@sam please review", time: 6, root: "followed")]
         func item(_ level: InboxRule, _ type: String = "O") throws -> InboxItem? {
             try InboxStore.channelItem(channel: channel("c", type: type), member: membership("c", level: .mentions),
-                                       posts: posts, user: user(), keys: "LHCb", rule: level, followedThreadIDs: ["followed"])
+                                       posts: posts, user: user(), keys: "Orion", rule: level, followedThreadIDs: ["followed"])
         }
         let mentions = try XCTUnwrap(item(.mentions))
         XCTAssertEqual(mentions.posts.map(\.id), ["keyword", "direct", "broadcast"])

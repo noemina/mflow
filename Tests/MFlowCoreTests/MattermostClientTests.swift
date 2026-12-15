@@ -25,7 +25,7 @@ final class MattermostClientTests: XCTestCase {
         XCTAssertEqual(channels.map(\.displayName), ["Alex Chen", "Alex Chen, Jo Rivera", "Town Square", "Sam"])
         XCTAssertEqual(channels.map(\.type), ["D", "G", "O", "D"])
         XCTAssertEqual(channels[2].teamID, "team")
-        XCTAssertEqual(channels[2].teamDisplayName, "CERN Operations")
+        XCTAssertEqual(channels[2].teamDisplayName, "Site Operations")
         XCTAssertNil(channels[0].teamDisplayName)
     }
 
@@ -144,8 +144,8 @@ private final class MattermostFixture: URLProtocol {
         case ("GET", "/chat/api/v4/users/sam/teams"):
             if token == "Bearer limited" { return (503, ["message": "Teams unavailable"]) }
             return (200, [
-                ["id": "other", "display_name": "CERN Operations", "name": "different-team"],
-                ["id": "team", "display_name": "CERN Operations", "name": "ops"]
+                ["id": "other", "display_name": "Site Operations", "name": "different-team"],
+                ["id": "team", "display_name": "Site Operations", "name": "ops"]
             ])
         case ("GET", "/chat/api/v4/channels/open/timezones"):
             return (200, ["Europe/Zurich", "Asia/Tokyo"])

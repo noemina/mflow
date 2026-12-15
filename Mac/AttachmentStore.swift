@@ -197,7 +197,14 @@ final class AttachmentStore {
         disk = supportRoot.map { WorkspaceDisk(root: $0.appending(path: ".workspaces")) } ?? WorkspaceDisk()
     }
 
-    func useWorkspaceDisk(_ disk: WorkspaceDisk) {
+    private var serverDirectory: String?
+
+    private func scopedRoot(_ root: URL) -> URL {
+        serverDirectory.map { root.appending(component: $0, directoryHint: .isDirectory) } ?? root
+    }
+
+    func useWorkspaceDisk(_ disk: WorkspaceDisk, serverDirectory: String? = nil) {
+        self.serverDirectory = serverDirectory
         self.disk = disk
     }
 
@@ -235,7 +242,7 @@ final class AttachmentStore {
             catch { message = "Could not clean up old uploads. \(error.localizedDescription)" }
         }
         let session = generation
-        let cache = AttachmentCache(root: cacheRoot, accountID: accountID, onEviction: { [weak self] kind, id, url in
+        let cache = AttachmentCache(root: scopedRoot(cacheRoot), accountID: accountID, onEviction: { [weak self] kind, id, url in
             Task { @MainActor in
                 guard let self, self.generation == session else { return }
                 switch kind {
@@ -356,7 +363,7 @@ final class AttachmentStore {
 
     private var support: URL? {
         guard let accountID, Self.safeID(accountID) else { return nil }
-        return supportRoot.appending(component: accountID, directoryHint: .isDirectory)
+        return scopedRoot(supportRoot).appending(component: accountID, directoryHint: .isDirectory)
     }
 
     // The legacy JSON index used Staging/. Only the SQLite-owned directory is swept on open.

@@ -52,6 +52,7 @@ struct WorkspaceSnapshot: Codable, Sendable {
 }
 
 struct SessionCredential: Codable, Sendable {
+    let server: URL
     let account: String
     let token: String
 }
@@ -61,23 +62,35 @@ actor SessionKeychain {
     init(service: String = "com.paulgessinger.MFlow.session") { self.service = service }
     private var key: [String: Any] { [
         kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: service,
-        kSecAttrAccount as String: "mattermost.web.cern.ch"
+        kSecAttrService as String: service
     ] }
 
     func read() throws -> SessionCredential? {
         var query = key
         query[kSecReturnData as String] = true
+        query[kSecReturnAttributes as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         try check(status)
-        guard let data = result as? Data else { throw CocoaError(.coderReadCorrupt) }
-        return try JSONDecoder().decode(SessionCredential.self, from: data)
+        guard let item = result as? [String: Any], let data = item[kSecValueData as String] as? Data,
+              let host = item[kSecAttrAccount as String] as? String,
+              let server = DesktopLogin.serverURL(host) else { throw CocoaError(.coderReadCorrupt) }
+        // Older versions stored the host only in the Keychain account attribute.
+        struct Stored: Decodable { let server: URL?; let account: String; let token: String }
+        let stored = try JSONDecoder().decode(Stored.self, from: data)
+        if let origin = stored.server {
+            guard origin == server else { throw CocoaError(.coderReadCorrupt) }
+        } else {
+            UserDefaults.standard.set(server.absoluteString, forKey: "legacyWorkspaceServer")
+        }
+        return SessionCredential(server: server, account: stored.account, token: stored.token)
     }
 
     func save(_ credential: SessionCredential) throws {
-        let fields: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(credential)]
+        guard let host = credential.server.host else { throw URLError(.badURL) }
+        let fields: [String: Any] = [kSecAttrAccount as String: host,
+                                     kSecValueData as String: try JSONEncoder().encode(credential)]
         let status = SecItemUpdate(key as CFDictionary, fields as CFDictionary)
         if status == errSecItemNotFound {
             try check(SecItemAdd(key.merging(fields) { _, new in new } as CFDictionary, nil))
@@ -138,6 +151,10 @@ final class WorkspaceDisk: @unchecked Sendable {
 
     static let timelineCapacity = 40
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+
+    func scoped(to directory: String) -> WorkspaceDisk {
+        WorkspaceDisk(root: root.appending(component: directory, directoryHint: .isDirectory))
+    }
 
     init(root: URL = URL.applicationSupportDirectory.appending(path: "MFlow/Workspaces")) {
         self.root = root

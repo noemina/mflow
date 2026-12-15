@@ -65,7 +65,7 @@ $ mflow inbox --count
 <div style="border: 1px solid #DADDE0; border-radius: 20px; box-shadow: 0 6px 20px rgba(0,0,0,.12); padding: 12px; display: flex; flex-direction: column; gap: 10px; font-size: 13px">
 <div style="display: flex; align-items: center; gap: 10px"><svg aria-hidden="true" viewBox="0 0 60 44" width="60" height="44" style="flex: none; border: 1px solid #DADDE0; border-radius: 5px"><path d="M8 6V38H56" fill="none" stroke="#1D1D1F"/><path d="M10 12C22 30 34 34 54 35" fill="none" stroke="#B45309" stroke-width="2"/></svg><span><strong style="display: block">resolution_d0.pdf</strong><span style="font-size: 12px; color: #5F6368">1 page · will show inline as a plot</span></span></div>
 <label style="display: flex; align-items: center; gap: 8px; border: 1px solid #C9CDD1; border-radius: 999px; padding: 5px 8px; font-size: 12px; color: #5F6368">To<input aria-label="Send to" value="# tracking-performance" style="flex: 1; min-width: 0; border: 0; outline: 0; font: inherit; color: #1D1D1F"></label>
-<div style="display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px"><span style="background: #EEF1F2; border-radius: 6px; padding: 3px 8px">Lena Hoffmann</span><span style="background: #EEF1F2; border-radius: 6px; padding: 3px 8px"># acts-developers</span><span style="background: #EEF1F2; border-radius: 6px; padding: 3px 8px">Thread: slide 7 pulls</span></div>
+<div style="display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px"><span style="background: #EEF1F2; border-radius: 6px; padding: 3px 8px">Lena Hoffmann</span><span style="background: #EEF1F2; border-radius: 6px; padding: 3px 8px"># core-developers</span><span style="background: #EEF1F2; border-radius: 6px; padding: 3px 8px">Thread: slide 7 pulls</span></div>
 <button type="button" style="align-self: flex-end; border: 0; border-radius: 999px; background: #0A7285; color: #FFFFFF; padding: 6px 16px; font-size: 12px; font-weight: 600">Send</button>
 </div>
 </section>
@@ -85,7 +85,7 @@ $ mflow inbox --count
 <ul style="margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: #1D1D1F">
 <li>History, plots and PDF text are cached on disk; the Inbox opens instantly and works on a train</li>
 <li>Messages written offline queue and send on reconnect</li>
-<li>Session token in the Keychain: no CERN sign-in after every restart</li>
+<li>Session token in the Keychain: no sign-in after every restart</li>
 <li>Spotlight finds messages and text inside shared PDFs</li>
 <li>Live updates over WebSocket replace four-second polling</li>
 <li>Handoff-ready links: <code style="font-family: 'SF Mono', Menlo, monospace; font-size: 12px">mflow://</code> opens a message or thread</li>
@@ -120,8 +120,8 @@ mk('drafts', 'nav', 'Drafts', '', { d: 'M4 20l1-4L16.5 4.5a2.1 2.1 0 013 3L8 19l
 mk('saved', 'nav', 'Saved', '', { d: 'M6 4h12v16l-6-4-6 4V4z' }) ] },
 { title: 'Following', note: 'all messages', hasTitle: true, items: [
 mk('perf', 'hash', 'tracking-performance', '16', { href: 'Channel.dc.html' }),
-mk('acts', 'hash', 'acts-developers', '', {}),
-mk('plots', 'lock', 'id-cp-plots', '', {}) ] },
+mk('core', 'hash', 'core-developers', '', {}),
+mk('plots', 'lock', 'quality-plots', '', {}) ] },
 { title: 'Direct messages', note: '', hasTitle: true, items: [
 mk('lena', 'dm', 'Lena Hoffmann', '3', { ini: 'LH', av: '#7C3AED' }),
 mk('marco', 'dm', 'Marco Rossi', '', { ini: 'MR', av: '#0369A1' }),
@@ -129,7 +129,7 @@ mk('aiko', 'dm', 'Aiko Tanaka', '', { ini: 'AT', av: '#BE185D' }),
 mk('grp', 'dm', 'Jonas, Priya, Tomás', '', { ini: '3', av: '#4338CA' }) ] },
 { title: 'Channels', note: 'mentions only', hasTitle: true, items: [
 mk('gen', 'hash', 'general-software', '1', { mention: true }),
-mk('ci', 'hash', 'acts-ci', '', {}),
+mk('ci', 'hash', 'core-ci', '', {}),
 mk('gx2f', 'hash', 'gx2f', '', {}),
 mk('geo', 'hash', 'detector-geometry', '', {}),
 mk('town', 'hash', 'town-square', '', {}),
