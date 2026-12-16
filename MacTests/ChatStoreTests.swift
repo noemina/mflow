@@ -852,6 +852,18 @@ extension ChatStoreTests {
     }
 }
 
+private struct InlineGIFTestCache: InlineGIFCache {
+    private var entries: [URL: EmojiArtwork] = [:]
+
+    func artwork(for url: URL) -> EmojiArtwork? {
+        entries[url]
+    }
+
+    mutating func store(_ artwork: EmojiArtwork, for url: URL) {
+        entries[url] = artwork
+    }
+}
+
 private final class InlineGIFFixture: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -884,7 +896,8 @@ extension ChatStoreTests {
         XCTAssertFalse(NativeMessageCell.supports(post))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [InlineGIFFixture.self]
-        let loader = InlineGIFLoader(configuration: configuration)
+        // NSCache can evict the artwork between loads under memory pressure.
+        let loader = InlineGIFLoader(configuration: configuration, cache: InlineGIFTestCache())
         let artwork = try await loader.load(url)
         XCTAssertEqual(artwork.frames.count, 2)
         XCTAssertEqual(artwork.duration, 0.2, accuracy: 0.001)

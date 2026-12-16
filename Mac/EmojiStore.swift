@@ -393,23 +393,45 @@ struct EmojiChooser: View {
     }
 }
 
+protocol InlineGIFCache {
+    func artwork(for url: URL) -> EmojiArtwork?
+    mutating func store(_ artwork: EmojiArtwork, for url: URL)
+}
+
+private final class InlineGIFMemoryCache: InlineGIFCache {
+    private let cache = NSCache<NSURL, EmojiArtwork>()
+
+    init() {
+        cache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    func artwork(for url: URL) -> EmojiArtwork? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    func store(_ artwork: EmojiArtwork, for url: URL) {
+        cache.setObject(artwork, forKey: url as NSURL, cost: artwork.byteCount)
+    }
+}
+
 /// Only fetch direct GIF media from known providers. Never use the authenticated
 /// Mattermost session, follow redirects, or send cookies to the media host.
 actor InlineGIFLoader {
     static let shared = InlineGIFLoader()
     private static let limit = 8 * 1024 * 1024
-    private let cache = NSCache<NSURL, EmojiArtwork>()
+    private var cache: any InlineGIFCache
     private let session: URLSession
     private let decoder = EmojiDecoder()
 
-    init(configuration: URLSessionConfiguration = .ephemeral) {
+    init(configuration: URLSessionConfiguration = .ephemeral,
+         cache: sending any InlineGIFCache = InlineGIFMemoryCache()) {
+        self.cache = cache
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
         configuration.timeoutIntervalForResource = 20
         configuration.httpMaximumConnectionsPerHost = 3
         session = URLSession(configuration: configuration, delegate: MediaDelegate(), delegateQueue: nil)
-        cache.totalCostLimit = 64 * 1024 * 1024
     }
 
     nonisolated static func accepts(_ url: URL) -> Bool {
@@ -437,14 +459,14 @@ actor InlineGIFLoader {
 
     func load(_ url: URL) async throws -> EmojiArtwork {
         guard Self.accepts(url) else { throw URLError(.unsupportedURL) }
-        if let cached = cache.object(forKey: url as NSURL) { return cached }
+        if let cached = cache.artwork(for: url) { return cached }
         let (file, response) = try await session.download(from: url)
         defer { try? FileManager.default.removeItem(at: file) }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.limit
         else { throw URLError(.badServerResponse) }
         let result = try await decoder.decode(Data(contentsOf: file), inlineGIF: true)
-        cache.setObject(result, forKey: url as NSURL, cost: result.byteCount)
+        cache.store(result, for: url)
         return result
     }
 }
