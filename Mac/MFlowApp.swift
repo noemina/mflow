@@ -90,6 +90,7 @@ struct MFlowApp: App {
     @SceneBuilder private var workspaceWindows: some Scene {
         Window("MFlow", id: "inbox") {
             WorkspaceRoot(store: store, integration: integration)
+                .background { WorkspaceWindowAnchor(main: true) }
                 .modifier(WorkspaceStartup(store: store, integration: integration))
                 .onOpenURL { integration.handle($0) }
                 .onContinueUserActivity("com.apple.corespotlightitem") { activity in
@@ -101,19 +102,38 @@ struct MFlowApp: App {
         .defaultSize(width: 1240, height: 790)
         .defaultLaunchBehavior(.presented)
         WindowGroup("Conversation", id: "conversation", for: JumpRoute.self) { route in
-            Group {
+            ConversationWindow(store: store, route: route)
+                .frame(minWidth: 440, minHeight: 420)
+                .modifier(WorkspaceStartup(store: store, integration: integration))
+        }
+        .defaultSize(width: 880, height: 690)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+    }
+}
+
+private struct ConversationWindow: View {
+    let store: ChatStore
+    @Binding var route: JumpRoute?
+    @State private var ready = false
+
+    var body: some View {
+        ZStack {
+            if ready || route != nil {
                 if store.user != nil {
-                    WorkspaceSecondaryView(store: store, route: route.wrappedValue ?? .inbox, windowRoute: route)
+                    WorkspaceSecondaryView(store: store, route: route ?? .inbox, windowRoute: $route)
                         .attachmentPreview(store.attachments)
                         .environment(store.avatars)
                         .environment(store.emoji)
                 } else { SignInView(store: store) }
-            }
-            .frame(minWidth: 440, minHeight: 420)
-            .modifier(WorkspaceStartup(store: store, integration: integration))
+            } else { Color.clear }
         }
-        .defaultSize(width: 880, height: 690)
-        .defaultLaunchBehavior(.suppressed)
+        .background {
+            WorkspaceWindowAnchor(route: route) { restored in
+                if route == nil { route = restored }
+                ready = true
+            }
+        }
     }
 }
 
@@ -152,7 +172,12 @@ private struct WorkspaceStartup: ViewModifier {
             integration.openInbox = { openWindow(id: "inbox") }
             integration.start(store: store)
             UpdateCheck.shared.start()
-            Task { await store.start() }
+            Task {
+                await store.start()
+                guard !store.isRestoring, let account = store.localAccount else { return }
+                // Open a separate scene per saved frame, even for duplicate destinations.
+                WorkspaceWindows.shared.restore(account: account) { openWindow(id: "conversation") }
+            }
         }
     }
 }
@@ -181,7 +206,11 @@ private struct WorkspaceRoot: View {
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { try? WorkspaceIntegration.shared.store?.saveNow() }
+    func applicationWillTerminate(_ notification: Notification) {
+        guard let store = WorkspaceIntegration.shared.store else { return }
+        if let account = store.localAccount { WorkspaceWindows.shared.save(account: account) }
+        try? store.saveNow()
+    }
     func application(_ application: NSApplication, open urls: [URL]) {
         let files = urls.filter(\.isFileURL)
         if !files.isEmpty { WorkspaceIntegration.shared.presentShare(files) }

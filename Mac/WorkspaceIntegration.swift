@@ -141,6 +141,7 @@ final class WorkspaceIntegration: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func clear(account: String) {
+        WorkspaceWindows.shared.clear()
         authorizedAccount = nil
         offered = []
         pendingActions = []

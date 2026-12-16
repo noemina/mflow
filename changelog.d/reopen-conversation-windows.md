@@ -1,0 +1,1 @@
+- MFlow reopens conversation windows at their previous sizes and positions when you quit and relaunch.
