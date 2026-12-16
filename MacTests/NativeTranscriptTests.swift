@@ -53,10 +53,12 @@ final class NativeTranscriptTests: XCTestCase {
             return view.subviews.lazy.compactMap { findTable($0) }.first
         }
         let table = try XCTUnwrap(findTable(XCTUnwrap(window.contentView)))
-        func click(_ point: NSPoint, count: Int = 1) async throws {
+        func click(_ point: NSPoint, count: Int = 1, dragTo end: NSPoint? = nil) async throws {
             window.makeFirstResponder(nil)
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: table.convert(point, to: nil), modifierFlags: [],
+            let types: [NSEvent.EventType] = end == nil ? [.leftMouseDown, .leftMouseUp] : [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+            for type in types {
+                let location = type == .leftMouseDown ? point : end ?? point
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: table.convert(location, to: nil), modifierFlags: [],
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                     context: nil, eventNumber: 0, clickCount: count, pressure: 1))
                 NSApp.postEvent(event, atStart: false)
@@ -72,7 +74,14 @@ final class NativeTranscriptTests: XCTestCase {
         try await click(NSPoint(x: 65, y: table.rect(ofRow: 0).maxY - 12), count: 2)
         let selection = try XCTUnwrap(window.firstResponder as? NSTextView)
         XCTAssertFalse(selection === editor)
+        XCTAssertFalse(selection.isAutomaticTextReplacementEnabled)
+        XCTAssertFalse(selection === window.fieldEditor(false, for: nil), "Selection should not reconfigure the shared field editor")
         XCTAssertGreaterThan(selection.selectedRange().length, 0)
+        let y = table.rect(ofRow: 0).maxY - 12
+        try await click(NSPoint(x: 61, y: y), dragTo: NSPoint(x: 91, y: y))
+        let dragged = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertFalse(dragged === editor)
+        XCTAssertGreaterThan(dragged.selectedRange().length, 0)
         try await click(NSPoint(x: 45, y: table.rect(ofRow: 1).midY))
         XCTAssertTrue(window.firstResponder === editor, "Hosted message")
         try await click(NSPoint(x: table.bounds.maxX - 48, y: table.rect(ofRow: 1).midY))

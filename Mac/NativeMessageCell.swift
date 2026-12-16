@@ -13,7 +13,25 @@ final class NativeMessageCell: NSTableCellView {
     private static let leading = inset + 30 + 9
     private static let colors: [NSColor] = [.systemTeal, .systemPurple, .systemIndigo, .systemBlue, .systemPink, .systemBrown]
 
+    private final class MessageFieldCell: NSTextFieldCell {
+        // AppKit flushes pending replacements synchronously when focus returns
+        // to the composer. Keep those checks off read-only transcript text
+        // without changing the window's shared editor for editable fields.
+        private lazy var selectionEditor: NSTextView = {
+            let editor = NSTextView()
+            editor.isFieldEditor = true
+            editor.isAutomaticTextReplacementEnabled = false
+            return editor
+        }()
+
+        override func fieldEditor(for controlView: NSView) -> NSTextView? { selectionEditor }
+    }
+
     private final class MessageField: NSTextField {
+        override class var cellClass: AnyClass? {
+            get { MessageFieldCell.self }
+            set {}
+        }
         weak var composer: ComposerFocus?
 
         override func mouseDown(with event: NSEvent) {

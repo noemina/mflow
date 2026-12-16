@@ -1,0 +1,1 @@
+- Clicking message text to focus the composer avoids an unnecessary pause.
