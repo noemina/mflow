@@ -919,3 +919,71 @@ extension ChatStoreTests {
         XCTAssertEqual(try person(#"{"text":"Working","expires_at":"0001-01-01T00:00:00Z"}"#).customStatus?.text, "Working")
     }
 }
+
+extension ChatStoreTests {
+    @MainActor
+    func testAccountStatusChanges() async throws {
+        let connection = try client(steps: [
+            Step("POST", "users/status/ids", [["user_id": "me", "status": "online"]]),
+            Step("PUT", "users/me/status", ["user_id": "me", "status": "away"]),
+            Step("PUT", "users/me/status/custom", ["status": "OK"]),
+            Step("DELETE", "users/me/status/custom", ["message": "Unavailable"], status: 503),
+            Step("DELETE", "users/me/status/custom", ["status": "OK"])
+        ])
+        let store = try draftStore(connection)
+        let entry = store.presence.entry(for: "me", using: connection)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while entry.status == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(entry.status, .online)
+        try await store.setPresence(.away)
+        XCTAssertEqual(entry.status, .away)
+        let status = MMCustomStatus(emoji: "coffee", text: " On break ", expiresAt: Date(timeIntervalSince1970: 4102444800))
+        try await store.setCustomStatus(status)
+        XCTAssertEqual(store.users["me"]?.customStatus?.summary, "☕ On break")
+        let cached = try JSONDecoder().decode(MMUser.self, from: JSONEncoder().encode(store.user))
+        XCTAssertEqual(cached.customStatus, status)
+        do {
+            try await store.setCustomStatus(nil)
+            XCTFail("Expected a server error")
+        } catch {
+            XCTAssertEqual(store.user?.customStatus, status)
+        }
+        try await store.setCustomStatus(nil)
+        XCTAssertNil(store.user?.customStatus)
+        XCTAssertNil(store.users["me"]?.customStatus)
+        XCTAssertEqual(entry.status, .away)
+    }
+}
+
+extension ChatStoreTests {
+    @MainActor
+    func testStatusPresetsUseLocalMidnightOnSelection() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Zurich"))
+        // The spring daylight saving transition makes this local day 23 hours long.
+        let start = try Date("2026-03-28T23:00:00Z", strategy: .iso8601)
+        let midnight = try Date("2026-03-29T22:00:00Z", strategy: .iso8601)
+        let presets = StatusPreset.defaults
+        XCTAssertEqual(presets.map(\.name), ["Telework today", "Vacation today"])
+        XCTAssertEqual(presets.map(\.emoji), ["house", "palm_tree"])
+        for preset in presets {
+            let draft = preset.status(now: start, calendar: calendar)
+            XCTAssertEqual(draft.text, preset.name)
+            XCTAssertEqual(draft.expiresAt, midnight)
+            XCTAssertEqual(preset.status(now: midnight, calendar: calendar).expiresAt, midnight.addingTimeInterval(86400))
+        }
+    }
+
+    @MainActor
+    func testCustomStatusPresetRoundTrip() throws {
+        var preset = StatusPreset(name: "Break", emoji: "coffee", message: "Stepped out", duration: .oneHour)
+        let data = try JSONEncoder().encode([preset])
+        XCTAssertEqual(try JSONDecoder().decode([StatusPreset].self, from: data), [preset])
+        let now = Date.now
+        XCTAssertEqual(preset.status(now: now).expiresAt, now.addingTimeInterval(3600))
+        preset.duration = .fourHours
+        XCTAssertEqual(preset.status(now: now).expiresAt, now.addingTimeInterval(14400))
+        preset.duration = .never
+        XCTAssertNil(preset.status().expiresAt)
+    }
+}

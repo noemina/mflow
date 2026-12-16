@@ -311,6 +311,7 @@ struct ConversationView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.attachmentWindow) private var attachmentWindow
     @State private var palette = false
+    @State private var editingStatus = false
     @State private var composing = false
     @State private var creatingChannel = false
     @State private var signOut = SignOutPrompt()
@@ -513,9 +514,14 @@ struct ConversationView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let user = store.user {
                 HStack(spacing: 9) {
-                    WorkspaceAvatar(name: user.displayName, id: user.id, size: 26, user: user.id)
+                    AccountStatusButton(store: store, user: store.users[user.id] ?? user, editing: $editingStatus).id(user.id)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(verbatim: user.displayName).fontWeight(.medium).authorLink(user.id).lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(verbatim: user.displayName).fontWeight(.medium).authorLink(user.id).lineLimit(1)
+                            TimelineView(.everyMinute) { _ in
+                                CustomStatusBadge(person: store.users[user.id] ?? user)
+                            }
+                        }
                         Text(store.teamReadStatus ?? connectionDescription).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             .task(id: store.teamReadStatus) {
                                 guard let status = store.teamReadStatus else { return }
@@ -529,7 +535,11 @@ struct ConversationView: View {
                         .buttonStyle(.borderless).accessibilityLabel("Settings").help("Settings")
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9).background(.bar)
-                .contextMenu { Button("Sign Out…", action: requestSignOut) }
+                .contextMenu {
+                    Button("Set Status…") { editingStatus = true }
+                        .disabled(store.isOffline || store.client == nil)
+                    Button("Sign Out…", action: requestSignOut)
+                }
             }
         }
     }

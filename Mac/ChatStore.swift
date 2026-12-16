@@ -372,6 +372,23 @@ final class ChatStore {
     private(set) var users: [String: MMUser] = [:]
     @ObservationIgnored private var profileChecks: [String: Date] = [:]
 
+    func setPresence(_ status: MMPresence) async throws {
+        guard let client, let id = user?.id, !isOffline else { throw URLError(.notConnectedToInternet) }
+        let updated = try await client.setPresence(status, userID: id)
+        guard self.client === client, user?.id == id else { return }
+        presence.update(id, updated)
+    }
+
+    func setCustomStatus(_ status: MMCustomStatus?) async throws {
+        guard let client, let id = user?.id, !isOffline else { throw URLError(.notConnectedToInternet) }
+        try await client.setCustomStatus(status, userID: id)
+        guard self.client === client, let user, user.id == id else { return }
+        self.user = user.settingCustomStatus(status)
+        users[id] = (users[id] ?? user).settingCustomStatus(status)
+        changes.users = true
+        scheduleSave()
+    }
+
     // Older workspace snapshots have names but no profile fields.
     func refreshedProfile(_ person: MMUser) async -> MMUser {
         guard let client, !isOffline else { return person }
@@ -1476,6 +1493,7 @@ extension ChatStore {
         case "user_updated":
             if let profile = event.updatedUser, users[profile.id] != nil || inbox.authors[profile.id] != nil {
                 users[profile.id] = profile
+                if user?.id == profile.id { user = user?.settingCustomStatus(profile.customStatus) }
                 changes.users = true
                 scheduleSave()
             }

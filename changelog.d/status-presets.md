@@ -1,0 +1,1 @@
+- Choose Telework today or Vacation today to fill in an editable status that clears at local midnight, or create your own presets for each account on this Mac.

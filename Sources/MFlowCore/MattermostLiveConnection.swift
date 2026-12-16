@@ -105,6 +105,22 @@ public enum MMPresence: String, Decodable, Sendable {
 }
 
 extension MattermostClient {
+    public func setPresence(_ status: MMPresence, userID: String) async throws -> MMPresence {
+        struct Response: Decodable { let status: MMPresence }
+        let body = try JSONEncoder().encode(["user_id": userID, "status": status.rawValue])
+        let data = try await request(["users", userID, "status"], method: "PUT", body: body)
+        return try decode(Response.self, from: data).status
+    }
+
+    public func setCustomStatus(_ status: MMCustomStatus?, userID: String) async throws {
+        let path = ["users", userID, "status", "custom"]
+        if let status {
+            _ = try await request(path, method: "PUT", body: JSONEncoder().encode(status))
+        } else {
+            _ = try await request(path, method: "DELETE")
+        }
+    }
+
     public func statuses(for ids: [String]) async throws -> [String: MMPresence] {
         struct Status: Decodable {
             let user_id: String

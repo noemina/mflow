@@ -420,6 +420,7 @@ private final class ReadReceiptTransport: URLProtocol {
         case let path where path.hasPrefix("/api/v4/users/me/teams/lab/threads/post1/read/"):
             Self.states.withLock { $0[host]?.threadReceipts.append(url.lastPathComponent) }
             json = ["status": "OK"]
+        case "/api/v4/users/status/ids": json = [["user_id": "me", "status": "online"]]
         case "/api/v4/users/ids": json = [["id": "peer", "username": "martha"], ["id": "other", "username": "nina"]]
         case "/api/v4/users/me/channels/science/posts/unread":
             json = ["order": ["post3"], "posts": ["post3": Self.post(3)]]

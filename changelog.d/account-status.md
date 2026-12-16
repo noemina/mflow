@@ -1,0 +1,1 @@
+- Click your sidebar avatar to change your availability or set a custom status with an emoji, message, and optional expiration.

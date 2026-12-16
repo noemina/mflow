@@ -7,6 +7,12 @@ public struct MMCustomStatus: Codable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey { case emoji, text, expiresAt = "expires_at", duration }
 
+    public init(emoji: String, text: String, expiresAt: Date? = nil) {
+        self.emoji = emoji
+        self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.expiresAt = expiresAt
+    }
+
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         emoji = try fields.decodeIfPresent(String.self, forKey: .emoji)?.trimmingCharacters(in: CharacterSet(charactersIn: ": ")) ?? ""
@@ -36,12 +42,13 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
     public let isBot: Bool?
     public let roles: String?
     private let timezone: [String: String]?
-    private let props: ProfileProps?
+    private var props: ProfileProps?
 
     // Mattermost nests a JSON string inside props. Ignore malformed statuses and
     // avoid retaining unrelated properties in the local profile cache.
     private struct ProfileProps: Codable, Hashable, Sendable {
         let status: MMCustomStatus?
+        init(status: MMCustomStatus) { self.status = status }
         enum CodingKeys: String, CodingKey { case status = "customStatus" }
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -52,6 +59,12 @@ public struct MMUser: Codable, Identifiable, Hashable, Sendable {
             var fields = encoder.container(keyedBy: CodingKeys.self)
             if let status { try fields.encode(String(decoding: JSONEncoder().encode(status), as: UTF8.self), forKey: .status) }
         }
+    }
+
+    public func settingCustomStatus(_ status: MMCustomStatus?) -> Self {
+        var copy = self
+        copy.props = status.map(ProfileProps.init(status:))
+        return copy
     }
 
     public var customStatus: MMCustomStatus? {
