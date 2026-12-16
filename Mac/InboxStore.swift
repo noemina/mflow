@@ -215,10 +215,16 @@ final class InboxStore {
         }
     }
     private(set) var snapshot = InboxSnapshot() {
-        didSet { unreadByChannel = nil; threadRepliesByChannel = nil; visibleCounts = nil }
+        didSet { unreadByChannel = nil; sidebarCounts = nil; visibleCounts = nil }
     }
     @ObservationIgnored private var unreadByChannel: [String: Int]?
-    @ObservationIgnored private var threadRepliesByChannel: [String: Int]?
+    private struct SidebarCounts {
+        var roots = 0
+        var replies = 0
+        var followedReplies = 0
+        var threadMentions = 0
+    }
+    @ObservationIgnored private var sidebarCounts: [String: SidebarCounts]?
     private struct VisibleCounts {
         var messages = 0
         var conversations = 0
@@ -275,15 +281,58 @@ final class InboxStore {
     func hasSession(_ client: MattermostClient) -> Bool { self.client === client }
     var skimChannels: [MMChannel] { snapshot.skim }
     var followedThreads: [MMFollowedThread] { snapshot.threads.values.sorted { $0.lastReplyAt > $1.lastReplyAt } }
-    func unreadThreadReplies(in channel: MMChannel) -> Int {
+    private func countsForSidebar(in channel: MMChannel) -> SidebarCounts {
         let state = snapshot
-        if threadRepliesByChannel == nil {
-            threadRepliesByChannel = state.threads.values.reduce(into: [:]) { counts, thread in
-                counts[thread.post.channelID, default: 0] += state.unreadReplyCount(thread)
+        if sidebarCounts == nil {
+            var counts = [String: SidebarCounts]()
+            var seen = Set<String>()
+            var repliesByRoot = [String: Int]()
+            for item in state.items {
+                for post in item.posts where seen.insert(post.id).inserted {
+                    if post.rootID.isEmpty {
+                        counts[item.channel.id, default: SidebarCounts()].roots += 1
+                    } else {
+                        counts[item.channel.id, default: SidebarCounts()].replies += 1
+                        repliesByRoot[post.rootID, default: 0] += 1
+                    }
+                }
             }
+            for thread in state.threads.values {
+                let id = thread.post.channelID
+                let unread = state.unreadReplyCount(thread)
+                counts[id, default: SidebarCounts()].followedReplies += unread
+                // A thread card may be partial or missing. Only add replies it hasn't covered.
+                counts[id, default: SidebarCounts()].replies += max(0, unread - repliesByRoot[thread.id, default: 0])
+                counts[id, default: SidebarCounts()].threadMentions += min(unread, thread.unreadMentions ?? 0)
+            }
+            sidebarCounts = counts
         }
-        return threadRepliesByChannel?[channel.id] ?? 0
+        return sidebarCounts?[channel.id] ?? SidebarCounts()
     }
+
+    func unreadThreadReplies(in channel: MMChannel) -> Int {
+        countsForSidebar(in: channel).followedReplies
+    }
+
+    func sidebarUnread(in channel: MMChannel) -> (total: Int, replies: Int, mentions: Int) {
+        let counts = countsForSidebar(in: channel)
+        let member = memberships[channel.id]
+        let mentions = if snapshot.collapsed, let roots = member?.mentionCountRoot {
+            roots + counts.threadMentions
+        } else {
+            max(member?.mentionCount ?? 0, counts.threadMentions)
+        }
+        if snapshot.hasLoadedMemberships, Self.isDirect(channel) || effectiveRule(for: channel) == .all {
+            return (counts.roots + counts.replies, counts.replies, mentions)
+        }
+        let rootsOnly = snapshot.collapsed && !Self.isDirect(channel)
+            && member?.msgCountRoot != nil && channel.totalMsgCountRoot != nil
+        let unread = member?.unread(in: channel, collapsed: rootsOnly) ?? 0
+        let replies = counts.followedReplies
+        // Legacy membership totals can already include replies.
+        return (rootsOnly ? unread + replies : max(unread, replies), replies, mentions)
+    }
+
     var items: [InboxItem] {
         snapshot.items.filter { (snapshot.snoozed[$0.id] ?? .distantPast) <= .now }.sorted {
             if settings.directFirst, ($0.kind == .direct) != ($1.kind == .direct) { return $0.kind == .direct }
@@ -828,6 +877,7 @@ final class InboxStore {
             }
             if channel.teamID.isEmpty ? directTeam != nil : successfulTeams.contains(team) {
                 thread.unreadReplies = 0
+                thread.unreadMentions = 0
                 state.threads[id] = thread
                 if channel.teamID.isEmpty { state.threadTeams[id] = directTeam }
             } else if thread.unreadReplies > 0 { unreadThreads[id] = thread }
@@ -1137,6 +1187,7 @@ final class InboxStore {
             }
             if let rootID {
                 snapshot.threads[rootID]?.unreadReplies = remaining.count
+                if remaining.isEmpty { snapshot.threads[rootID]?.unreadMentions = 0 }
                 snapshot.threads[rootID]?.lastViewedAt = through
             } else {
                 snapshot.skim.removeAll { $0.id == channel.id }
@@ -1261,6 +1312,7 @@ final class InboxStore {
                     let restoredCount = snapshot.items.first { $0.id == item.id }?.unreadCount ?? thread.unreadReplies
                     snapshot.threads[thread.id]?.lastViewedAt = thread.lastViewedAt
                     snapshot.threads[thread.id]?.unreadReplies = restoredCount
+                    snapshot.threads[thread.id]?.unreadMentions = thread.unreadMentions
                 } else if var member = undo.member {
                     member.notifyProps = memberships[item.channel.id]?.notifyProps ?? member.notifyProps
                     snapshot.memberships[item.channel.id] = member

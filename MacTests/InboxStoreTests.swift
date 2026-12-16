@@ -599,6 +599,46 @@ final class InboxStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testSidebarCountsRepliesOnceAndSeparatesMentions() throws {
+        let store = InboxStore()
+        let dm = try channel("c", type: "D")
+        var state = InboxSnapshot()
+        state.userID = "self"
+        state.hasLoadedMemberships = true
+        let thread = try decode(MMFollowedThread.self, ["id": "root", "last_viewed_at": 2000,
+            "last_reply_at": 7000, "unread_replies": 2, "unread_mentions": 1,
+            "post": ["id": "root", "channel_id": "c", "user_id": "peer", "create_at": 1000, "message": "Root"]])
+        state.threads[thread.id] = thread
+        let replies = [post("a", text: "Hi", time: 3, root: thread.id), post("b", text: "@sam", time: 7, root: thread.id)]
+        state.items = [InboxItem(channel: dm, kind: .thread, posts: replies, root: thread.post, omittedCount: 0)]
+        store.restore(state)
+        let activity = SidebarChannelActivity(channel: dm, inbox: store)
+        XCTAssertEqual(activity.messages, 2)
+        XCTAssertEqual(activity.countBadge, .reply)
+        XCTAssertFalse(activity.showsMentionBadge)
+
+        state.items.append(InboxItem(channel: dm, kind: .direct, posts: [post("c", text: "New", time: 8), replies[0]],
+                                     root: nil, omittedCount: 0))
+        store.restore(state)
+        let mixed = SidebarChannelActivity(channel: dm, inbox: store)
+        XCTAssertEqual(mixed.messages, 3)
+        XCTAssertEqual(mixed.countBadge, .message)
+
+        let room = try channel("c")
+        state.items = []
+        state.hasLoadedMemberships = false
+        state.memberships["c"] = try membership("c", level: .mentions)
+        store.restore(state)
+        let collapsed = SidebarChannelActivity(channel: room, inbox: store)
+        XCTAssertEqual(collapsed.messages, 10)
+        XCTAssertEqual(collapsed.mentions, 2)
+        XCTAssertEqual(collapsed.countBadge, .message)
+        state.collapsed = false
+        store.restore(state)
+        XCTAssertEqual(SidebarChannelActivity(channel: room, inbox: store).messages, 10)
+    }
+
+    @MainActor
     func testChannelUnreadThreadsUseTheirOwnCursorsAndActualChannelReplies() throws {
         let room = try channel("c")
         let elsewhere = try channel("other")

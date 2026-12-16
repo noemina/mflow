@@ -1,0 +1,1 @@
+- The sidebar now counts unread messages and thread replies together, with a separate @ badge for channel mentions. When every unread message is a mention, only the @ badge appears.

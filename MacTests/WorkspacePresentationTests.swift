@@ -26,7 +26,12 @@ final class WorkspacePresentationTests: XCTestCase {
         XCTAssertNotNil(ordinary.description)
 
         XCTAssertTrue(activity(3, mentions: 1).showsMentionBadge)
-        XCTAssertFalse(activity(3, mentions: 1, level: .everything).showsMentionBadge)
+        XCTAssertTrue(activity(3, mentions: 1, level: .everything).showsMentionBadge)
+        XCTAssertEqual(activity(3, mentions: 1).countBadge, .message)
+        XCTAssertNil(activity(3, mentions: 3).countBadge)
+        XCTAssertEqual(activity(3, mentions: 3, isDM: true).countBadge, .message)
+        XCTAssertEqual(activity(2, mentions: 1, replies: 2).countBadge, .reply)
+        XCTAssertNil(activity(2, mentions: 2, replies: 2).countBadge)
         XCTAssertFalse(activity(3, mentions: 1, isDM: true).showsMentionBadge)
         let replies = activity(0, replies: 2)
         XCTAssertTrue(replies.hasActivity)

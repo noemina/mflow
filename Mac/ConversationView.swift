@@ -179,30 +179,38 @@ struct SidebarChannelActivity: Equatable {
     let mentions: Int
     let threadReplies: Int
     let markedUnread: Bool
-    let showsMentionBadge: Bool
-    var emphasized: Bool { messages > 0 || threadReplies > 0 }
+    var showsMentionBadge: Bool { mentions > 0 }
+    var countBadge: UnreadBadge.Kind? {
+        guard messages > mentions else { return nil }
+        return messages == threadReplies ? .reply : .message
+    }
+    var emphasized: Bool { messages > 0 }
     var hasActivity: Bool { emphasized || mentions > 0 }
 
     init(unread: Int, mentions: Int, threadReplies: Int, markedUnread: Bool, level: FollowLevel, isDM: Bool) {
         let muted = !isDM && level == .muted
         let quiet = !isDM && level == .quiet
-        messages = max(markedUnread ? 1 : 0, muted || quiet ? 0 : unread)
-        self.mentions = muted ? 0 : mentions
+        self.mentions = muted || isDM ? 0 : mentions
         self.threadReplies = muted || quiet ? 0 : threadReplies
+        let total = muted || quiet ? 0 : max(unread, threadReplies, mentions)
+        messages = max(markedUnread ? 1 : 0, total)
         self.markedUnread = markedUnread
-        showsMentionBadge = self.mentions > 0 && (messages == 0 || (!isDM && level != .everything))
     }
 
     @MainActor init(channel: MMChannel, inbox: InboxStore) {
-        self.init(unread: inbox.unread(in: channel), mentions: inbox.mentions(in: channel),
-                  threadReplies: inbox.unreadThreadReplies(in: channel), markedUnread: inbox.snapshot.keptUnread?.contains(channel.id) == true,
+        let counts = inbox.sidebarUnread(in: channel)
+        self.init(unread: counts.total, mentions: counts.mentions, threadReplies: counts.replies,
+                  markedUnread: inbox.snapshot.keptUnread?.contains(channel.id) == true,
                   level: inbox.sidebarLevel(for: channel), isDM: channel.isDM)
     }
 
     var description: Text? {
         var parts = [Text]()
-        if messages > 0 { parts.append(Text("^[\(messages) unread message](inflect: true)")) }
-        if threadReplies > 0 { parts.append(Text("^[\(threadReplies) unread thread reply](inflect: true)")) }
+        if messages > threadReplies { parts.append(Text("^[\(messages) unread message](inflect: true)")) }
+        if threadReplies > 0 {
+            parts.append(messages == threadReplies ? Text("^[\(threadReplies) unread thread reply](inflect: true)")
+                         : Text("including ^[\(threadReplies) thread reply](inflect: true)"))
+        }
         if mentions > 0 { parts.append(Text("^[\(mentions) unread mention](inflect: true)")) }
         guard let first = parts.first else { return nil }
         return parts.dropFirst().reduce(first) { Text("\($0) · \($1)") }
@@ -662,13 +670,11 @@ struct ConversationView: View {
             Spacer(minLength: 0)
             ChannelUnreadButton(store: store, channel: channel, reason: reason, open: { open($0, .current) }) {
                 HStack(spacing: 4) {
+                    if let kind = activity.countBadge {
+                        UnreadBadge(kind, count: activity.messages, subdued: subdued)
+                    }
                     if activity.showsMentionBadge {
                         UnreadBadge(.mention, count: activity.mentions)
-                    } else if activity.messages > 0 {
-                        UnreadBadge(.message, count: activity.messages, subdued: subdued)
-                    }
-                    if activity.threadReplies > 0 {
-                        UnreadBadge(.reply, count: activity.threadReplies, subdued: subdued)
                     }
                 }.fixedSize()
                     .frame(minWidth: activity.hasActivity ? 20 : 0, minHeight: activity.hasActivity ? 18 : 0)
