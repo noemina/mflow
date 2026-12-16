@@ -54,7 +54,9 @@ struct InboxSettingsView: View {
             }
             Section("Updates") {
                 Toggle("Automatically check for updates", isOn: $updates.automatic)
-                Text("MFlow checks GitHub at launch and daily while running. You choose whether to download updates.")
+                Toggle("Automatically download and install updates", isOn: $updates.installAutomatically)
+                    .disabled(!updates.automatic)
+                Text("MFlow checks daily. Automatic updates install when you quit the app.")
                     .foregroundStyle(.secondary).font(.callout)
             }
         }.formStyle(.grouped)

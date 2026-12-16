@@ -486,7 +486,7 @@ struct ConversationView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let release = UpdateCheck.shared.available {
-                Link(destination: release.page) {
+                Button { UpdateCheck.shared.check() } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.circle.fill")
                         Text("Update Available").fontWeight(.medium)
@@ -497,8 +497,9 @@ struct ConversationView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(.tint).background(.bar)
-                .help("View MFlow \(release.version.description) on GitHub")
-                .accessibilityLabel("View MFlow \(release.version.description) on GitHub")
+                .disabled(!UpdateCheck.shared.canCheck)
+                .help("Update to MFlow \(release)")
+                .accessibilityLabel("Update to MFlow \(release)")
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {

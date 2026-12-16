@@ -31,12 +31,22 @@ set-version $version:
     if count != 1:
         sys.exit(f"Expected exactly one numeric MARKETING_VERSION in {config}.")
     if updated != settings:
+        sys.path.insert(0, "Scripts")
+        import changelog
+        changelog.clear_published()
         config.write_text(updated)
     print(f"Marketing version: {version}")
 
 # Test and notarize HEAD, then tag the built version and publish it on GitHub.
 publish-release:
-    python3 Scripts/publish-release.py
+    uv run --no-project --with markdown-it-py==4.0.0 python Scripts/publish-release.py
+
+# Preview the GitHub release body for the committed HEAD.
+release-notes:
+    @python3 Scripts/publish-release.py --preview
+
+test-release:
+    uv run --no-project --with markdown-it-py==4.0.0 python -m unittest discover -s Scripts -p 'test_*.py'
 
 # Build the signed Release app, quit MFlow if running, and install it.
 install: release
@@ -56,7 +66,7 @@ install-cli:
     if [[ -L "$destination" && "$(readlink "$destination")" == "$helper" ]]; then exit 0; fi
     ln -s "$helper" "$destination"
 
-test: generate
+test: generate test-release
     swift test
     xcodebuild -project MFlow.xcodeproj -scheme MFlow -configuration Debug -destination 'platform=macOS' test | xcbeautify
 

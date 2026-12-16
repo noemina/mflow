@@ -22,7 +22,7 @@ For a per-user installation, run `just install_dir="$HOME/Applications" install`
 
 ## Using MFlow
 
-MFlow checks GitHub for a newer stable version or build at launch and every 24 hours while running. **Update Available** in the sidebar opens the release page in your browser. MFlow never downloads or installs updates. Disable background checks in **Settings → Updates** or check manually with **MFlow → Check for Updates…**.
+MFlow checks GitHub daily for signed updates. Choose **MFlow → Check for Updates…** or **Update Available** in the sidebar to review changes and install an update. In **Settings → Updates**, you can disable background checks or opt into automatic installation when you quit. Browse past releases in **MFlow → What’s New…**. Builds released before in-app updates need one last manual installation.
 
 - **Teams** share one Inbox and sidebar. Open **Mattermost** at the top of the sidebar and choose **Mark [team] as Read…**, or find the command in **View** or **⌘K**. MFlow checks the server and shows how many unread channels and followed threads the action will clear. Confirm to sync that team’s read state across devices, including muted channels and items you kept unread. Direct and group messages have their own read state across teams.
 - **Inbox** groups unread posts by conversation. Use J/K to move, E to mark read, and ⌘Z to undo the last item marked read by hand or by scrolling. Press → to open the focused item in context, or click an excerpt’s timestamp to jump to that post. R starts a reply and ⌘Return sends it and marks the item read. Choose “Why is this in my Inbox?” from a card’s … menu to see why it appeared. Settings controls the order, scroll-to-read behaviour, keywords, badges and notification privacy.
@@ -53,7 +53,9 @@ The count is the last locally synced Inbox count. For sends, the helper opens MF
 
 ## Project and signing
 
-To change the marketing version, run `just set-version 0.2.0` with your chosen version and commit `Config/Version.xcconfig`. Each `just publish-release` automatically selects the next build number, tests, signs and notarizes the committed app, then publishes a GitHub Release such as `v0.1.0+4`. See [local release setup](Design/github-releases.md#local-release). For a local build without publishing, use `just release`.
+For each user-facing change, add a Markdown file with one or more single-line bullets under `changelog.d/`. Preview the release body for the committed changes with `just release-notes`. [GitHub Releases](https://github.com/paulgessinger/mflow/releases) holds the full history.
+
+To change the marketing version, run `just set-version 0.2.0` with your chosen version and commit `Config/Version.xcconfig` together with the removal of already published fragments. Each `just publish-release` automatically selects the next build number, tests, signs and notarizes the committed app, then publishes a GitHub Release such as `v0.1.0+4`. See [local release setup](Design/github-releases.md#local-release). For a local build without publishing, use `just release`.
 
 `Package.swift` defines the UI-independent Swift 6 `MFlowCore` library, which still supports macOS 14. The XcodeGen spec in `project.yml` defines the app, its tests, helper and Share extension. Edit the spec and run `just generate` to regenerate the project. `just open` opens it in Xcode.
 

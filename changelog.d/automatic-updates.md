@@ -1,0 +1,3 @@
+- Install updates directly in MFlow and see what’s changed since your installed build.
+- Browse past releases from **MFlow → What’s New**.
+- Turn on automatic installation in **Settings → Updates** to apply updates when you quit.

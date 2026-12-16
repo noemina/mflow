@@ -4,6 +4,9 @@ options:
   deploymentTarget:
     macOS: "26.0"
 packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle.git
+    exactVersion: 2.10.1
   HighlightSwift:
     url: https://github.com/appstefan/HighlightSwift.git
     exactVersion: 1.2.0
@@ -35,6 +38,7 @@ targets:
         type: file
         buildPhase: resources
     dependencies:
+      - package: Sparkle
       - package: SwiftMath
       - package: HighlightSwift
       - package: MFlowCore

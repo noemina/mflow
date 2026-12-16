@@ -41,13 +41,9 @@ struct MFlowApp: App {
         workspaceWindows
             .commands {
                 CommandGroup(after: .appInfo) {
-                    Button(updates.checking ? "Checking for Updates…" : "Check for Updates…") {
-                        Task { await updates.check(manual: true) }
-                    }
-                    .disabled(updates.checking)
-                    if let release = updates.available {
-                        Link("View MFlow \(release.version.description) on GitHub…", destination: release.page)
-                    }
+                    Button("Check for Updates…") { updates.check() }
+                        .disabled(!updates.canCheck)
+                    Button("What’s New…") { openWindow(id: "release-notes") }
                 }
                 CommandGroup(after: .newItem) {
                     Button("New Direct Message") {
@@ -80,6 +76,8 @@ struct MFlowApp: App {
                     }.disabled(store.user == nil)
                 }
             }
+        Window("What’s New in MFlow", id: "release-notes") { ReleaseHistoryView() }
+            .defaultSize(width: 560, height: 600)
         Settings { InboxSettingsView(workspace: store) }
     }
 

@@ -1,5 +1,7 @@
 """Publish a verified snapshot of HEAD without changing the working tree."""
 
+import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -8,14 +10,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import termios
+
+import changelog
+from changelog import RELEASE_TAG, VERSION, output
 
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
-
-
-def output(*args):
-    return run(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
 IDENTITY = "Developer ID Application: Paul Gessinger (ZHKJ4NHK6F)"
@@ -26,13 +28,20 @@ def sign(source, app):
     if any(contents.rglob("*.xctest")):
         sys.exit("Refusing to distribute an app containing test bundles.")
 
-    def sign_target(target, entitlements=None):
+    def sign_target(target, entitlements=None, preserve=False):
         args = ["codesign", "--force", "--timestamp", "--options", "runtime",
                 "--sign", IDENTITY]
+        if preserve:
+            args.append("--preserve-metadata=entitlements")
         if entitlements:
             args.extend(["--entitlements", source / entitlements])
         run(*args, target)
 
+    sparkle = contents / "Frameworks/Sparkle.framework/Versions/Current"
+    sign_target(sparkle / "XPCServices/Installer.xpc")
+    sign_target(sparkle / "XPCServices/Downloader.xpc", preserve=True)
+    sign_target(sparkle / "Autoupdate")
+    sign_target(sparkle / "Updater.app")
     for framework in contents.rglob("*.framework"):
         sign_target(framework)
     sign_target(contents / "Helpers/mflow", "CLI/CLI.entitlements")
@@ -96,10 +105,6 @@ def notarize(archive):
         sys.exit("Notarization was not accepted.")
 
 
-VERSION = r"[0-9]+(?:\.[0-9]+){0,2}"
-RELEASE_TAG = re.compile(rf"v{VERSION}\+([0-9]+)")
-
-
 def release_builds():
     local = output("git", "tag", "--list", "v*+*").splitlines()
     remote = output("git", "ls-remote", "--refs", "--tags", "origin", "v*+*")
@@ -107,15 +112,19 @@ def release_builds():
     return [int(match[1]) for tag in tags if (match := RELEASE_TAG.fullmatch(tag))]
 
 
-def configure_build(source):
-    # Only the disposable snapshot gets the release number.
-    config = source / "Config/Version.xcconfig"
-    settings = config.read_text()
+def next_build(settings):
     current = re.search(r"(?m)^CURRENT_PROJECT_VERSION[ \t]*=[ \t]*([0-9]+)[ \t]*$", settings)
     if not current:
         sys.exit("Expected a numeric CURRENT_PROJECT_VERSION in Config/Version.xcconfig.")
     build = max([int(current[1]), *release_builds()]) + 1
-    config.write_text(settings[:current.start(1)] + str(build) + settings[current.end(1):])
+    return build, settings[:current.start(1)] + str(build) + settings[current.end(1):]
+
+
+def configure_build(source):
+    # Only the disposable snapshot gets the release number.
+    config = source / "Config/Version.xcconfig"
+    build, settings = next_build(config.read_text())
+    config.write_text(settings)
     return build
 
 
@@ -132,12 +141,74 @@ def marketing_version(app, build):
     return version
 
 
+def release_notes(commit, tag):
+    history = changelog.published()
+    base = changelog.baseline(history, commit)
+    body = changelog.body(base, tag, changelog.notes(base, commit))
+    return body, [(tag, body), *history]
+
+
+def preview():
+    build, settings = next_build(output("git", "show", "HEAD:Config/Version.xcconfig"))
+    if output("git", "status", "--porcelain", "--", "changelog.d", "Config/Version.xcconfig"):
+        print("Previewing HEAD. Uncommitted changelog and version changes are excluded.", file=sys.stderr)
+    version = re.search(rf"(?m)^MARKETING_VERSION\s*=\s*({VERSION})", settings)[1]
+    print(release_notes("HEAD", f"v{version}+{build}")[0])
+
+
+def sparkle_key(public_key):
+    # 1Password authorizes a terminal session. Give this read a fresh controlling
+    # terminal, keeping the secret on a separate pipe away from the terminal.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OP_") or k == "OP_ACCOUNT"}
+    env["OP_BIOMETRIC_UNLOCK_ENABLED"] = "true"
+    master, slave = os.openpty()
+    try:
+        secret = output("op", "read", "--cache=false", "op://Private/MFlow Sparkle/password",
+                        env=env, stdin=slave, start_new_session=True,
+                        preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    finally:
+        os.close(slave)
+        os.close(master)
+    seed = base64.b64decode(secret, validate=True)
+    if len(seed) != 32:
+        sys.exit("Invalid MFlow Sparkle seed in 1Password.")
+    # Derive the public key independently before signing anything.
+    derived = run("swift", "-e", """
+        import Foundation
+        import CryptoKit
+        let seed = FileHandle.standardInput.readDataToEndOfFile()
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+        print(key.publicKey.rawRepresentation.base64EncodedString())
+    """, input=seed, stdout=subprocess.PIPE).stdout.decode().strip()
+    if derived != public_key:
+        sys.exit("The Sparkle key in 1Password does not match the public key in MFlow.")
+    return secret + "\n"
+
+
+def sign_update(tools, info, asset, tag, history):
+    secret = sparkle_key(info["SUPublicEDKey"])
+    signer = [tools / "sign_update", "--ed-key-file", "-"]
+
+    def invoke(*args):
+        return output(*signer, *args, input=secret)
+
+    signature = invoke("-p", asset)
+    invoke("--verify", asset, signature)
+    feed = asset.parent / "appcast.xml"
+    feed.write_bytes(changelog.appcast(tag, asset, signature, history, info["LSMinimumSystemVersion"]))
+    invoke(feed)
+    invoke("--verify", feed)
+    return feed
+
+
 def publish(work):
     if output("git", "status", "--porcelain"):
         sys.exit("Commit or stash pending changes before publishing.")
     commit = output("git", "rev-parse", "HEAD")
     repo = output("gh", "repo", "view", output("git", "remote", "get-url", "origin"),
                   "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+    if repo.lower() != changelog.REPO:
+        sys.exit("The release repo must match MFlow’s update feed.")
     source = work / "source"
     source.mkdir()
     snapshot = work / "source.tar"
@@ -151,6 +222,10 @@ def publish(work):
     tag = f"v{version}+{build}"
     ref = f"refs/tags/{tag}"
     print(f"Preparing {tag} from {commit}", flush=True)
+    body, history = release_notes(commit, tag)
+    notes = work / "notes.md"
+    notes.write_text(body + "\n")
+    print(body, flush=True)
     sign(source, app)
     asset = work / f"MFlow-{tag}.dmg"
     build_dmg(source, app, asset)
@@ -164,17 +239,28 @@ def publish(work):
     run("ditto", asset, destination)
     print(f"Verified release saved to {destination}", flush=True)
 
+    tools = source / "DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin"
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    feed = sign_update(tools, info, asset, tag, history)
+    for path in (feed, notes):
+        run("ditto", path, destination.parent / f"{tag}-{path.name}")
+
     # Never move an existing tag. Publish only the exact commit we built.
     if any(number >= build for number in release_builds()):
         sys.exit("Another release took this build number. Run just publish-release again.")
     run("git", "tag", tag, commit)
     run("git", "push", "origin", f"{ref}:{ref}")
-    run("gh", "release", "create", tag, asset, "--repo", repo, "--verify-tag",
-        "--title", f"MFlow {version} ({build})", "--generate-notes")
+    run("gh", "release", "create", tag, asset, feed, "--repo", repo, "--verify-tag",
+        "--title", f"MFlow {version} ({build})", "--notes-file", notes, "--latest")
 
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["--preview"]:
+            preview()
+            sys.exit(0)
+        if sys.argv[1:]:
+            sys.exit("Expected --preview or no arguments.")
         with tempfile.TemporaryDirectory(prefix="mflow-release-") as directory:
             publish(Path(directory))
     except subprocess.CalledProcessError as error:
