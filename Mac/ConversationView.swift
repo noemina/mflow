@@ -446,7 +446,7 @@ struct ConversationView: View {
             }
         )) {
             Section {
-                shortcut("Inbox", "tray", .inbox, store.inbox.conversationCount)
+                shortcut("Inbox", "tray", .inbox, store.inbox.totalUnread)
                     .background { SidebarSelectionAppearance().frame(width: 0, height: 0) }
                 shortcut("Threads", "bubble.left.and.bubble.right", .threads,
                          store.inbox.count(for: .thread))

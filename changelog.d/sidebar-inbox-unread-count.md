@@ -1,0 +1,1 @@
+- The sidebar Inbox badge now counts unread messages, so two unread messages in one conversation show as 2.
