@@ -339,6 +339,26 @@ final class WorkspacePresentationTests: XCTestCase {
         }
     }
 
+    func testInlineReplyKeepsItsHeightOnConfirmation() throws {
+        let store = ChatStore()
+        let fixture = try PresentationFixture.snapshot()
+        let item = try XCTUnwrap(fixture.inbox?.items.first)
+        let inbox = InboxView(store: store, open: { _ in })
+        let text = String(repeating: "A reply that wraps across lines. ", count: 4)
+        let entry = QueuedMessage(id: "draft", channelID: item.channel.id, rootID: nil, text: text, files: [], uploadedIDs: [])
+        let pending = entry.pendingPost(userID: fixture.user.id)
+        let sent: MMPost = try PresentationFixture.decode(PresentationFixture.post("sent", fixture.user.id, text, 3, in: item.channel.id))
+        for grouped in [false, true] {
+            func height(_ post: MMPost, pending: QueuedMessage?) -> CGFloat {
+                let row = inbox.message(post, context: [], item: item, grouped: grouped, pending: pending, sending: pending != nil)
+                return NSHostingView(rootView: row.frame(width: 285).fixedSize(horizontal: false, vertical: true)).fittingSize.height
+            }
+            let before = height(pending, pending: entry)
+            XCTAssertGreaterThan(before, 32)
+            XCTAssertEqual(before, height(sent, pending: nil), accuracy: 0.5)
+        }
+    }
+
     func testInboxReplyEditsInPlaceAndReturnsToTheUnreadItem() async throws {
         let store = ChatStore()
         let config = URLSessionConfiguration.ephemeral

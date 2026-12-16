@@ -23,6 +23,31 @@ struct WorkspaceFilterPill: View {
     }
 }
 
+/// The POST response can arrive before unread restoration releases the outbox entry.
+/// Present one row for both states, keyed by the original submission.
+struct InboxReplies {
+    let queued: [QueuedMessage]
+    let count: Int
+    private let clientIDs: [String: String]
+
+    init(item: InboxItem, outbox: [QueuedMessage]) {
+        let sent = item.sentReplies ?? []
+        clientIDs = Dictionary(uniqueKeysWithValues: sent.compactMap { post in
+            post.pendingPostID.map { (post.id, $0) }
+        })
+        let confirmed = Set(clientIDs.values)
+        queued = outbox.filter { $0.unreadInboxItemID == item.id && !confirmed.contains($0.id) }
+        count = sent.count + queued.count
+    }
+
+    func rows(in posts: [MMPost], expanded: Set<String>) -> [ChannelTimelineRow] {
+        ChannelTimelineRow.rows(in: posts, firstUnreadID: nil, expandedIDs: expanded).map { row in
+            guard let id = clientIDs[row.id], !id.isEmpty else { return row }
+            return ChannelTimelineRow(id: id, index: row.index, content: row.content)
+        }
+    }
+}
+
 struct InboxView: View {
     let store: ChatStore
     var open: (JumpRoute) -> Void
@@ -325,6 +350,7 @@ struct InboxView: View {
     private func card(_ conversation: InboxConversation, item: InboxItem, focused: Bool) -> some View {
         let partner = store.user.flatMap { item.channel.directPartnerID(for: $0.id) }
         let emphasized = focused || hoveredCard == item.id
+        let replies = InboxReplies(item: item, outbox: store.queuedMessages)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 lead(item)
@@ -382,7 +408,7 @@ struct InboxView: View {
                         .font(.caption).foregroundStyle(.secondary).padding(.leading, 56)
                 }
             }
-            transcript(item, partner: partner)
+            transcript(item, partner: partner, replies: replies)
             HStack(spacing: 12) {
                 if composerID != item.id {
                     Button(item.root == nil ? "Reply" : "Reply in thread", systemImage: "arrowshape.turn.up.left") { beginEditing(item) }
@@ -403,6 +429,7 @@ struct InboxView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .clipShape(cardShape)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: replies.count)
         .background(.quaternary.opacity(0.35), in: cardShape)
         .overlay {
             cardShape
@@ -418,14 +445,13 @@ struct InboxView: View {
         .accessibilityAddTraits(focused ? .isSelected : [])
     }
 
-    private func transcript(_ item: InboxItem, partner: String?) -> some View {
+    private func transcript(_ item: InboxItem, partner: String?, replies: InboxReplies) -> some View {
         let collapsed = inbox.settings.collapseThreshold > 0 && item.posts.count > inbox.settings.collapseThreshold && !expanded.contains(item.id)
         let posts = item.transcript()
         let context = (item.root.map { [$0] } ?? []) + posts
-        let visible = collapsed ? item.transcript(collapsed: true) : posts
-        let rows = ChannelTimelineRow.rows(in: visible, firstUnreadID: nil, expandedIDs: expandedMembershipIDs)
-        let confirmed = Set((item.sentReplies ?? []).compactMap(\.pendingPostID))
-        let queued = store.queuedMessages.filter { $0.unreadInboxItemID == item.id && !confirmed.contains($0.id) }
+        let visible = (collapsed ? item.transcript(collapsed: true) : posts)
+            + replies.queued.map { $0.pendingPost(userID: store.user?.id ?? "") }
+        let rows = replies.rows(in: visible, expanded: expandedMembershipIDs)
         return VStack(alignment: .leading, spacing: 6) {
                     if let root = item.root {
                         quotation(root, partner: partner, context: context)
@@ -441,6 +467,7 @@ struct InboxView: View {
                     }
                     ForEach(rows) { row in
                         let post = visible[row.index]
+                        let pending = replies.queued.first { $0.id == post.id }
                         let previous = row.index > 0 ? visible[row.index - 1] : nil
                         let grouped = (previous == nil && post.userID == partner) || post.groups(with: previous)
                         TimelinePostContent(row: row, expandedIDs: $expandedMembershipIDs) {
@@ -453,13 +480,19 @@ struct InboxView: View {
                                 }
                             }
                             if let previous, post.id != item.posts.last?.id, post.createdAt.timeIntervalSince(previous.createdAt) >= 3600 {
-                                timestamp(post).padding(.leading, 42)
+                                if pending != nil {
+                                    Text(post.createdAt, style: .time).font(.caption).foregroundStyle(.secondary).padding(.leading, 42)
+                                } else {
+                                    timestamp(post).padding(.leading, 42)
+                                }
                             }
-                            message(post, context: context, item: item, grouped: grouped)
+                            message(post, context: context, item: item, grouped: grouped, pending: pending,
+                                    sending: pending.map { store.isDelivering($0.id) } ?? false)
                                 .padding(.top, grouped ? 0 : 6)
-                        }.id(row.id)
+                        }
+                        .transition(reduceMotion || post.userID != store.user?.id ? .identity :
+                            .asymmetric(insertion: .opacity.combined(with: .offset(x: 20)), removal: .identity))
                     }
-                    ForEach(queued) { reply in QueuedTranscriptRow(entry: reply, store: store).id(reply.id) }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .topLeading)
     }
@@ -495,17 +528,30 @@ struct InboxView: View {
         .help("Open this message in context")
     }
 
-    private func message(_ post: MMPost, context: [MMPost], item: InboxItem, grouped: Bool = false) -> some View {
+    func message(_ post: MMPost, context: [MMPost], item: InboxItem, grouped: Bool,
+                 pending: QueuedMessage?, sending: Bool) -> some View {
         let username = author(post)
         return HStack(alignment: .top, spacing: 10) {
-            if grouped { Color.clear.frame(width: 32, height: 1) }
-            else { WorkspaceAvatar(name: username, id: post.userID, size: 32, user: post.userID) }
+            // A delivery indicator must never squeeze the author or change line wrapping.
+            ZStack {
+                if grouped { Color.clear.frame(width: 32, height: 1) }
+                else { WorkspaceAvatar(name: username, id: post.userID, size: 32, user: post.userID) }
+            }
+            .overlay(alignment: grouped ? .top : .bottomTrailing) {
+                if sending {
+                    Image(systemName: "clock").font(.caption2).foregroundStyle(.secondary)
+                        .padding(2).background(.regularMaterial, in: Circle()).accessibilityLabel("Sending")
+                }
+            }
             VStack(alignment: .leading, spacing: 4) {
                 if !grouped {
                     HStack(alignment: .firstTextBaseline) {
                         Text(verbatim: username).fontWeight(.semibold).authorLink(post.userID)
                         CustomStatusBadge(person: store.users[post.userID] ?? store.inbox.authors[post.userID])
                     }
+                }
+                if let pending, !sending {
+                    Text(pending.failure ?? "Waiting to send").font(.caption).foregroundStyle(.secondary)
                 }
                 if !post.message.isEmpty {
                     ChannelMarkdown(text: post.message)
@@ -516,17 +562,21 @@ struct InboxView: View {
                             }
                         }
                 }
-                if !post.fileIDs.isEmpty || !post.files.isEmpty {
+                if let pending {
+                    QueuedAttachments(entry: pending)
+                } else if !post.fileIDs.isEmpty || !post.files.isEmpty {
                     PostAttachments(post: post, context: context, store: store.attachments)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .help(post.createdAt.formatted(date: .abbreviated, time: .shortened))
         .contextMenu {
-            Button("Open Message in Context") { open(.message(channelID: post.channelID, postID: post.id)) }
-            if item.root == nil { Button("Reply in Thread") { replyInThread(to: post, item: item) } }
-            MarkMessageUnreadButton(store: store, channel: item.channel, post: post)
-            MarkConversationReadButton(store: store, channel: item.channel, thread: store.inbox.snapshot.threads[item.root?.id ?? post.rootID])
+            if pending == nil {
+                Button("Open Message in Context") { open(.message(channelID: post.channelID, postID: post.id)) }
+                if item.root == nil { Button("Reply in Thread") { replyInThread(to: post, item: item) } }
+                MarkMessageUnreadButton(store: store, channel: item.channel, post: post)
+                MarkConversationReadButton(store: store, channel: item.channel, thread: store.inbox.snapshot.threads[item.root?.id ?? post.rootID])
+            }
         }
     }
 

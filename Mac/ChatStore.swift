@@ -986,7 +986,7 @@ final class ChatStore {
         try enqueue(entry, replacing: submitted, key: key)
         accepted(.queued(id))
 
-        let pending = MMPost(pendingID: id, channelID: channelID, userID: user.id, message: text, rootID: rootID, createdAt: .now)
+        let pending = entry.pendingPost(userID: user.id)
         guard !isOffline, confirmedMemberships else { return pending }
         do { return try await deliverQueued(entry, with: client) }
         catch let error as URLError where Self.couldNotConnect(error) && self.client === client {

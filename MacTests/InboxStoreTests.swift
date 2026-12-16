@@ -1147,6 +1147,31 @@ final class InboxStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testInlineReplyKeepsItsRowWhileRestoringUnread() throws {
+        let incoming: MMPost = try PresentationFixture.decode(PresentationFixture.post("first", "alex", "Hello", 0))
+        let prior: MMPost = try PresentationFixture.decode(PresentationFixture.post("prior", "sam", "Hi", 1))
+        var item = InboxItem(channel: try channel("tracking"), kind: .following, posts: [incoming],
+                             root: nil, omittedCount: 0, sentReplies: [prior])
+        var payload = PresentationFixture.post("server", "sam", "Another reply", 2)
+        payload["pending_post_id"] = "draft"
+        let sent: MMPost = try PresentationFixture.decode(payload)
+        let entry = QueuedMessage(id: "draft", channelID: "tracking", rootID: nil, text: sent.message, files: [], uploadedIDs: [],
+                                  unreadInboxItemID: item.id, queuedAt: sent.createdAt)
+        let queued = InboxReplies(item: item, outbox: [entry])
+        let before = item.transcript() + queued.queued.map { $0.pendingPost(userID: "sam") }
+        XCTAssertTrue(try XCTUnwrap(before.last).groups(with: prior))
+        let ids = queued.rows(in: before, expanded: []).map(\.id)
+        XCTAssertEqual(ids, ["first", "prior", "draft"])
+        item.sentReplies?.append(sent)
+        for outbox in [[entry], []] {
+            let confirmed = InboxReplies(item: item, outbox: outbox)
+            XCTAssertTrue(confirmed.queued.isEmpty)
+            XCTAssertEqual(confirmed.count, queued.count)
+            XCTAssertEqual(confirmed.rows(in: item.transcript(), expanded: []).map(\.id), ids)
+        }
+    }
+
+    @MainActor
     func testInboxReplyRestoresReadBoundaryAndCanTargetAThread() async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"
         InboxTransport.state.withLock { $0[host, default: .init()].hasUndoFixture = true }

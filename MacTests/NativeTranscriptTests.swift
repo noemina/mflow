@@ -115,7 +115,10 @@ final class NativeTranscriptTests: XCTestCase {
         func update(queued: Bool = false, inset: CGFloat = 60) throws {
             let base = try model(posts, store: store, position: request)
             var items = base.items
-            if queued { items.append(TranscriptItem(.queued("draft")) { Text("Outgoing").frame(height: 48) }) }
+            if queued {
+                let entry = QueuedMessage(id: "draft", channelID: "dm", rootID: nil, text: "Outgoing", files: [], uploadedIDs: [])
+                items.append(.queued(entry, post: entry.pendingPost(userID: "alex"), after: nil, store: store, sending: true))
+            }
             let transcript = NativeTranscript(store: store, channel: base.channel, posts: posts, items: items,
                                               request: request, interacted: {}, viewport: { _ in })
             view.apply(transcript, environment: EnvironmentValues(), bottomInset: inset)
@@ -132,6 +135,9 @@ final class NativeTranscriptTests: XCTestCase {
         try update(queued: true)
         XCTAssertEqual(scroll.exposedTranscriptBounds.maxY, table.rect(ofRow: 20).maxY, accuracy: 1)
         let first = entrance()
+        let original = try XCTUnwrap(table.rowView(atRow: 20, makeIfNecessary: false))
+        let originalBounds = scroll.exposedTranscriptBounds
+        XCTAssertTrue(original.view(atColumn: 0) is NativeMessageCell)
         if !EnvironmentValues().accessibilityReduceMotion {
             XCTAssertNotNil(first)
             XCTAssertNotNil(scroll.contentView.layer?.animation(forKey: "sendGlide"))
@@ -140,6 +146,8 @@ final class NativeTranscriptTests: XCTestCase {
         payload["pending_post_id"] = "draft"
         posts.append(try PresentationFixture.decode(payload))
         try update()
+        XCTAssertTrue(original === table.rowView(atRow: 20, makeIfNecessary: false))
+        XCTAssertEqual(scroll.exposedTranscriptBounds, originalBounds, "Confirmation must not shift the transcript")
         XCTAssertEqual(entrance()?.beginTime, first?.beginTime, "Confirmation continues the same animation")
         XCTAssertEqual(scroll.exposedTranscriptBounds.maxY, table.rect(ofRow: 20).maxY, accuracy: 1)
         NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)

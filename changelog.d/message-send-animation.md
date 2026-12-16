@@ -1,0 +1,1 @@
+- Sent messages now settle into place more smoothly in chats, threads, and inline Inbox replies.

@@ -101,6 +101,7 @@ final class NativeMessageCell: NSTableCellView {
     private var file: MMFile?
     private weak var attachments: AttachmentStore?
     private var grouped = true
+    private var sending = false
     private var active = false
     private var avatar: CGImage?
     private var initials = NSAttributedString(string: "")
@@ -288,11 +289,12 @@ final class NativeMessageCell: NSTableCellView {
         return max(grouped ? 23 : 41, ceil(height + (grouped ? 2 : 4)))
     }
 
-    func bind(post: MMPost, grouped: Bool, store: ChatStore, avatars: AvatarStore? = nil, environment: EnvironmentValues,
+    func bind(post: MMPost, grouped: Bool, sending: Bool = false, store: ChatStore, avatars: AvatarStore? = nil, environment: EnvironmentValues,
               files: @escaping () -> [MMFile], sizeChanged: @escaping () -> Void) {
         message.composer = environment.composerFocus
         profileTask?.cancel()
         self.grouped = grouped
+        self.sending = sending
         if hovered { clearInlineHover() }
         author.isHidden = grouped
         timestamp.isHidden = grouped
@@ -338,7 +340,7 @@ final class NativeMessageCell: NSTableCellView {
         authorHover.profileStore = environment.profileStore ?? store
         authorHover.teamID = environment.messageTeamID
         avatarHover.profileStore = environment.profileStore
-        timestamp.stringValue = post.createdAt.formatted(date: .omitted, time: .shortened)
+        timestamp.stringValue = sending ? String(localized: "Sending…") : post.createdAt.formatted(date: .omitted, time: .shortened)
         tint = Self.colors[id.utf8.reduce(0) { ($0 + Int($1)) % Self.colors.count }]
         let fallback = "Member " + String(id.prefix(6))
         updateHeader(name: store.users[id]?.displayName ?? fallback, image: avatars?.userImage(id),
@@ -428,6 +430,10 @@ final class NativeMessageCell: NSTableCellView {
             if !message.isHidden, dirtyRect.intersects(message.frame) {
                 message.cell?.draw(withFrame: message.frame, in: self)
             }
+        }
+        if grouped && sending {
+            NSImage(systemSymbolName: "clock", accessibilityDescription: String(localized: "Sending"))?
+                .draw(in: NSRect(x: Self.leading - 21, y: bounds.midY - 6, width: 12, height: 12))
         }
         guard !grouped else { return }
         if dirtyRect.intersects(author.frame) { authorLabel.draw(in: author.frame) }

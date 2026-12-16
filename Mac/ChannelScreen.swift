@@ -591,8 +591,14 @@ struct ChannelScreen: View {
                 }
             })
         }
+        var previous = posts.last
         for entry in queued {
-            items.append(.queued(entry, after: posts.last, store: store))
+            let post = entry.pendingPost(userID: store.user?.id ?? "")
+            if previous.map({ !Calendar.current.isDate($0.createdAt, inSameDayAs: post.createdAt) }) ?? true {
+                items.append(TranscriptItem(.day(post.id)) { dayPill(post.createdAt) })
+            }
+            items.append(.queued(entry, post: post, after: previous, store: store, sending: store.isDelivering(entry.id)))
+            previous = post
         }
         items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 2) })
         if viewingHistory && !reachedHistoryEnd {

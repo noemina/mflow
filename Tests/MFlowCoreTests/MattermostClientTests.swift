@@ -71,6 +71,7 @@ final class MattermostClientTests: XCTestCase {
         let message = "  Text with #, ? and 🌱\n"
         let post = try await client.send(message, in: "direct", pendingPostID: "stableDraftID")
         XCTAssertEqual(post.message, message)
+        XCTAssertEqual(post.pendingPostID, "stableDraftID")
         XCTAssertEqual(post.channelID, "direct")
         try await client.logout()
     }

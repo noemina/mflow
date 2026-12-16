@@ -251,7 +251,10 @@ public final class MattermostClient: Sendable {
                              pending_post_id: pendingPostID ?? UUID().uuidString, root_id: rootID,
                              file_ids: fileIDs.isEmpty ? nil : fileIDs)
         let data = try await request(["posts"], method: "POST", body: JSONEncoder().encode(fields))
-        return try decode(MMPost.self, from: data)
+        var post = try decode(MMPost.self, from: data)
+        // Some servers omit the client ID. Keep it for the outbox-to-transcript handoff.
+        if post.pendingPostID?.isEmpty != false { post.pendingPostID = fields.pending_post_id }
+        return post
     }
 
     public func logout() async throws {

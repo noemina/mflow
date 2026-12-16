@@ -36,6 +36,12 @@ struct QueuedMessage: Identifiable, Codable, Sendable {
     var failure: String?
     var remoteFileIDs: [String] = []
     var unreadInboxItemID: String?
+    var queuedAt: Date? = .now
+
+    func pendingPost(userID: String) -> MMPost {
+        MMPost(pendingID: id, channelID: channelID, userID: userID, message: text,
+               rootID: rootID, createdAt: queuedAt ?? .now)
+    }
 }
 
 struct WorkspaceSnapshot: Codable, Sendable {

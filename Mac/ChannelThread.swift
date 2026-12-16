@@ -187,8 +187,11 @@ struct ChannelThread: View {
                 })
             }
         }
+        var previous = transcript.last
         for entry in queued {
-            items.append(.queued(entry, after: transcript.last, store: store))
+            let post = entry.pendingPost(userID: store.user?.id ?? "")
+            items.append(.queued(entry, post: post, after: previous, store: store, sending: store.isDelivering(entry.id)))
+            previous = post
         }
         items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 2) })
         return items

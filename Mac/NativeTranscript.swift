@@ -66,6 +66,11 @@ struct TranscriptItem: Identifiable {
         self.content = { AnyView(content()) }
     }
 
+    var isQueued: Bool {
+        if case .queued = id { return true }
+        return false
+    }
+
     func usesNativeCell(saved: Set<String>) -> Bool {
         guard candidate, let post, !post.isPinned, post.editedAt == nil, post.reactions.isEmpty,
               !saved.contains(post.id) else { return false }
@@ -270,7 +275,16 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
 
         withoutAnimation {
             if structural {
-                let diff = keys.difference(from: oldKeys)
+                // Rebind an acknowledged message in place so AppKit keeps the row's
+                // presentation layer and the selection throughout its entrance.
+                var before = oldKeys
+                for row in keys.indices where oldKeys.indices.contains(row) {
+                    guard case .queued(let id) = oldKeys[row].id, case .message = keys[row].id,
+                          oldKeys[row].native == keys[row].native, next.items[row].post?.pendingPostID == id else { continue }
+                    before[row] = keys[row]
+                    changed.insert(row)
+                }
+                let diff = keys.difference(from: before)
                 var removed = IndexSet(), inserted = IndexSet()
                 for change in diff {
                     switch change {
@@ -394,7 +408,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         if let native = cell as? NativeMessageCell, let post = item.post {
             if native.controlsDeferred && !canDeferControls { native.installControls() }
             if bindMessage {
-                native.bind(post: post, grouped: item.grouped, store: model.store, avatars: avatars, environment: environment,
+                native.bind(post: post, grouped: item.grouped, sending: item.isQueued, store: model.store, avatars: avatars, environment: environment,
                             files: { [weak self] in
                                 guard let model = self?.model else { return [] }
                                 return model.posts.flatMap { model.store.attachments.files(for: $0) }
@@ -410,9 +424,13 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
             #if MFLOW_TRANSCRIPT_BENCHMARK
             native.frameMarker = post.id == model.posts.last?.id ? (model.channel.isDM ? .magenta : .cyan) : nil
             #endif
-            native.messageActions.bind(post: post, channel: model.channel, grouped: item.grouped,
-                                       store: model.store, environment: environment,
-                                       openThread: model.openThread.map { open in { open(post.id) } })
+            if item.isQueued {
+                native.messageActions.reset()
+            } else {
+                native.messageActions.bind(post: post, channel: model.channel, grouped: item.grouped,
+                                           store: model.store, environment: environment,
+                                           openThread: model.openThread.map { open in { open(post.id) } })
+            }
             native.updateVisibility(active: model.active)
         } else if let hosted = cell as? HostedTranscriptCell {
             hosted.bind(HostedRow(item: item, width: width, environment: environment) { [weak self, weak hosted] height in
@@ -529,7 +547,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
             guard now - pending.start < Self.entranceDuration else { pendingEntrance = nil; return }
             // Continue the same swipe when a fast server echo replaces the queued row.
             start = pending.start
-            row = model.items.lastIndex { $0.post?.pendingPostID == pending.id }
+            row = model.items.lastIndex { !$0.isQueued && $0.post?.pendingPostID == pending.id }
             if row != nil { pendingEntrance = nil }
         } else { return }
 
@@ -549,6 +567,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         }
         guard let row, table.rect(ofRow: row).intersects(scroll.exposedTranscriptBounds),
               let view = table.rowView(atRow: row, makeIfNecessary: true) else { return }
+        guard view !== enteringRow else { return }
         enteringRow = view
         view.wantsLayer = true
         let swipe = CABasicAnimation(keyPath: "transform.translation.x")

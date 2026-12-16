@@ -68,48 +68,50 @@ private struct MessageRowLayout: ViewModifier {
 }
 
 extension TranscriptItem {
-    static func queued(_ entry: QueuedMessage, after prior: MMPost?, store: ChatStore) -> TranscriptItem {
-        let userID = store.user?.id ?? ""
-        let pending = MMPost(pendingID: entry.id, channelID: entry.channelID, userID: userID,
-                             message: entry.text, rootID: entry.rootID, createdAt: .now)
-        let grouped = pending.groups(with: prior) && store.isDelivering(entry.id)
-        return TranscriptItem(.queued(entry.id), grouped: grouped) {
-            QueuedTranscriptRow(entry: entry, store: store, grouped: grouped, showsAvatar: false)
-                .modifier(MessageRowLayout(grouped: grouped, author: store.user?.displayName ?? "You", userID: userID))
+    static func queued(_ entry: QueuedMessage, post: MMPost, after prior: MMPost?, store: ChatStore, sending: Bool) -> TranscriptItem {
+        let grouped = post.groups(with: prior) && sending
+        let candidate = sending && entry.files.isEmpty && entry.remoteFileIDs.isEmpty
+        return TranscriptItem(.queued(entry.id), post: post, grouped: grouped, candidate: candidate) {
+            QueuedTranscriptRow(entry: entry, store: store, grouped: grouped)
+                .modifier(MessageRowLayout(grouped: grouped, author: store.user?.displayName ?? "You", userID: post.userID))
         }
     }
 }
 
-struct QueuedTranscriptRow: View {
+private struct QueuedTranscriptRow: View {
     let entry: QueuedMessage
     let store: ChatStore
-    var grouped = false
-    var showsAvatar = true
+    let grouped: Bool
 
     var body: some View {
-        let name = store.user?.displayName ?? "You"
-        HStack(alignment: .top, spacing: 10) {
-            if showsAvatar { WorkspaceAvatar(name: name, id: store.user?.id ?? "", size: 30, user: store.user?.id) }
-            VStack(alignment: .leading, spacing: 4) {
-                if !grouped {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(verbatim: name).fontWeight(.semibold).authorLink(store.user?.id ?? "")
-                        Text(store.isDelivering(entry.id) ? "Sending…" : entry.failure ?? "Waiting to send")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if !entry.text.isEmpty { ChannelMarkdown(text: entry.text) }
-                ForEach(entry.files) { file in Label(file.name, systemImage: "paperclip").font(.callout) }
-                if !entry.remoteFileIDs.isEmpty {
-                    Label("^[\(entry.remoteFileIDs.count) attachment](inflect: true)", systemImage: "paperclip").font(.callout)
+        VStack(alignment: .leading, spacing: 4) {
+            if !grouped {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: store.user?.displayName ?? "You").fontWeight(.semibold).authorLink(store.user?.id ?? "")
+                    CustomStatusBadge(person: store.user)
+                    Text(store.isDelivering(entry.id) ? "Sending…" : entry.failure ?? "Waiting to send")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if !entry.text.isEmpty { ChannelMarkdown(text: entry.text) }
+            QueuedAttachments(entry: entry)
         }
         .overlay(alignment: .leading) {
             if grouped {
                 Image(systemName: "clock").font(.caption2).foregroundStyle(.secondary)
                     .offset(x: -21).accessibilityLabel("Sending")
             }
+        }
+    }
+}
+
+struct QueuedAttachments: View {
+    let entry: QueuedMessage
+
+    var body: some View {
+        ForEach(entry.files) { file in Label(file.name, systemImage: "paperclip").font(.callout) }
+        if !entry.remoteFileIDs.isEmpty {
+            Label("^[\(entry.remoteFileIDs.count) attachment](inflect: true)", systemImage: "paperclip").font(.callout)
         }
     }
 }

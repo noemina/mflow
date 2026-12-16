@@ -203,7 +203,7 @@ public struct MMPost: Codable, Identifiable, Hashable, Sendable {
     public let userID: String
     public let message: String
     public let createdAt: Date
-    public let pendingPostID: String?
+    public internal(set) var pendingPostID: String?
     let deletedAt: Date?
     private let root: String?
     private let replies: Int?
