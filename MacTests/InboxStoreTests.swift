@@ -777,6 +777,33 @@ final class InboxStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testMarkUnreadThreadsLeavesChannelMessagesUnread() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        InboxTransport.state.withLock { $0[host, default: .init()].hasUndoFixture = true }
+        defer { InboxTransport.state.withLock { $0[host] = nil } }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InboxTransport.self]
+        let client = try MattermostClient(server: URL(string: "https://" + host)!, token: "fixture", configuration: config)
+        let store = InboxStore()
+        let room = try channel("following")
+        await store.refresh(client: client, user: try user(), channels: [room])
+        let member = try XCTUnwrap(store.memberships[room.id])
+        let mention = try XCTUnwrap(store.items.first { $0.kind == .mentions })
+        var snapshot = store.snapshot
+        snapshot.collapsed = false
+        store.restore(snapshot)
+        let reply = MMPost(pendingID: "local", channelID: room.id, userID: "peer", message: "Reply",
+                           rootID: "unfollowed", createdAt: Date(timeIntervalSince1970: 6))
+        let threads = store.snapshot.channelThreadActivity(in: room, posts: [reply])
+        XCTAssertEqual(threads.map(\.id), ["unfollowed", "root"])
+        try await store.markThreadsRead(threads, in: room)
+        XCTAssertTrue(store.snapshot.channelThreadActivity(in: room, posts: [reply]).isEmpty)
+        XCTAssertEqual(store.snapshot.threads["root"]?.lastViewedAt, Date(timeIntervalSince1970: 5))
+        XCTAssertEqual(store.memberships[room.id], member)
+        XCTAssertTrue(store.items.contains { $0.id == mention.id })
+    }
+
+    @MainActor
     func testUndoRestoresOriginalChannelAndThreadBoundaries() async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"
         InboxTransport.state.withLock { $0[host, default: .init()].hasUndoFixture = true }

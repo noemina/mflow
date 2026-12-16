@@ -56,3 +56,52 @@ struct ChannelUnreadNotice: View {
         .overlay(alignment: .bottom) { Divider() }
     }
 }
+
+struct UnreadThreadPill: View {
+    let store: ChatStore
+    let channel: MMChannel
+    let threads: [ChannelThreadActivity]
+    let inspected: String?
+    let open: (JumpRoute) -> Void
+    @State private var markingRead = false
+
+    var body: some View {
+        let current = threads.firstIndex { $0.id == inspected }
+        let next = current.flatMap { threads.dropFirst($0 + 1).first } ?? threads.first { $0.id != inspected }
+        HStack(spacing: 0) {
+            Button {
+                guard let next else { return }
+                open(.thread(channelID: channel.id, rootID: next.id, replyID: next.firstKnownUnreadReply?.id))
+            } label: {
+                Label("^[\(threads.count) unread thread](inflect: true)", systemImage: UnreadBadge.Kind.reply.symbol)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.leading, 14).padding(.trailing, 10)
+                    .frame(height: 32).contentShape(Rectangle())
+            }
+            .help("Open the next unread thread")
+            .disabled(next == nil || markingRead)
+            Divider().frame(height: 16)
+            Button {
+                markingRead = true
+                Task {
+                    defer { markingRead = false }
+                    do { try await store.inbox.markThreadsRead(threads, in: channel) }
+                    catch is CancellationError {}
+                    catch { store.showError(error) }
+                }
+            } label: {
+                Label("Mark all as read", systemImage: "checkmark")
+                    .padding(.leading, 10).padding(.trailing, 14)
+                    .frame(height: 32).contentShape(Rectangle())
+            }
+            .help("Mark all unread threads in this channel as read")
+            .accessibilityLabel("Mark all unread threads in this channel as read")
+            .disabled(store.isOffline || markingRead)
+        }
+        .font(.callout)
+        .buttonStyle(.plain)
+        .glassEffect(.regular, in: .capsule)
+        .padding(.vertical, 4)
+    }
+}

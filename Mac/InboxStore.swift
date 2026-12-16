@@ -1101,6 +1101,25 @@ final class InboxStore {
         await markRead(channel: channel, rootID: rootID, through: date, visit: visit)
     }
 
+    func markThreadsRead(_ threads: [ChannelThreadActivity], in channel: MMChannel) async throws {
+        guard let client else { throw TransferFailure("Read status is still loading.") }
+        var firstFailure: Error?
+        let visit = InboxReadVisit()
+        for thread in threads {
+            guard self.client === client, !Task.isCancelled else { throw CancellationError() }
+            if let followed = snapshot.threads[thread.id] {
+                guard followed.post.channelID == channel.id, snapshot.unreadReplyCount(followed) > 0,
+                      followed.lastReplyAt <= thread.lastActivity, !holdsUnread("thread-" + thread.id, for: visit) else { continue }
+                let result = await markRead(channel: channel, rootID: thread.id, through: thread.lastActivity)
+                if case .failure(let error) = result, firstFailure == nil { firstFailure = error }
+            } else if thread.latestReply?.channelID == channel.id {
+                // Unfollowed replies share a channel cursor. Only advance it if every unread post is covered.
+                await viewedThread(thread.id, in: channel, through: thread.lastActivity, visit: visit)
+            }
+        }
+        if let firstFailure { throw firstFailure }
+    }
+
     func viewedThread(_ rootID: String, in channel: MMChannel, through date: Date, visit: InboxReadVisit) async {
         guard !Task.isCancelled else { return }
         rememberThreadRead(rootID, in: channel.id, through: date, visit: visit)
@@ -1164,7 +1183,7 @@ final class InboxStore {
                 lastRecordedOrder = undo.order
                 lastRead = undo
                 Task { [weak self, order = undo.order] in
-                    try await Task.sleep(for: .seconds(5))
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
                     guard self?.lastRead?.order == order else { return }
                     self?.lastRead?.showsBanner = false
                 }

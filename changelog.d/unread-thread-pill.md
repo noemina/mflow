@@ -1,0 +1,1 @@
+- Open the next unread thread or mark all unread threads in a channel as read from a floating pill above the composer.

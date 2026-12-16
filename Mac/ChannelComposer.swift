@@ -2,6 +2,30 @@ import AppKit
 import MFlowCore
 import SwiftUI
 
+@MainActor
+final class ComposerFocus {
+    weak var editor: NSTextView?
+
+    // AppKit tracks selection inside mouseDown. Leave the field editor in
+    // control after a drag or a multi-click so Copy still targets the message.
+    func focus(after down: NSEvent, in view: NSView) {
+        guard down.clickCount == 1, down.modifierFlags.isDisjoint(with: [.control, .option, .command, .shift]),
+              let window = view.window, editor?.window === window else { return }
+        if let text = window.firstResponder as? NSTextView, text.selectedRange().length > 0 { return }
+        focus()
+    }
+
+    func focus() {
+        guard let editor, editor.isEditable, !editor.isHiddenOrHasHiddenAncestor,
+              let window = editor.window, window.firstResponder !== editor else { return }
+        window.makeFirstResponder(editor)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var composerFocus: ComposerFocus? = nil
+}
+
 struct ChannelComposer: View {
     let store: ChatStore
     let key: String
@@ -382,6 +406,7 @@ private struct ComposerEditor: NSViewRepresentable {
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let editor = scroll.documentView as? Editor else { return }
+        context.environment.composerFocus?.editor = editor
         let changedMode = context.coordinator.parent.editingPostID != editingPostID
         context.coordinator.parent = self
         editor.configureCompletion(store: store, channelID: channelID, rootID: rootID, posts: posts)

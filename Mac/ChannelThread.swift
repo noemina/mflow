@@ -190,7 +190,7 @@ struct ChannelThread: View {
         for entry in queued {
             items.append(.queued(entry, after: transcript.last, store: store))
         }
-        items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 8) })
+        items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 2) })
         return items
     }
 

@@ -151,6 +151,7 @@ struct TranscriptActions: ViewModifier {
     let refresh: () async -> Void
     let report: (String) -> Void
     @State private var savedIDs: Set<String> = []
+    @State private var focus = ComposerFocus()
     @State private var edit = ComposerMessageEdit()
     @State private var deleting: MMPost?
 
@@ -158,6 +159,13 @@ struct TranscriptActions: ViewModifier {
         content
             .environment(\.postActions, PostActions(savedIDs: savedIDs, active: active, perform: perform))
             .environment(\.messageEdit, edit)
+            .environment(\.composerFocus, active ? focus : nil)
+            .background {
+                // Empty conversations and gaps outside the native transcript.
+                if active {
+                    Color.clear.contentShape(Rectangle()).onTapGesture { focus.focus() }
+                }
+            }
             .onChange(of: active) { _, visible in
                 if !visible {
                     if edit.post != nil { edit = ComposerMessageEdit() }

@@ -1,0 +1,1 @@
+- Reduced the gap below the last message in channels and threads. Typing indicators now float on the right without shifting messages.

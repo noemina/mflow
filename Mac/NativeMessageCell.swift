@@ -14,6 +14,13 @@ final class NativeMessageCell: NSTableCellView {
     private static let colors: [NSColor] = [.systemTeal, .systemPurple, .systemIndigo, .systemBlue, .systemPink, .systemBrown]
 
     private final class MessageField: NSTextField {
+        weak var composer: ComposerFocus?
+
+        override func mouseDown(with event: NSEvent) {
+            super.mouseDown(with: event)
+            composer?.focus(after: event, in: self)
+        }
+
         override func menu(for event: NSEvent) -> NSMenu? {
             if let editor = currentEditor() as? NSTextView, editor.selectedRange().length != 0 { return super.menu(for: event) }
             return (superview as? NativeMessageCell)?.messageActions.menu() ?? super.menu(for: event)
@@ -259,6 +266,7 @@ final class NativeMessageCell: NSTableCellView {
 
     func bind(post: MMPost, grouped: Bool, store: ChatStore, avatars: AvatarStore? = nil, environment: EnvironmentValues,
               files: @escaping () -> [MMFile], sizeChanged: @escaping () -> Void) {
+        message.composer = environment.composerFocus
         profileTask?.cancel()
         self.grouped = grouped
         if hovered { clearInlineHover() }

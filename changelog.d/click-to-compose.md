@@ -1,0 +1,1 @@
+- Click a message or empty space in a channel or thread to focus its composer.

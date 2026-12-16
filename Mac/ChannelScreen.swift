@@ -406,6 +406,23 @@ struct ChannelScreen: View {
         }
     }
 
+    private func pendingThreads(in rows: UnreadActivityRows?) -> [ChannelThreadActivity] {
+        let opening = remainingOpeningThreads(in: rows)
+        let hasUnread = store.inbox.unread(in: channel) > 0 || store.inbox.unreadThreadReplies(in: channel) > 0 ||
+            store.inbox.mentions(in: channel) > 0
+        let unreadThreads = hasUnread ? store.inbox.snapshot.channelThreadActivity(in: channel, posts: posts) : []
+        guard !unreadThreads.isEmpty else { return opening }
+        guard !opening.isEmpty else { return unreadThreads }
+        // Keep resolved previews for older threads, but use live activity for new replies.
+        var pending = Dictionary(uniqueKeysWithValues: opening.map { ($0.id, $0) })
+        for thread in unreadThreads {
+            if let prior = pending[thread.id], prior.lastActivity == thread.lastActivity,
+               prior.unreadCount == thread.unreadCount, prior.firstKnownUnreadReply != nil { continue }
+            pending[thread.id] = thread
+        }
+        return pending.values.sorted { ($0.lastActivity, $0.id) > ($1.lastActivity, $1.id) }
+    }
+
     #if MFLOW_TRANSCRIPT_BENCHMARK
     @ViewBuilder private func benchmarkTimeline(activity: UnreadActivityRows?, threads: [ChannelThreadActivity]) -> some View {
         if let transcriptReplacement { transcriptReplacement(channel, posts) }
@@ -445,11 +462,7 @@ struct ChannelScreen: View {
         }
         let allRows = timelineCache.rows(in: allPosts, firstUnreadID: firstUnreadID,
                                          expandedIDs: expandedMembershipIDs, revealing: targetRow?.id, expandThreads: expandThreads)
-        let hasUnread = store.inbox.unread(in: channel) > 0 || store.inbox.unreadThreadReplies(in: channel) > 0 ||
-            store.inbox.mentions(in: channel) > 0
-        let unreadThreads = hasUnread ? store.inbox.snapshot.channelThreadActivity(in: channel, posts: allPosts) : []
-        let unreadByRoot = Dictionary((openingThreads + unreadThreads).map { ($0.id, $0.unreadCount) },
-                                      uniquingKeysWith: { _, current in current })
+        let unreadByRoot = Dictionary(uniqueKeysWithValues: openingThreads.map { ($0.id, $0.unreadCount) })
         let threads = timelineCache.threads(in: allPosts, unread: unreadByRoot)
         let rows = showFullTimeline || viewingHistory || targetRow != nil ? allRows[...]
             : ChannelTimelineRow.openingRows(allRows, unread: firstUnreadID, threads: unreadByRoot, keeping: firstPresentedID)
@@ -464,7 +477,7 @@ struct ChannelScreen: View {
         } else {
             let items = transcriptItems(rows, posts: timelinePosts, context: allPosts, threads: threads,
                                         firstUnread: firstUnreadID, queued: queued)
-            let replies = inlineReadCandidates(openingThreads + unreadThreads, posts: allPosts)
+            let replies = inlineReadCandidates(openingThreads, posts: allPosts)
             transcript(NativeTranscript(store: store, channel: channel, posts: allPosts, items: items,
                                         request: scrollPosition, active: active, trackedPostIDs: Set(replies.map(\.id)),
                                         openThread: openThread,
@@ -581,7 +594,7 @@ struct ChannelScreen: View {
         for entry in queued {
             items.append(.queued(entry, after: posts.last, store: store))
         }
-        items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 8) })
+        items.append(TranscriptItem(.bottom) { Color.clear.frame(height: 2) })
         if viewingHistory && !reachedHistoryEnd {
             items.append(TranscriptItem(.newer) {
                 Button("Load newer messages") { Task { await loadNewer() } }
@@ -649,21 +662,18 @@ struct ChannelScreen: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            TypingIndicator(people: store.typingPeople(in: channel.id))
-            ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
-                            placeholder: "Message \(title)", text: composerText,
-                            isSending: sending || store.isSubmittingDraft(draftKey), send: submit,
-                            autofocus: thread.wrappedValue == nil && !showPins,
-                            latestPosts: hasLatestPosts ? posts : [])
-        }
-        .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
+        ChannelComposer(store: store, key: draftKey, channelID: channel.id, rootID: nil,
+                        placeholder: "Message \(title)", text: composerText,
+                        isSending: sending || store.isSubmittingDraft(draftKey), send: submit,
+                        autofocus: thread.wrappedValue == nil && !showPins,
+                        latestPosts: hasLatestPosts ? posts : [])
+            .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 6)
     }
 
     private var channelBody: some View {
         opening.record("channel body started")
         let activity = unreadRows
-        let openingThreads = remainingOpeningThreads(in: activity)
+        let openingThreads = pendingThreads(in: activity)
         return VStack(spacing: 0) {
             if viewingHistory {
                 HStack { Image(systemName: "clock.arrow.circlepath"); Text("Message history"); Spacer()
@@ -703,7 +713,17 @@ struct ChannelScreen: View {
             let transcript = timeline(unreadRows: activity, openingThreads: openingThreads)
             #endif
             transcript.safeAreaInset(edge: .bottom, spacing: 0) {
-                TranscriptAccessory(active: active) { composer }
+                TranscriptAccessory(active: active) {
+                    VStack(spacing: 0) {
+                        TypingIndicator(people: store.typingPeople(in: channel.id))
+                            .padding(.trailing, 14)
+                        if !openingThreads.isEmpty {
+                            UnreadThreadPill(store: store, channel: channel, threads: openingThreads,
+                                             inspected: thread.wrappedValue, open: openUnread)
+                        }
+                        composer
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1123,22 +1143,20 @@ struct TypingIndicator: View {
     let people: [MMUser]
 
     var body: some View {
-        // Only the caption determines the bottom inset, even with several long names.
-        Text("typing…").hidden().padding(.vertical, 2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .leading) {
-                if !people.isEmpty {
-                    HStack(spacing: 3) {
-                        ForEach(people) { person in
-                            Text(verbatim: person.displayName).authorLink(person.id)
-                            if person.id != people.last?.id { Text(",") }
-                        }
-                        Text("typing…").fixedSize()
-                    }
-                    .padding(.horizontal, 10).frame(maxHeight: .infinity)
-                    .background(.regularMaterial, in: Capsule())
+        if !people.isEmpty {
+            HStack(spacing: 3) {
+                ForEach(people) { person in
+                    Text(verbatim: person.displayName).authorLink(person.id)
+                    if person.id != people.last?.id { Text(",") }
                 }
+                Text("typing…").fixedSize()
             }
             .font(.caption).lineLimit(1).foregroundStyle(.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 2)
+            .background(.regularMaterial, in: Capsule())
+            // Float above the composer or unread pill without moving the transcript.
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 0, maxHeight: 0, alignment: .bottomTrailing)
+        }
     }
 }

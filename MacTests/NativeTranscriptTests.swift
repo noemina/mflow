@@ -22,7 +22,65 @@ final class NativeTranscriptTests: XCTestCase {
                                 request: position, interacted: {}, viewport: viewport)
     }
 
-    func testTypingIndicatorReservesOneLineEvenWhenIdle() throws {
+    func testConversationClicksFocusComposer() async throws {
+        let store = ChatStore()
+        let message = try post(1)
+        let base = try model([message], store: store, position: TranscriptPosition())
+        let focus = ComposerFocus()
+        var pressed = false
+        let items = base.items + [TranscriptItem(.replies) {
+            HStack {
+                Text("Hosted message")
+                Spacer()
+                Button("Action") { pressed = true }.frame(width: 80)
+            }.frame(height: 40)
+        }]
+        let transcript = NativeTranscript(store: store, channel: base.channel, posts: base.posts, items: items,
+                                          request: base.request, interacted: {}, viewport: { _ in })
+        let root = VStack {
+            transcript
+            ChannelComposer(store: store, key: "dm", channelID: "dm", rootID: nil, placeholder: "Message",
+                            text: .constant("Draft"), isSending: false, send: {}, autofocus: false)
+        }.environment(\.composerFocus, focus).frame(width: 500, height: 350)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: root))
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        let editor = try XCTUnwrap(focus.editor)
+        func findTable(_ view: NSView) -> NSTableView? {
+            if let table = view as? NSTableView { return table }
+            return view.subviews.lazy.compactMap { findTable($0) }.first
+        }
+        let table = try XCTUnwrap(findTable(XCTUnwrap(window.contentView)))
+        func click(_ point: NSPoint, count: Int = 1) async throws {
+            window.makeFirstResponder(nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: table.convert(point, to: nil), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: count, pressure: 1))
+                NSApp.postEvent(event, atStart: false)
+            }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        try await click(NSPoint(x: 120, y: 200))
+        XCTAssertTrue(window.firstResponder === editor, "Empty space")
+        try await click(NSPoint(x: 12, y: table.rect(ofRow: 0).midY))
+        XCTAssertTrue(window.firstResponder === editor, "Native row margin")
+        try await click(NSPoint(x: 65, y: table.rect(ofRow: 0).maxY - 12))
+        XCTAssertTrue(window.firstResponder === editor, "Native message text")
+        try await click(NSPoint(x: 65, y: table.rect(ofRow: 0).maxY - 12), count: 2)
+        let selection = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertFalse(selection === editor)
+        XCTAssertGreaterThan(selection.selectedRange().length, 0)
+        try await click(NSPoint(x: 45, y: table.rect(ofRow: 1).midY))
+        XCTAssertTrue(window.firstResponder === editor, "Hosted message")
+        try await click(NSPoint(x: table.bounds.maxX - 48, y: table.rect(ofRow: 1).midY))
+        XCTAssertTrue(pressed)
+        XCTAssertFalse(window.firstResponder === editor, "Button")
+    }
+
+    func testTypingIndicatorDoesNotIncreaseTranscriptInset() throws {
         let people: [MMUser] = try (1...3).map { index in
             try PresentationFixture.decode(PresentationFixture.person("id\(index)", "Long display name \(index)"))
         }
@@ -30,7 +88,7 @@ final class NativeTranscriptTests: XCTestCase {
             NSHostingView(rootView: TypingIndicator(people: users).frame(width: 200)).fittingSize.height
         }
         let idle = height([])
-        XCTAssertGreaterThan(idle, 0)
+        XCTAssertEqual(idle, 0)
         XCTAssertEqual(height([people[0]]), idle)
         XCTAssertEqual(height(people), idle)
     }

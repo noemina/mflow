@@ -161,8 +161,17 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
         let origin: CGFloat
     }
 
+    private final class MessageTable: NSTableView {
+        weak var composer: ComposerFocus?
+
+        override func mouseDown(with event: NSEvent) {
+            super.mouseDown(with: event)
+            composer?.focus(after: event, in: self)
+        }
+    }
+
     private let scroll = NSScrollView()
-    private let table = NSTableView()
+    private let table = MessageTable()
     private let column = NSTableColumn(identifier: .init("message"))
     private var model: NativeTranscript!
     private var environment = EnvironmentValues()
@@ -222,6 +231,7 @@ final class TranscriptTableView: NSView, NSTableViewDelegate, NSTableViewDataSou
             self.environment.transcriptHoverRegion?.didStopScrolling = nil
         }
         self.environment = environment
+        table.composer = environment.composerFocus
         let insetChanged = scroll.contentInsets.bottom != bottomInset
         if insetChanged {
             scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
