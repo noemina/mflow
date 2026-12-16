@@ -23,6 +23,12 @@ final class NativeMessageCell: NSTableCellView {
 
         override func menu(for event: NSEvent) -> NSMenu? {
             if let editor = currentEditor() as? NSTextView, editor.selectedRange().length != 0 { return super.menu(for: event) }
+            let point = convert(event.locationInWindow, from: nil)
+            if let link = linkRegions().first(where: { $0.rect.contains(point) }) {
+                let menu = NSMenu()
+                menu.addItem(CopyLinkMenuItem(url: link.url))
+                return menu
+            }
             return (superview as? NativeMessageCell)?.messageActions.menu() ?? super.menu(for: event)
         }
 
@@ -311,7 +317,8 @@ final class NativeMessageCell: NSTableCellView {
         for tracker in [authorHover, avatarHover] {
             tracker.updateViewport(region, frame: region?.frameInWindow, containsPointer: true)
         }
-        authorHover.profileStore = environment.profileStore
+        authorHover.profileStore = environment.profileStore ?? store
+        authorHover.teamID = environment.messageTeamID
         avatarHover.profileStore = environment.profileStore
         timestamp.stringValue = post.createdAt.formatted(date: .omitted, time: .shortened)
         tint = Self.colors[id.utf8.reduce(0) { ($0 + Int($1)) % Self.colors.count }]

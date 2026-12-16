@@ -482,7 +482,7 @@ private struct MessageActionMenu: View {
         Button(saved ? "Remove from Saved" : "Save Message", systemImage: "bookmark") { perform(.save) }
         Button(post.isPinned ? "Unpin" : "Pin to Conversation", systemImage: "pin") { perform(.pin) }
         if let server = store.client?.server {
-            CopyMessageLink(channel: channel, postID: post.id, server: server)
+            CopyLinkButton(url: channel.permalink(to: post.id, on: server))
         }
         if post.userID == store.user?.id {
             Divider()
@@ -592,22 +592,6 @@ struct ThreadChip: View {
         .accessibilityLabel(Text("Open thread, ^[\(summary.count) reply](inflect: true)"))
         .accessibilityValue(summary.unread > 0 ? Text("^[\(summary.unread) unread reply](inflect: true)") : Text(""))
         .help(summary.unread > 0 ? Text("Open thread · ^[\(summary.unread) unread reply](inflect: true)") : Text("Open thread"))
-    }
-}
-
-struct CopyMessageLink: View {
-    let channel: MMChannel
-    let postID: String
-    let server: URL
-
-    var body: some View {
-        Button("Copy Link", systemImage: "link") {
-            let link = channel.permalink(to: postID, on: server).absoluteString
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(link, forType: .string)
-            pasteboard.setString(link, forType: .URL)
-        }
     }
 }
 

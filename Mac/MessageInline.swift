@@ -297,6 +297,34 @@ struct MessageLinkRects: PreferenceKey {
     static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
 }
 
+struct CopyLinkButton: View {
+    let url: URL
+
+    var body: some View {
+        Button("Copy Link", systemImage: "link") { Self.copy(url) }
+    }
+
+    static func copy(_ url: URL, to pasteboard: NSPasteboard = .general) {
+        pasteboard.clearContents()
+        pasteboard.setString(url.absoluteString, forType: .string)
+        pasteboard.setString(url.absoluteString, forType: .URL)
+    }
+}
+
+final class CopyLinkMenuItem: NSMenuItem {
+    init(url: URL) {
+        super.init(title: String(localized: "Copy Link"), action: #selector(copyLink), keyEquivalent: "")
+        target = self
+        representedObject = url
+    }
+
+    required init(coder: NSCoder) { super.init(coder: coder) }
+
+    @MainActor @objc private func copyLink() {
+        if let url = representedObject as? URL { CopyLinkButton.copy(url) }
+    }
+}
+
 struct MessageLinkRegion: Equatable {
     let url: URL
     let rect: CGRect
@@ -343,6 +371,8 @@ extension View {
 }
 
 private struct AuthorLink: ViewModifier {
+    @Environment(\.profileStore) private var store
+    @Environment(\.messageTeamID) private var teamID
     let id: String
     @Environment(\.openURL) private var openURL
     func body(content: Content) -> some View {
@@ -356,11 +386,13 @@ private struct AuthorLink: ViewModifier {
             Button("Open in New Window", systemImage: "macwindow.badge.plus") {
                 openURL(MessageReference.author(id).newWindowURL)
             }
+            CopyLinkButton(url: MessageReference.author(id).copyURL(store: store, teamID: teamID))
         }
     }
 }
 
 struct LinkTracking: NSViewRepresentable {
+    @Environment(\.messageTeamID) private var teamID
     enum Mode { case inline, author, avatar }
     @Environment(\.profileStore) private var store
     let regions: [MessageLinkRegion]
@@ -372,6 +404,7 @@ struct LinkTracking: NSViewRepresentable {
     func updateNSView(_ view: MessageLinkTrackingView, context: Context) {
         view.mode = mode
         view.profileStore = store
+        view.teamID = teamID
         view.updateViewport(viewport, frame: viewport?.frameInWindow, containsPointer: viewport?.containsPointer ?? true)
         if view.regions != regions { view.regions = regions }
         if mode == .inline { view.activate = { openURL($0) } } else { view.activate = nil }
@@ -406,6 +439,7 @@ final class MessageLinkTrackingView: NSView {
     }
     var mode: LinkTracking.Mode = .inline
     weak var profileStore: ChatStore?
+    var teamID = ""
     private var profileHover: ProfileHover?
     private(set) var hoveredURL: URL? {
         didSet {
@@ -443,14 +477,17 @@ final class MessageLinkTrackingView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
         guard interactiveRect.contains(point),
-              let url = regions.first(where: { $0.rect.contains(point) })?.url,
-              let reference = MessageReference(url: url) else { return super.menu(for: event) }
+              let url = regions.first(where: { $0.rect.contains(point) })?.url else { return super.menu(for: event) }
         profileHover?.dismiss()
         let menu = NSMenu()
-        let item = menu.addItem(withTitle: String(localized: "Open in New Window"),
-                                action: #selector(openReferenceWindow(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = reference.newWindowURL
+        let reference = MessageReference(url: url)
+        if let reference {
+            let item = menu.addItem(withTitle: String(localized: "Open in New Window"),
+                                    action: #selector(openReferenceWindow(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = reference.newWindowURL
+        }
+        menu.addItem(CopyLinkMenuItem(url: reference?.copyURL(store: profileStore, teamID: teamID) ?? url))
         return menu
     }
 

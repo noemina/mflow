@@ -1,0 +1,1 @@
+- Right-click a link to copy its destination, including links in messages, mentions, and linked previews.

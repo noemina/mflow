@@ -485,6 +485,7 @@ struct InlineGIF: View {
                         .frame(maxWidth: 320, maxHeight: 220)
                         .clipShape(.rect(cornerRadius: 8))
                 }.buttonStyle(.plain).accessibilityLabel("Open GIF")
+                    .contextMenu { CopyLinkButton(url: url) }
             } else { Color.clear.frame(height: 0) }
         }
         .task(id: active) {

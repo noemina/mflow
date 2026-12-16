@@ -109,6 +109,14 @@ final class NativeMessageCellTests: XCTestCase {
         let links = try XCTUnwrap(tracker())
         let first = try XCTUnwrap(links.regions.first?.rect)
         let last = try XCTUnwrap(links.regions.last?.rect)
+        for rect in [first, last] {
+            let point = links.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1))
+            let copy = try XCTUnwrap(field.menu(for: event)?.item(withTitle: String(localized: "Copy Link")))
+            XCTAssertEqual((copy.representedObject as? URL)?.absoluteString, "https://example.org")
+        }
         XCTAssertGreaterThan(last.minY, first.minY)
         XCTAssertGreaterThan(first.minX, 12)
         XCTAssertLessThan(first.maxX, field.bounds.width - 20)

@@ -6,6 +6,24 @@ import XCTest
 
 @MainActor
 final class MessageLinkTests: XCTestCase {
+    func testCopyLinkPreservesDestinationAsTextAndURL() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let url = try XCTUnwrap(URL(string: "https://example.org/a%20b?q=1&v=2#section"))
+        let surface = MessageLinkTrackingView(frame: CGRect(x: 0, y: 0, width: 120, height: 24))
+        let window = NSWindow(contentRect: surface.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = surface
+        surface.regions = [.init(url: url, rect: surface.bounds)]
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: CGPoint(x: 60, y: 12),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 1))
+        let item = try XCTUnwrap(surface.menu(for: event)?.item(withTitle: String(localized: "Copy Link")))
+        let destination = try XCTUnwrap(item.representedObject as? URL)
+        CopyLinkButton.copy(destination, to: board)
+        XCTAssertEqual(board.string(forType: .string), url.absoluteString)
+        XCTAssertEqual(board.string(forType: .URL), url.absoluteString)
+    }
+
     func testReferenceBoundariesAndMarkdownLinks() throws {
         var text = try AttributedString(markdown: """
             Ask @jane.doe, @sam or @here about ~run-3 and #general. Skip #123 and `@code`.
@@ -113,7 +131,7 @@ final class MessageLinkTests: XCTestCase {
         let sam = try decoder.decode(MMUser.self, from: Data(#"{"id":"sam","username":"sam"}"#.utf8))
         let channels = try decoder.decode([MMChannel].self, from: Data(#"""
             [{"id":"otherdocs","team_id":"another","name":"docs","display_name":"Docs","type":"O","last_post_at":1000},
-             {"id":"ourdocs","team_id":"physics","name":"docs","display_name":"Docs","type":"O","last_post_at":1000},
+             {"id":"ourdocs","team_id":"physics","teamSlug":"science","name":"docs","display_name":"Docs","type":"O","last_post_at":1000},
              {"id":"chat","team_id":"","name":"me__sam","display_name":"Sam","type":"D","last_post_at":1000}]
             """#.utf8))
         let store = ChatStore()
@@ -150,6 +168,9 @@ final class MessageLinkTests: XCTestCase {
             }
             let menu = try XCTUnwrap(surface.menu(for: event(.rightMouseDown)))
             XCTAssertEqual(menu.items.first?.title, String(localized: "Open in New Window"))
+            let copy = try XCTUnwrap(menu.item(withTitle: String(localized: "Copy Link")))
+            let path = reference == .channel("docs") ? "channels/docs" : "direct/@sam"
+            XCTAssertEqual((copy.representedObject as? URL)?.absoluteString, "https://workspace.invalid/science/" + path)
             menu.performActionForItem(at: 0)
             let menuDeadline = ContinuousClock.now + .seconds(2)
             while windows.last != expected, ContinuousClock.now < menuDeadline { try await Task.sleep(for: .milliseconds(15)) }

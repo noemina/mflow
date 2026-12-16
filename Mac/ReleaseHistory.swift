@@ -44,6 +44,7 @@ struct ReleaseHistoryView: View {
                         Text("MFlow \(entry.version.description)").font(.title2.bold())
                         Spacer()
                         Link("GitHub ↗", destination: entry.page)
+                            .contextMenu { CopyLinkButton(url: entry.page) }
                     }
                     Text(markdown(entry.notes)).textSelection(.enabled).lineSpacing(4)
                     Divider()

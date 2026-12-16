@@ -28,6 +28,23 @@ enum MessageReference: Equatable, Sendable {
         }
     }
 
+    // The navigation scheme is private to MFlow. Prefer a shareable workspace URL.
+    @MainActor func copyURL(store: ChatStore?, teamID: String) -> URL {
+        guard let store, let server = store.client?.server else { return url }
+        let team = store.channels.first { $0.teamID == teamID && $0.teamSlug != nil }?.teamSlug
+        switch self {
+        case let .channel(name):
+            let matches = store.channels.filter { !$0.isDM && $0.name.caseInsensitiveCompare(name) == .orderedSame }
+            let slug = team ?? (teamID.isEmpty && matches.count == 1 ? matches.first?.teamSlug : nil)
+            return server.appending(component: slug ?? "_redirect").appending(component: "channels").appending(component: name)
+        case let .person(name):
+            return server.appending(component: team ?? "_redirect").appending(component: "direct").appending(component: "@" + name)
+        case let .author(id):
+            guard let user = store.users[id] ?? store.inbox.authors[id] else { return url }
+            return MessageReference.person(user.username).copyURL(store: store, teamID: teamID)
+        }
+    }
+
     var newWindowURL: URL { url.appending(queryItems: [.init(name: "window", value: "new")]) }
 
     init?(url: URL) {
@@ -211,6 +228,7 @@ struct LinkedMessagePreview: View {
                         .overlay(alignment: .leading) { Capsule().fill(Color.accentColor).frame(width: 3) }
                         .contentShape(Rectangle())
                     }.buttonStyle(.plain).help("Open original message")
+                    .contextMenu { CopyLinkButton(url: channel.permalink(to: id, on: client.server)) }
                 } else { Color.clear.frame(height: 0) }
             }
             .task(id: id) {
