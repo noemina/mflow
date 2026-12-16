@@ -1,0 +1,1 @@
+- Messages containing only one to three emoji now display them at a larger size.

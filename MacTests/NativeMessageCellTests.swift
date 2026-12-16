@@ -6,6 +6,28 @@ import XCTest
 
 @MainActor
 final class NativeMessageCellTests: XCTestCase {
+    func testEmojiOnlyMessages() {
+        for text in ["💪", "🇨🇭👍🏽", " 👩‍💻 ❤️ 1️⃣ ", ":wave:💪:custom:"] {
+            XCTAssertTrue(MessageInline.isEmojiOnly(text) { ["wave", "custom"].contains($0) }, text)
+        }
+        for text in ["", "  ", "123", "#", "©", "hi 👋", "👋!", "💪💪💪💪", ":unknown:", "`💪`"] {
+            XCTAssertFalse(MessageInline.isEmojiOnly(text), text)
+        }
+    }
+
+    func testNativeEmojiSizing() throws {
+        let store = ChatStore()
+        let cell = NativeMessageCell(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+        func size(_ text: String) throws -> CGFloat {
+            cell.bind(post: try post(text), grouped: true, store: store, environment: EnvironmentValues(), files: { [] }, sizeChanged: {})
+            let field = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextField }.first(where: \.isSelectable))
+            return try XCTUnwrap(field.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont).pointSize
+        }
+        XCTAssertEqual(try size("💪💪💪"), MessageInline.largeEmojiSize)
+        XCTAssertEqual(try size("💪💪💪💪"), NSFont.systemFontSize)
+        XCTAssertEqual(try size("Hello 💪"), NSFont.systemFontSize)
+    }
+
     func testCodeFencesKeepLanguageAndLiteralContent() {
         let message = """
         ```` JS title=example

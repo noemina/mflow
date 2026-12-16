@@ -65,6 +65,31 @@ enum MessageInline {
         NativeMessageCell.clearCache()
     }
 
+    static let largeEmojiSize: CGFloat = 32
+
+    static func isEmojiOnly(_ source: String, resolvesShortcode: (String) -> Bool = { _ in false }) -> Bool {
+        var remaining = source[...]
+        var count = 0
+        while let character = remaining.popFirst() {
+            if character.isWhitespace { continue }
+            count += 1
+            guard count <= 3 else { return false }
+            if character == ":" {
+                guard let end = remaining.firstIndex(of: ":"),
+                      resolvesShortcode(String(remaining[..<end])) else { return false }
+                remaining = remaining[remaining.index(after: end)...]
+            } else {
+                // Count grapheme clusters so flags, skin tones and joined emoji stay together.
+                let scalars = character.unicodeScalars
+                guard let first = scalars.first, first.properties.isEmoji,
+                      !scalars.contains("\u{FE0E}"),
+                      first.properties.isEmojiPresentation || scalars.contains("\u{FE0F}") || scalars.contains("\u{20E3}")
+                else { return false }
+            }
+        }
+        return count > 0
+    }
+
     static func containsShortcode(_ source: String) -> Bool {
         source.contains(":") && shortcodes.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)) != nil
     }

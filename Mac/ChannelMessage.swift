@@ -604,9 +604,22 @@ struct CopyMessageLink: View {
 }
 
 struct ChannelMarkdown: View {
+    @Environment(EmojiStore.self) private var emoji: EmojiStore?
     @Environment(\.profileStore) private var store
     let text: String
     var body: some View {
+        if MessageInline.isEmojiOnly(text, resolvesShortcode: { name in
+            EmojiSearch.unicode(for: name) != nil || emoji?.artwork(named: name) != nil
+        }) {
+            MessageText(source: text, size: MessageInline.largeEmojiSize)
+                .font(.system(size: MessageInline.largeEmojiSize))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        } else {
+            markdown
+        }
+    }
+
+    @ViewBuilder private var markdown: some View {
         let blocks = Self.blocks(text)
         if blocks.count == 1, case let .paragraph(paragraph) = blocks[0] {
             inline(paragraph)

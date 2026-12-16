@@ -188,6 +188,11 @@ final class NativeMessageCell: NSTableCellView {
     }
 
     private static func format(_ source: String) -> NSAttributedString? {
+        if MessageInline.isEmojiOnly(source) {
+            return NSAttributedString(string: source, attributes: [
+                .font: NSFont.systemFont(ofSize: MessageInline.largeEmojiSize), .foregroundColor: NSColor.labelColor,
+            ])
+        }
         let result = NSMutableAttributedString(string: "")
         for block in ChannelMarkdown.blocks(source) {
             guard case let .paragraph(line) = block,
