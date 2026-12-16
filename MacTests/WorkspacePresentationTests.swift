@@ -177,7 +177,7 @@ final class WorkspacePresentationTests: XCTestCase {
         session.protocolClasses = [PresentationProtocol.self]
         let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: session)
         var snapshot = try PresentationFixture.snapshot()
-        snapshot.user = try PresentationFixture.decode(PresentationFixture.person("reader", "Reader"))
+        snapshot.user = try PresentationFixture.decode(PresentationFixture.profiles["reader"]!)
         snapshot.inbox = nil
         snapshot.history = [:]
         store.apply(snapshot, client: client)
@@ -382,6 +382,20 @@ final class WorkspacePresentationTests: XCTestCase {
         try press(53, "\u{1b}")
         try await wait { (window.firstResponder as? NSTextView)?.string == "Reply in progress" }
         XCTAssertEqual(store.inbox.items.map(\.id), [item.id])
+    }
+
+    func testPresentationProfileRequestsForHoveredAuthors() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PresentationProtocol.self]
+        let client = try MattermostClient(server: URL(string: "https://workspace.invalid")!, token: "fixture", configuration: config)
+        for id in PresentationFixture.profiles.keys {
+            let users = try await client.users(ids: [id])
+            XCTAssertEqual(Array(users.keys), [id])
+            do {
+                _ = try await client.profileImage(userID: id)
+                XCTFail("Fixture authors have no profile image")
+            } catch MattermostError.http(status: 404, message: _) {}
+        }
     }
 
     func testSignedInWorkspacePresentation() async throws {
@@ -1831,6 +1845,10 @@ enum PresentationFixture {
         return try decoder.decode(T.self, from: JSONSerialization.data(withJSONObject: value))
     }
     static let base = 1_797_000_000_000
+    static var profiles: [String: [String: Any]] {
+        ["sam": person("sam", "Sam Martin"), "lina": person("lina", "Lina Rossi"),
+         "alex": person("alex", "Alex Chen"), "reader": person("reader", "Reader")]
+    }
     static func person(_ id: String, _ name: String) -> [String: Any] { ["id": id, "username": id, "nickname": name] }
     static func channel(_ id: String, _ name: String, type: String = "O") -> [String: Any] {
         ["id": id, "team_id": type == "D" ? "" : "physics", "name": id, "display_name": name, "type": type,
@@ -1864,7 +1882,7 @@ enum PresentationFixture {
         ["order": array.compactMap { $0["id"] }, "posts": Dictionary(uniqueKeysWithValues: array.map { ($0["id"] as! String, $0) })]
     }
     static func snapshot(directName: String = "direct") throws -> WorkspaceSnapshot {
-        let people: [MMUser] = try decode([person("sam", "Sam Martin"), person("lina", "Lina Rossi"), person("alex", "Alex Chen")])
+        let people: [MMUser] = try decode(["sam", "lina", "alex"].map { profiles[$0]! })
         let users = Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0) })
         var directChannel = channel("direct", "Lina Rossi", type: "D")
         directChannel["name"] = directName
@@ -1974,14 +1992,25 @@ final class PresentationProtocol: URLProtocol {
             client?.urlProtocol(self, didLoad: pixel)
             client?.urlProtocolDidFinishLoading(self)
             return
-        #if MFLOW_TRANSCRIPT_BENCHMARK
-        // Either synthetic author can pass under the pointer as scrolling stops.
+        // A window can open or scroll under a stationary pointer, triggering a profile card.
         case "/api/v4/users/ids":
-            payload = [PresentationFixture.person("sam", "Sam Martin"), PresentationFixture.person("alex", "Alex Chen")]
-        case "/api/v4/users/sam/image", "/api/v4/users/alex/image":
+            XCTAssertEqual(request.httpMethod, "POST")
+            guard let stream = request.httpBody.map(InputStream.init(data:)) ?? request.httpBodyStream else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse)); return
+            }
+            stream.open()
+            defer { stream.close() }
+            guard let ids = try? JSONSerialization.jsonObject(with: stream) as? [String] else {
+                XCTFail("Expected an array of user IDs")
+                client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse)); return
+            }
+            let profiles = PresentationFixture.profiles
+            XCTAssertTrue(Set(ids).isSubset(of: profiles.keys), "Unexpected profile request for \(ids)")
+            payload = ids.compactMap { profiles[$0] }
+        case let path where PresentationFixture.profiles.keys.contains(where: { path == "/api/v4/users/\($0)/image" }):
+            XCTAssertEqual(request.httpMethod, "GET")
             status = 404
             payload = ["message": "No profile image"]
-        #endif
         case "/api/v4/users/sam/teams/physics/threads/handbook":
             Self.handbookDetailRequests.withLock { $0 += 1 }
             payload = PresentationFixture.followed("handbook", in: "tracking").merging(["reply_count": 2]) { _, new in new }
