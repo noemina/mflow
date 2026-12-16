@@ -1125,6 +1125,7 @@ private struct ConversationHeading: View {
                                 }
                             }
                             .lineLimit(1)
+                            .padding(.leading, 10)
                         }
                         .sharedBackgroundVisibility(.hidden)
                     }

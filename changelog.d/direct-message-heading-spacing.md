@@ -1,0 +1,1 @@
+- Added space between the navigation buttons and the name and status in direct messages.
