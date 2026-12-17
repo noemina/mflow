@@ -659,7 +659,10 @@ struct ChannelMarkdown: View {
                     }
                 }
                 if text.localizedCaseInsensitiveContains(".gif") {
-                    ForEach(MessageInline.gifURLs(in: text).prefix(3), id: \.self) { url in InlineGIF(url: url) }
+                    let client = store?.client
+                    ForEach(MessageInline.gifURLs(in: text, client: client).prefix(3), id: \.self) { url in
+                        InlineGIF(url: url, client: client)
+                    }
                 }
             }
         } else { message }

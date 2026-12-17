@@ -414,8 +414,8 @@ private final class InlineGIFMemoryCache: InlineGIFCache {
     }
 }
 
-/// Only fetch direct GIF media from known providers. Never use the authenticated
-/// Mattermost session, follow redirects, or send cookies to the media host.
+/// Standalone GIFs use a credential-free session. Wrapped GIFs stay on the
+/// configured Mattermost proxy, even if the proxy fails.
 actor InlineGIFLoader {
     static let shared = InlineGIFLoader()
     private static let limit = 8 * 1024 * 1024
@@ -434,7 +434,20 @@ actor InlineGIFLoader {
         session = URLSession(configuration: configuration, delegate: MediaDelegate(), delegateQueue: nil)
     }
 
-    nonisolated static func accepts(_ url: URL) -> Bool {
+    // Use the inner URL for provider checks and deduplication only.
+    nonisolated static func mediaURL(for url: URL) -> URL? {
+        if accepts(url) { return url }
+        guard url.scheme?.lowercased() == "https", url.host != nil,
+              url.user == nil, url.password == nil,
+              url.path.hasSuffix("/api/v4/image"),
+              let targets = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.filter({ $0.name == "url" }),
+              targets.count == 1, let value = targets.first?.value,
+              let media = URL(string: value), accepts(media) else { return nil }
+        return media
+    }
+
+    private nonisolated static func accepts(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               url.port == nil || url.port == 443, url.pathExtension.lowercased() == "gif",
               let host = url.host?.lowercased() else { return false }
@@ -457,22 +470,35 @@ actor InlineGIFLoader {
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
     }
 
-    func load(_ url: URL) async throws -> EmojiArtwork {
-        guard Self.accepts(url) else { throw URLError(.unsupportedURL) }
-        if let cached = cache.artwork(for: url) { return cached }
+    func load(_ url: URL, client: MattermostClient? = nil) async throws -> EmojiArtwork {
+        guard let media = Self.mediaURL(for: url) else { throw URLError(.unsupportedURL) }
+        let data: Data
+        if media == url {
+            if let cached = cache.artwork(for: url) { return cached }
+            data = try await directGIF(url)
+        } else {
+            guard let client, client.isImageProxy(url) else { throw URLError(.unsupportedURL) }
+            if let cached = cache.artwork(for: url) { return cached }
+            data = try await client.proxiedImage(for: media, byteLimit: Self.limit)
+        }
+        let result = try await decoder.decode(data, inlineGIF: true)
+        cache.store(result, for: url)
+        return result
+    }
+
+    private func directGIF(_ url: URL) async throws -> Data {
         let (file, response) = try await session.download(from: url)
         defer { try? FileManager.default.removeItem(at: file) }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.limit
         else { throw URLError(.badServerResponse) }
-        let result = try await decoder.decode(Data(contentsOf: file), inlineGIF: true)
-        cache.store(result, for: url)
-        return result
+        return try Data(contentsOf: file)
     }
 }
 
 struct InlineGIF: View {
     let url: URL
+    let client: MattermostClient?
     @Environment(\.postActions) private var actions
     @State private var artwork: EmojiArtwork?
 
@@ -490,7 +516,7 @@ struct InlineGIF: View {
         }
         .task(id: active) {
             guard active, artwork == nil else { return }
-            let image = try? await InlineGIFLoader.shared.load(url)
+            let image = try? await InlineGIFLoader.shared.load(url, client: client)
             if !Task.isCancelled { artwork = image }
         }
     }

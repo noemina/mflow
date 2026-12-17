@@ -869,7 +869,15 @@ private final class InlineGIFFixture: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
-        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        if request.url?.host == "mattermost.web.cern.ch" {
+            XCTAssertEqual(request.url?.path, "/api/v4/image")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems,
+                           [URLQueryItem(name: "url", value: "https://media3.giphy.com/media/YnmEsq9ICSYQ8/200.gif?cid=abc&ep=v1_gifs_search&rid=200.gif&ct=g")])
+        } else {
+            XCTAssertEqual(request.url?.host, "media1.giphy.com")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        }
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
         let gif = Data(base64Encoded: "R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQABQAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBDwABACwAAAAABAAEAIEAAP8AAAAAAAAAAAAICQABCBxIsCCAgAA7")!
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/gif"])!
@@ -880,6 +888,39 @@ private final class InlineGIFFixture: URLProtocol {
 }
 
 extension ChatStoreTests {
+    @MainActor
+    func testMattermostGIFProxyPreview() async throws {
+        let proxy = "https://mattermost.web.cern.ch/api/v4/image?url="
+        let wrapped = proxy + "https%3A%2F%2Fmedia3.giphy.com%2Fmedia%2FYnmEsq9ICSYQ8%2F200.gif%3Fcid%3Dabc%26ep%3Dv1_gifs_search%26rid%3D200.gif%26ct%3Dg"
+        let media = try XCTUnwrap(URL(string: "https://media3.giphy.com/media/YnmEsq9ICSYQ8/200.gif?cid=abc&ep=v1_gifs_search&rid=200.gif&ct=g"))
+        let url = try XCTUnwrap(URL(string: wrapped))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [InlineGIFFixture.self]
+        let client = try MattermostClient(server: URL(string: "https://mattermost.web.cern.ch")!,
+                                          token: "fixture", configuration: configuration)
+        XCTAssertEqual(MessageInline.gifURLs(in: wrapped, client: client), [url])
+        XCTAssertEqual(MessageInline.gifURLs(in: "![GIF](\(wrapped)) \(media)", client: client), [url])
+        XCTAssertEqual(MessageInline.gifURLs(in: "\(media) \(wrapped)", client: client), [url])
+        let loader = InlineGIFLoader(configuration: configuration, cache: InlineGIFTestCache())
+        let artwork = try await loader.load(url, client: client)
+        XCTAssertEqual(artwork.frames.count, 2)
+        for server in ["https://other.invalid", "https://mattermost.web.cern.ch:8443", "https://mattermost.web.cern.ch/chat"] {
+            let other = try MattermostClient(server: URL(string: server)!, token: "other", configuration: configuration)
+            XCTAssertTrue(MessageInline.gifURLs(in: wrapped, client: other).isEmpty)
+            do {
+                _ = try await loader.load(url, client: other)
+                XCTFail("A different server must not load even a cached proxy image")
+            } catch URLError.unsupportedURL {}
+        }
+        XCTAssertTrue(MessageInline.gifURLs(in: "`\(wrapped)`").isEmpty)
+        XCTAssertTrue(MessageInline.gifURLs(in: wrapped + "&url=other").isEmpty)
+        XCTAssertTrue(MessageInline.gifURLs(in: wrapped.replacingOccurrences(of: "media3.giphy.com", with: "evil.invalid")).isEmpty)
+        XCTAssertTrue(MessageInline.gifURLs(in: wrapped.replacingOccurrences(of: "https%3A", with: "http%3A")).isEmpty)
+        XCTAssertTrue(MessageInline.gifURLs(in: wrapped.replacingOccurrences(of: "/image?", with: "/other?")).isEmpty)
+        let post = MMPost(pendingID: "gif", channelID: "chat", userID: "alex", message: wrapped, rootID: nil, createdAt: .now)
+        XCTAssertFalse(NativeMessageCell.supports(post))
+    }
+
     @MainActor
     func testExternalGIFPreviewAndHostPolicy() async throws {
         let url = try XCTUnwrap(URL(string: "https://media1.giphy.com/media/birds/giphy.gif?x=1"))

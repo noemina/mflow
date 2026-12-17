@@ -2,12 +2,22 @@ import Foundation
 
 // Authenticated API endpoints return JSON directly. An HTTP redirect (including
 // a redirect to an identity provider) must never forward this session's token.
-final class RefuseRedirects: NSObject, URLSessionTaskDelegate {
+final class RefuseRedirects: NSObject, URLSessionDownloadDelegate {
     let onTaskCreated: (@Sendable (URLSessionTask) -> Void)?
 
-    init(onTaskCreated: (@Sendable (URLSessionTask) -> Void)? = nil) {
+    let byteLimit: Int?
+
+    init(onTaskCreated: (@Sendable (URLSessionTask) -> Void)? = nil, byteLimit: Int? = nil) {
+        self.byteLimit = byteLimit
         self.onTaskCreated = onTaskCreated
     }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if let byteLimit, max(totalBytesWritten, totalBytesExpectedToWrite) > byteLimit { downloadTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
 
     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
         onTaskCreated?(task)
@@ -57,6 +67,24 @@ public final class MattermostClient: Sendable {
 
     deinit {
         session.invalidateAndCancel()
+    }
+
+    public func isImageProxy(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
+        url.host?.lowercased() == server.host?.lowercased() && (url.port ?? 443) == (server.port ?? 443) &&
+        url.path(percentEncoded: true) == api.appending(component: "image").path(percentEncoded: true)
+    }
+
+    /// Rebuild the endpoint from the configured server so message text can never select the token's destination.
+    public func proxiedImage(for media: URL, byteLimit: Int) async throws -> Data {
+        var request = try authenticatedRequest(["image"], query: [URLQueryItem(name: "url", value: media.absoluteString)])
+        request.setValue("image/*", forHTTPHeaderField: "Accept")
+        let (file, response) = try await session.download(for: request, delegate: RefuseRedirects(byteLimit: byteLimit))
+        defer { try? FileManager.default.removeItem(at: file) }
+        try validate(response)
+        guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= byteLimit
+        else { throw URLError(.dataLengthExceedsMaximum) }
+        return try Data(contentsOf: file)
     }
 
     public func currentUser() async throws -> MMUser {

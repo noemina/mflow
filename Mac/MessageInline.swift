@@ -1,4 +1,5 @@
 import AppKit
+import MFlowCore
 import SwiftMath
 import SwiftUI
 
@@ -154,16 +155,24 @@ enum MessageInline {
         return result
     }
 
-    static func gifURLs(in markdown: String) -> [URL] {
-        var seen = Set<URL>()
+    static func gifURLs(in markdown: String, client: MattermostClient? = nil) -> [URL] {
+        var indices: [URL: Int] = [:]
+        var links: [URL] = []
         // Foundation drops the image URL for [![alt](image)](page). For media
         // discovery only, remove the opening link bracket so the image survives.
         let source = markdown.replacingOccurrences(of: "[![", with: "![")
-        return attributed(source, preserveImages: true).runs.compactMap { run in
-            guard let url = run.imageURL ?? run.link, InlineGIFLoader.accepts(url),
-                  seen.insert(url).inserted else { return nil }
-            return url
+        for run in attributed(source, preserveImages: true).runs {
+            guard let link = run.imageURL ?? run.link, let media = InlineGIFLoader.mediaURL(for: link) else { continue }
+            // Native cell selection runs without a client. Validate the server at render time.
+            if link != media, let client, !client.isImageProxy(link) { continue }
+            if let index = indices[media] {
+                if link != media { links[index] = link }
+            } else {
+                indices[media] = links.count
+                links.append(link)
+            }
         }
+        return links
     }
 
     static func attributed(_ markdown: String, preserveImages: Bool = false) -> AttributedString {

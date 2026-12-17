@@ -1,0 +1,1 @@
+- MFlow now previews Giphy and Tenor GIFs wrapped by your Mattermost image proxy without contacting the GIF provider directly.
